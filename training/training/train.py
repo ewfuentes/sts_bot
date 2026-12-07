@@ -5,33 +5,54 @@ import os
 import time
 
 import torch
+import torch.nn.functional as F
 from torch.utils.tensorboard import SummaryWriter
 
 from sts_simulator import MctsWorker
 
-from .model import StateEncoder, StateEncoderConfig
-from .replay_buffer import ReplayBuffer
+from .model import (
+    HP_CLASSES, MAX_FLOOR, VALUE_HEADS, ModelOutput, StateEncoder, StateEncoderConfig,
+    outcome_class,
+)
+from .replay_buffer import ReplayBuffer, Target
 
 import tqdm
 
 
 def compute_targets(
     states: list, actions: list, game_results: list,
-) -> list[float]:
-    """Map raw game results to training target values.
+) -> list[Target]:
+    """Map raw game results to per-state training targets.
 
-    Value = floor + hp/max_hp. Same formula as the MCTS rollout heuristic.
-    Each game's target is repeated for every trajectory step in that game.
+    Each state gets its game's outcome class, plus the HP at the end of the
+    floor the state is on (the HP of the last state on that floor).
+    A trajectory ends at the state whose action is None.
     """
-    targets = []
+    targets: list[Target] = []
+    start = 0
     result_idx = 0
-    for i in range(len(states)):
+    for end in range(len(states)):
+        if actions[end] is not None:
+            continue
         r = game_results[result_idx]
+        cls = outcome_class(r["victory"], r["floor"])
         hp_frac = r["hp"] / r["max_hp"] if r["max_hp"] > 0 else 0.0
-        targets.append(r["floor"] + hp_frac)
-        # Advance to next game result at trajectory boundary
-        if actions[i] is None and result_idx + 1 < len(game_results):
-            result_idx += 1
+        legacy_value = r["floor"] + hp_frac
+
+        # Walk the game backwards to find HP at the end of each floor.
+        game_targets = []
+        cur_floor = None
+        floor_end_hp = 0
+        for i in range(end, start - 1, -1):
+            if states[i].floor != cur_floor:
+                cur_floor = states[i].floor
+                floor_end_hp = states[i].hp
+            game_targets.append(Target(cls, min(floor_end_hp, HP_CLASSES - 1), legacy_value))
+        targets.extend(reversed(game_targets))
+
+        start = end + 1
+        result_idx += 1
+    assert len(targets) == len(states), "trajectory boundaries don't match game results"
     return targets
 
 
@@ -40,6 +61,7 @@ def self_play_epoch(
     model: StateEncoder,
     num_iterations_per_step: int,
     num_games: int,
+    progress_weight: float,
 ) -> tuple[list, list, list]:
     """Run all games to completion using NN leaf evaluation."""
     step = 0
@@ -50,8 +72,8 @@ def self_play_epoch(
             leaf_states = worker.select_leaves()
             if leaf_states:
                 with torch.no_grad():
-                    mean, _log_var = model(leaf_states)
-                    values = mean.cpu().tolist()
+                    out = model(leaf_states)
+                    values = out.value(progress_weight).cpu().tolist()
                 worker.backprop(values)
         worker.step_games()
         step += 1
@@ -69,6 +91,26 @@ def self_play_epoch(
 def gaussian_nll_loss(mean: torch.Tensor, log_var: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     """Gaussian negative log-likelihood loss."""
     return 0.5 * (log_var + (target - mean) ** 2 / log_var.exp()).mean()
+
+
+def compute_losses(
+    out: ModelOutput, targets: list[Target], hp_loss_weight: float, device: torch.device,
+) -> dict[str, torch.Tensor]:
+    """Losses for whichever value head produced `out`. The "loss" key is the total."""
+    if out.mean is not None:
+        legacy = torch.tensor([t.legacy_value for t in targets], dtype=torch.float32, device=device)
+        return {"loss": gaussian_nll_loss(out.mean, out.log_var, legacy)}
+
+    outcome_target = torch.tensor([t.outcome_class for t in targets], dtype=torch.long, device=device)
+    hp_target = torch.tensor([t.hp_at_floor_end for t in targets], dtype=torch.long, device=device)
+    outcome_loss = F.cross_entropy(out.outcome_logits, outcome_target)
+    hp_loss = F.cross_entropy(out.hp_logits, hp_target)
+    return {
+        "loss": outcome_loss + hp_loss_weight * hp_loss,
+        "outcome_loss": outcome_loss,
+        "hp_loss": hp_loss,
+        "mean_pred_win_prob": out.p_win().mean(),
+    }
 
 
 def main():
@@ -89,6 +131,12 @@ def main():
     parser.add_argument("--num-heads", type=int, default=4)
     parser.add_argument("--num-layers", type=int, default=2)
     parser.add_argument("--runs-dir", type=str, default="runs")
+    parser.add_argument("--value-head", choices=VALUE_HEADS, default="outcome",
+                        help="'outcome' (win/death-floor classifier) or 'gaussian' (legacy floor + hp)")
+    parser.add_argument("--progress-weight", type=float, default=0.5,
+                        help="Outcome head only: utility weight on floor progress; the rest goes to P(win)")
+    parser.add_argument("--hp-loss-weight", type=float, default=0.25,
+                        help="Outcome head only: weight of the auxiliary HP-at-floor-end loss")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -108,6 +156,7 @@ def main():
         model_dim=args.model_dim,
         num_heads=args.num_heads,
         num_layers=args.num_layers,
+        value_head=args.value_head,
     )
     model = StateEncoder(config).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
@@ -129,11 +178,13 @@ def main():
             combat_only=args.combat_only,
             encounter=args.encounter,
             max_steps=args.max_steps,
+            value_head=args.value_head,
+            progress_weight=args.progress_weight,
         )
 
         model.eval()
         states, actions, game_results = self_play_epoch(
-            worker, model, args.iterations_per_step, args.num_games)
+            worker, model, args.iterations_per_step, args.num_games, args.progress_weight)
 
         # Compute training targets from raw game results
         targets = compute_targets(states, actions, game_results)
@@ -153,7 +204,11 @@ def main():
             avg_hp = sum(r["hp"] for r in game_results) / n
             avg_steps = sum(r["num_steps"] for r in game_results) / n
 
+            reached_boss = sum(1 for r in game_results if r["floor"] >= MAX_FLOOR)
+
             writer.add_scalar("selfplay/win_rate", wins / n, epoch)
+            writer.add_scalar("selfplay/reached_boss_rate", reached_boss / n, epoch)
+            writer.add_scalar("selfplay/boss_win_rate", wins / reached_boss if reached_boss else 0.0, epoch)
             writer.add_scalar("selfplay/avg_floor", avg_floor, epoch)
             writer.add_scalar("selfplay/max_floor", max_floor, epoch)
             writer.add_scalar("selfplay/avg_hp_at_end", avg_hp, epoch)
@@ -175,23 +230,25 @@ def main():
 
         model.train()
         t1 = time.time()
-        total_loss = 0.0
+        totals: dict[str, float] = {}
         for _ in range(args.train_steps_per_epoch):
             batch_states, batch_targets = replay_buffer.sample(args.batch_size)
-            batch_target_tensor = torch.tensor(batch_targets, dtype=torch.float32, device=device)
 
-            mean, log_var = model(batch_states)
-            loss = gaussian_nll_loss(mean, log_var, batch_target_tensor)
+            out = model(batch_states)
+            losses = compute_losses(out, batch_targets, args.hp_loss_weight, device)
 
             optimizer.zero_grad()
-            loss.backward()
+            losses["loss"].backward()
             optimizer.step()
-            total_loss += loss.item()
+            for k, v in losses.items():
+                totals[k] = totals.get(k, 0.0) + v.item()
 
-        avg_loss = total_loss / args.train_steps_per_epoch
+        steps = args.train_steps_per_epoch
+        avg_loss = totals["loss"] / steps
         train_time = time.time() - t1
 
-        writer.add_scalar("train/loss", avg_loss, epoch)
+        for k, v in totals.items():
+            writer.add_scalar(f"train/{k}", v / steps, epoch)
         writer.add_scalar("train/buffer_size", len(replay_buffer), epoch)
         writer.add_scalar("timing/selfplay_s", selfplay_time, epoch)
         writer.add_scalar("timing/train_s", train_time, epoch)

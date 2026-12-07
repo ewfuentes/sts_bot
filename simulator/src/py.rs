@@ -3,7 +3,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::types::PyDict;
 
 use crate::action::Action;
-use crate::mcts_adapter::{StsState, make_combat_state};
+use crate::mcts_adapter::{
+    StsState, TerminalValue, make_combat_state, is_victory, MAX_FLOOR, DEFAULT_PROGRESS_WEIGHT,
+};
 use crate::screen::Screen;
 use crate::state::GameState;
 
@@ -44,6 +46,21 @@ impl PyGameState {
         let actions = self.inner.available_actions();
         serde_json::to_string(&actions)
             .map_err(|e| PyValueError::new_err(format!("Serialization error: {e}")))
+    }
+
+    #[getter]
+    fn hp(&self) -> u16 {
+        self.inner.hp
+    }
+
+    #[getter]
+    fn max_hp(&self) -> u16 {
+        self.inner.max_hp
+    }
+
+    #[getter]
+    fn floor(&self) -> u8 {
+        self.inner.floor
     }
 
     /// Determinize all unordered pools by shuffling with the given seed.
@@ -121,12 +138,16 @@ struct MctsWorker {
     num_roots: usize,
     exploration_constant: f64,
     max_steps: u64,
+    /// How terminal states are scored; matches the model's value head.
+    terminal: TerminalValue,
 }
 
 #[pymethods]
 impl MctsWorker {
+    /// `value_head` selects the terminal value scale: "gaussian" (legacy floor + hp/max_hp)
+    /// or "outcome" (utility in [0, 1] with the given progress_weight).
     #[new]
-    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500))]
+    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT))]
     fn new(
         num_games: usize,
         num_roots: usize,
@@ -135,7 +156,18 @@ impl MctsWorker {
         combat_only: bool,
         encounter: Option<String>,
         max_steps: u64,
+        value_head: &str,
+        progress_weight: f64,
     ) -> PyResult<Self> {
+        let terminal = match value_head {
+            "gaussian" => TerminalValue::Progress,
+            "outcome" => TerminalValue::Outcome { progress_weight },
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "Unknown value_head {other:?}; expected \"gaussian\" or \"outcome\""
+                )))
+            }
+        };
         let mut sessions = Vec::with_capacity(num_games);
         for i in 0..num_games {
             let seed_i = seed.wrapping_add(i as u64);
@@ -162,6 +194,7 @@ impl MctsWorker {
             num_roots,
             exploration_constant,
             max_steps,
+            terminal,
         })
     }
 
@@ -181,7 +214,7 @@ impl MctsWorker {
                 let leaf_node = &tree.nodes[leaf_idx];
 
                 if leaf_node.state.is_terminal() {
-                    let val = leaf_node.state.terminal_value();
+                    let val = self.terminal.of(&leaf_node.state.inner);
                     tree.backprop(leaf_idx, val);
                 } else {
                     self.pending_leaves.push(PendingLeaf {
@@ -204,6 +237,7 @@ impl MctsWorker {
         use rayon::prelude::*;
 
         let exploration_constant = self.exploration_constant;
+        let terminal = self.terminal;
 
         // Collect mutable refs to all (tree, seed) pairs for active games
         let tree_tasks: Vec<_> = self.sessions.iter_mut()
@@ -222,14 +256,14 @@ impl MctsWorker {
             use mcts::Evaluator;
             use rand::SeedableRng;
 
-            let evaluator = StsRandomEvaluator;
+            let evaluator = StsRandomEvaluator { terminal };
             let mut rng = rand::rngs::SmallRng::seed_from_u64(rng_seed);
 
             for _ in 0..num_iterations {
                 let leaf_idx = tree.select_and_expand(exploration_constant);
                 let leaf_node = &tree.nodes[leaf_idx];
                 let val = if leaf_node.state.is_terminal() {
-                    leaf_node.state.terminal_value()
+                    terminal.of(&leaf_node.state.inner)
                 } else {
                     evaluator.evaluate(&leaf_node.state, &mut rng)
                 };
@@ -311,7 +345,7 @@ impl MctsWorker {
 
             // Check terminal or step limit
             let finished = if session.base_state.is_terminal() {
-                let victory = matches!(session.base_state.inner.current_screen(), Screen::GameOver { victory: true });
+                let victory = is_victory(&session.base_state.inner);
                 session.result = Some(TerminalResult {
                     victory,
                     hp: session.base_state.inner.hp,
@@ -720,5 +754,7 @@ pub fn sts_simulator(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(all_monster_ids, m)?)?;
     m.add_function(wrap_pyfunction!(all_power_ids, m)?)?;
     m.add_function(wrap_pyfunction!(extract_token_data, m)?)?;
+    m.add("MAX_FLOOR", MAX_FLOOR)?;
+    m.add("DEFAULT_PROGRESS_WEIGHT", DEFAULT_PROGRESS_WEIGHT)?;
     Ok(())
 }

@@ -66,7 +66,7 @@ fn main() {
             let mut root_state = current.clone();
             // Re-determinize with a different seed per root
             root_state.inner.determinize(seed.wrapping_add(root_seed).wrapping_add(turn as u64 * 1000));
-            let evaluator = StsRandomEvaluator;
+            let evaluator = StsRandomEvaluator::default();
             let mut rng = rand::rngs::SmallRng::seed_from_u64(seed.wrapping_add(root_seed));
             mcts::search(&config, &root_state, &evaluator, &mut rng)
         }).collect();
