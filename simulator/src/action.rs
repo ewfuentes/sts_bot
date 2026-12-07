@@ -35,6 +35,13 @@ pub enum Action {
     TakeReward {
         choice_index: u8,
     },
+    /// Take a card from a combat card reward without opening a sub-screen.
+    /// Offered only when the reward's cards are known (offline simulation).
+    TakeRewardCard {
+        card: Card,
+        reward_index: u8,
+        card_index: u8,
+    },
     PickBossRelic {
         choice_index: u8,
     },
@@ -130,6 +137,11 @@ impl Action {
             Action::TakeCard { choice_index, .. } => format!("choose {}", choice_index),
             Action::SkipCardReward => "skip".to_string(),
             Action::TakeReward { choice_index, .. } => format!("choose {}", choice_index),
+            // Two steps in the live game (open the reward, then pick the card). The live
+            // game hides reward cards until opened, so translated states never offer this.
+            Action::TakeRewardCard { reward_index, card_index, .. } => {
+                format!("choose {}\nchoose {}", reward_index, card_index)
+            }
             Action::PickBossRelic { choice_index, .. } => format!("choose {}", choice_index),
             Action::SkipBossRelic => "skip".to_string(),
             Action::BuyCard { choice_index, .. } => format!("choose {}", choice_index),

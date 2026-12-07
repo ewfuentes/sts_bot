@@ -560,6 +560,14 @@ fn format_action(action: &Action, state: &GameState) -> String {
             )
         }
         Action::SkipCardReward => "Skip card reward".into(),
+        Action::TakeRewardCard { card, reward_index, .. } => {
+            format!(
+                "Take {}{} (reward {})",
+                card.name,
+                if card.upgraded { "+" } else { "" },
+                reward_index
+            )
+        }
         Action::TakeReward { choice_index, .. } => {
             if let Screen::CombatRewards { rewards } = state.current_screen() {
                 let idx = *choice_index as usize;
