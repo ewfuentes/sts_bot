@@ -57,6 +57,58 @@ fn skip_card_reward() {
     assert!(matches!(state.current_screen(), Screen::Complete));
 }
 
+/// Play random actions from a fresh game until the first combat rewards screen
+/// that offers a card reward. Returns None if the game ends first.
+fn play_to_card_reward(seed: u64) -> Option<GameState> {
+    use rand::{rngs::SmallRng, Rng, SeedableRng};
+    let mut state = GameState::new_ironclad_game(seed);
+    let mut rng = SmallRng::seed_from_u64(seed);
+    for _ in 0..2000 {
+        if let Screen::CombatRewards { rewards } = state.current_screen() {
+            if rewards.iter().any(|r| r.reward_type.ends_with("CARD")) {
+                return Some(state);
+            }
+        }
+        let actions = state.available_actions();
+        if actions.is_empty() {
+            return None;
+        }
+        // Never skip a card reward on the way, so the reward we stop at is fresh.
+        let actions: Vec<_> = actions.into_iter().filter(|a| !matches!(a, Action::SkipCardReward)).collect();
+        state.apply(&actions[rng.random_range(0..actions.len())]);
+    }
+    None
+}
+
+#[test]
+fn skipped_card_reward_reopens_with_same_cards() {
+    let mut state = (0..50).find_map(play_to_card_reward).expect("no seed reached a card reward");
+    let open = state.available_actions().into_iter()
+        .find(|a| match (a, state.current_screen()) {
+            (Action::TakeReward { choice_index, .. }, Screen::CombatRewards { rewards }) =>
+                rewards[*choice_index as usize].reward_type.ends_with("CARD"),
+            _ => false,
+        })
+        .unwrap();
+
+    state.apply(&open);
+    let first = match state.current_screen() {
+        Screen::CardReward { cards } => cards.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+        other => panic!("Expected CardReward, got {:?}", other),
+    };
+    assert_eq!(first.len(), 3);
+
+    state.apply(&Action::SkipCardReward);
+    assert!(matches!(state.current_screen(), Screen::CombatRewards { .. }));
+
+    state.apply(&open);
+    let second = match state.current_screen() {
+        Screen::CardReward { cards } => cards.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+        other => panic!("Expected CardReward, got {:?}", other),
+    };
+    assert_eq!(first, second, "reopening a skipped card reward must show the same cards");
+}
+
 #[test]
 fn neow_choose_card_opens_card_reward() {
     let json = serde_json::json!({

@@ -204,6 +204,27 @@ impl RewardPools {
             .collect()
     }
 
+    /// Draw the cards offered by a combat card reward of the given type
+    /// ("CARD", "UPGRADED_CARD" or "RARE_CARD").
+    pub fn draw_card_reward_of_type(&mut self, reward_type: &str) -> Vec<Card> {
+        match reward_type {
+            "RARE_CARD" => (0..3)
+                .filter_map(|_| {
+                    let id = self.rare_deck.draw()?;
+                    Some(Card { id: id.clone(), name: id, cost: 0, card_type: "UNKNOWN".to_string(), upgraded: false })
+                })
+                .collect(),
+            "UPGRADED_CARD" => {
+                let mut cards = self.draw_card_reward(3);
+                for c in &mut cards {
+                    c.upgraded = true;
+                }
+                cards
+            }
+            _ => self.draw_card_reward(3),
+        }
+    }
+
     /// Draw the next relic from the relic deck.
     pub fn draw_relic(&mut self) -> Option<String> {
         self.relic_deck.draw()
@@ -654,12 +675,7 @@ impl GameState {
                             if let Some(pools) = &mut self.reward_pools {
                                 let rewards: Vec<crate::screen::Reward> = (0..3).filter_map(|_| {
                                     let id = pools.potion_deck.draw()?;
-                                    Some(crate::screen::Reward {
-                                        reward_type: "POTION".to_string(),
-                                        gold: None,
-                                        relic: None,
-                                        potion: Some(Potion { id: id.clone(), name: id }),
-                                    })
+                                    Some(crate::screen::Reward::potion(Potion { id: id.clone(), name: id }))
                                 }).collect();
                                 self.set_screen(Screen::CombatRewards { rewards });
                             }
@@ -762,28 +778,9 @@ impl GameState {
                                 }
                             }
                             "CARD" | "UPGRADED_CARD" | "RARE_CARD" => {
-                                // Open card selection sub-screen; reward removed when card is taken
-                                let cards = if let Some(pools) = &mut self.reward_pools {
-                                    match reward.reward_type.as_str() {
-                                        "RARE_CARD" => {
-                                            (0..3).filter_map(|_| {
-                                                let id = pools.rare_deck.draw()?;
-                                                Some(Card { id: id.clone(), name: id, cost: 0, card_type: "UNKNOWN".to_string(), upgraded: false })
-                                            }).collect()
-                                        }
-                                        "UPGRADED_CARD" => {
-                                            let mut cards = pools.draw_card_reward(3);
-                                            for c in &mut cards {
-                                                c.upgraded = true;
-                                            }
-                                            cards
-                                        }
-                                        _ => pools.draw_card_reward(3),
-                                    }
-                                } else {
-                                    vec![]
-                                };
-                                self.push_screen(Screen::CardReward { cards });
+                                // Open card selection sub-screen with the cards drawn when the
+                                // rewards screen was created; reward removed when a card is taken.
+                                self.push_screen(Screen::CardReward { cards: reward.cards });
                                 taken = false; // don't remove yet
                             }
                             _ => {}
@@ -2651,11 +2648,11 @@ impl GameState {
                         rewards.push(Reward::potion(Potion { id: id.clone(), name: id }));
                     }
                 }
-                rewards.push(Reward::card());
+                rewards.push(Reward::card(self.draw_reward_cards("CARD")));
             }
             "UNKNOWN_ELITE" => {
                 rewards.push(Reward::gold(1));
-                rewards.push(Reward::upgraded_card());
+                rewards.push(Reward::upgraded_card(self.draw_reward_cards("UPGRADED_CARD")));
                 if let Some(pools) = &mut self.reward_pools {
                     if let Some(id) = pools.draw_relic() {
                         rewards.push(Reward::relic(Relic {
@@ -2673,7 +2670,7 @@ impl GameState {
                 let is_elite = other.contains("Elite") || other.contains("Nob") || other.contains("Lagavulin") || other.contains("Sentries");
                 if is_elite {
                     rewards.push(Reward::gold(1));
-                    rewards.push(Reward::upgraded_card());
+                    rewards.push(Reward::upgraded_card(self.draw_reward_cards("UPGRADED_CARD")));
                     if let Some(pools) = &mut self.reward_pools {
                         if let Some(id) = pools.draw_relic() {
                             rewards.push(Reward::relic(Relic {
@@ -2689,12 +2686,21 @@ impl GameState {
                             rewards.push(Reward::potion(Potion { id: id.clone(), name: id }));
                         }
                     }
-                    rewards.push(Reward::card());
+                    rewards.push(Reward::card(self.draw_reward_cards("CARD")));
                 }
             }
         }
 
         rewards
+    }
+
+    /// Cards for a combat card reward, drawn up front so the offer is fixed.
+    /// Empty when there are no reward pools (e.g. states translated from the live game).
+    fn draw_reward_cards(&mut self, reward_type: &str) -> Vec<Card> {
+        self.reward_pools
+            .as_mut()
+            .map(|pools| pools.draw_card_reward_of_type(reward_type))
+            .unwrap_or_default()
     }
 
     fn generate_shop(&mut self) -> Screen {

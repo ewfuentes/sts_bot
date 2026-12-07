@@ -258,26 +258,33 @@ pub struct Reward {
     pub gold: Option<u16>,
     pub relic: Option<crate::types::Relic>,
     pub potion: Option<crate::types::Potion>,
+    /// Cards offered by a CARD / UPGRADED_CARD / RARE_CARD reward. Drawn when the
+    /// rewards screen is created, so skipping and reopening shows the same cards.
+    #[serde(default)]
+    pub cards: Vec<Card>,
 }
 
 impl Reward {
+    fn new(reward_type: &str) -> Self {
+        Reward { reward_type: reward_type.into(), gold: None, relic: None, potion: None, cards: Vec::new() }
+    }
     pub fn gold(amount: u16) -> Self {
-        Reward { reward_type: "GOLD".into(), gold: Some(amount), relic: None, potion: None }
+        Reward { gold: Some(amount), ..Reward::new("GOLD") }
     }
-    pub fn card() -> Self {
-        Reward { reward_type: "CARD".into(), gold: None, relic: None, potion: None }
+    pub fn card(cards: Vec<Card>) -> Self {
+        Reward { cards, ..Reward::new("CARD") }
     }
-    pub fn upgraded_card() -> Self {
-        Reward { reward_type: "UPGRADED_CARD".into(), gold: None, relic: None, potion: None }
+    pub fn upgraded_card(cards: Vec<Card>) -> Self {
+        Reward { cards, ..Reward::new("UPGRADED_CARD") }
     }
-    pub fn rare_card() -> Self {
-        Reward { reward_type: "RARE_CARD".into(), gold: None, relic: None, potion: None }
+    pub fn rare_card(cards: Vec<Card>) -> Self {
+        Reward { cards, ..Reward::new("RARE_CARD") }
     }
     pub fn potion(p: crate::types::Potion) -> Self {
-        Reward { reward_type: "POTION".into(), gold: None, relic: None, potion: Some(p) }
+        Reward { potion: Some(p), ..Reward::new("POTION") }
     }
     pub fn relic(r: crate::types::Relic) -> Self {
-        Reward { reward_type: "RELIC".into(), gold: None, relic: Some(r), potion: None }
+        Reward { relic: Some(r), ..Reward::new("RELIC") }
     }
 }
 
