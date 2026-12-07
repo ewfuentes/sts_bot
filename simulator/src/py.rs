@@ -131,6 +131,105 @@ impl GameSession {
     }
 }
 
+/// Advance one game by a move: aggregate root visits, apply the most-visited
+/// action, record it, then either finish the game or rebuild its trees.
+/// Returns (action, visits, finished), or None if the game had already finished.
+fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> Option<(Action, u32, bool)> {
+    use std::collections::HashMap;
+
+    if session.result.is_some() {
+        return None;
+    }
+
+    // Aggregate visit counts across all roots
+    let mut aggregated: HashMap<String, (u32, Action)> = HashMap::new();
+    for tree in &session.roots {
+        for (action, visits) in tree.root_action_visits() {
+            let key = format!("{:?}", action);
+            let entry = aggregated.entry(key).or_insert((0, action.clone()));
+            entry.0 += visits;
+        }
+    }
+
+    // Pick best action by total visits
+    let (_, (visits, best_action)) = aggregated
+        .iter()
+        .max_by_key(|(_, (v, _))| *v)
+        .unwrap_or_else(|| {
+            let screen = session.base_state.inner.current_screen();
+            let actions = session.base_state.inner.available_actions();
+            let state_json = serde_json::to_string(&session.base_state.inner).unwrap_or_default();
+            panic!(
+                "no actions aggregated in step_games\n\
+                 screen: {:?}\n\
+                 available_actions: {:?}\n\
+                 turn: {}, seed: {}\n\
+                 state_json: {}",
+                std::mem::discriminant(screen),
+                actions,
+                session.turn,
+                session.seed,
+                state_json,
+            );
+        });
+    let best_action = best_action.clone();
+    let best_visits = *visits;
+
+    // Record (state, action) in trajectory
+    if let Some(last) = session.trajectory.last_mut() {
+        last.1 = Some(best_action.clone());
+    }
+
+    // Apply action to base state
+    session.base_state.inner.apply(&best_action);
+
+    // Check terminal or step limit
+    let finished = if session.base_state.is_terminal() {
+        let victory = is_victory(&session.base_state.inner);
+        session.result = Some(TerminalResult {
+            victory,
+            hp: session.base_state.inner.hp,
+            max_hp: session.base_state.inner.max_hp,
+            floor: session.base_state.inner.floor,
+            timed_out: false,
+        });
+        session.trajectory.push((session.base_state.inner.clone(), None));
+        true
+    } else if session.turn >= max_steps {
+        eprintln!(
+            "TIMEOUT: seed={}, steps={}, floor={}, hp={}/{}",
+            session.seed, session.turn, session.base_state.inner.floor,
+            session.base_state.inner.hp, session.base_state.inner.max_hp,
+        );
+        session.result = Some(TerminalResult {
+            victory: false,
+            hp: session.base_state.inner.hp,
+            max_hp: session.base_state.inner.max_hp,
+            floor: session.base_state.inner.floor,
+            timed_out: true,
+        });
+        session.trajectory.push((session.base_state.inner.clone(), None));
+        true
+    } else {
+        session.trajectory.push((session.base_state.inner.clone(), None));
+        session.turn += 1;
+        session.roots = GameSession::build_trees(
+            &session.base_state,
+            num_roots,
+            session.seed,
+            session.turn,
+        );
+        false
+    };
+
+    if finished {
+        // A finished game is never searched again; free its trees now.
+        session.roots = Vec::new();
+    }
+
+    Some((best_action, best_visits, finished))
+}
+
 #[pyclass]
 struct MctsWorker {
     sessions: Vec<GameSession>,
@@ -201,32 +300,47 @@ impl MctsWorker {
     /// Select and expand one leaf per tree for all active games.
     /// Terminal leaves are backpropped immediately in Rust.
     /// Returns non-terminal leaf states (1:1 with internal pending_leaves).
-    fn select_leaves(&mut self) -> Vec<PyGameState> {
+    /// Games are processed in parallel; leaves are returned in (game, root) order.
+    fn select_leaves(&mut self, py: Python<'_>) -> Vec<PyGameState> {
+        use rayon::prelude::*;
+
         self.pending_leaves.clear();
+        let exploration_constant = self.exploration_constant;
+        let terminal = self.terminal;
+        let sessions = &mut self.sessions;
+
+        let per_game: Vec<Vec<(PendingLeaf, GameState)>> = py.allow_threads(|| {
+            sessions
+                .par_iter_mut()
+                .enumerate()
+                .map(|(game_idx, session)| {
+                    let mut leaves = Vec::new();
+                    if session.result.is_some() {
+                        return leaves;
+                    }
+                    for (root_idx, tree) in session.roots.iter_mut().enumerate() {
+                        let leaf_idx = tree.select_and_expand(exploration_constant);
+                        let leaf_node = &tree.nodes[leaf_idx];
+
+                        if leaf_node.state.is_terminal() {
+                            let val = terminal.of(&leaf_node.state.inner);
+                            tree.backprop(leaf_idx, val);
+                        } else {
+                            leaves.push((
+                                PendingLeaf { game_idx, root_idx, leaf_node_idx: leaf_idx },
+                                leaf_node.state.inner.clone(),
+                            ));
+                        }
+                    }
+                    leaves
+                })
+                .collect()
+        });
+
         let mut leaf_states = Vec::new();
-
-        for (game_idx, session) in self.sessions.iter_mut().enumerate() {
-            if session.result.is_some() {
-                continue;
-            }
-            for (root_idx, tree) in session.roots.iter_mut().enumerate() {
-                let leaf_idx = tree.select_and_expand(self.exploration_constant);
-                let leaf_node = &tree.nodes[leaf_idx];
-
-                if leaf_node.state.is_terminal() {
-                    let val = self.terminal.of(&leaf_node.state.inner);
-                    tree.backprop(leaf_idx, val);
-                } else {
-                    self.pending_leaves.push(PendingLeaf {
-                        game_idx,
-                        root_idx,
-                        leaf_node_idx: leaf_idx,
-                    });
-                    leaf_states.push(PyGameState {
-                        inner: leaf_node.state.inner.clone(),
-                    });
-                }
-            }
+        for (pending, inner) in per_game.into_iter().flatten() {
+            self.pending_leaves.push(pending);
+            leaf_states.push(PyGameState { inner });
         }
         leaf_states
     }
@@ -291,97 +405,22 @@ impl MctsWorker {
 
     /// Aggregate visits, pick best action, apply it, rebuild trees.
     /// Returns a list of dicts with info about each stepped game.
+    /// Games are stepped in parallel; the returned dicts are in game order.
     fn step_games<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
-        use std::collections::HashMap;
+        use rayon::prelude::*;
 
-        let mut results = Vec::new();
+        let num_roots = self.num_roots;
+        let max_steps = self.max_steps;
+        let sessions = &mut self.sessions;
+        let stepped: Vec<(Action, u32, bool)> = py.allow_threads(|| {
+            sessions
+                .par_iter_mut()
+                .filter_map(|session| step_session(session, num_roots, max_steps))
+                .collect()
+        });
 
-        for session in self.sessions.iter_mut() {
-            if session.result.is_some() {
-                continue;
-            }
-
-            // Aggregate visit counts across all roots
-            let mut aggregated: HashMap<String, (u32, Action)> = HashMap::new();
-            for tree in &session.roots {
-                for (action, visits) in tree.root_action_visits() {
-                    let key = format!("{:?}", action);
-                    let entry = aggregated.entry(key).or_insert((0, action.clone()));
-                    entry.0 += visits;
-                }
-            }
-
-            // Pick best action by total visits
-            let (_, (visits, best_action)) = aggregated
-                .iter()
-                .max_by_key(|(_, (v, _))| *v)
-                .unwrap_or_else(|| {
-                    let screen = session.base_state.inner.current_screen();
-                    let actions = session.base_state.inner.available_actions();
-                    let state_json = serde_json::to_string(&session.base_state.inner).unwrap_or_default();
-                    panic!(
-                        "no actions aggregated in step_games\n\
-                         screen: {:?}\n\
-                         available_actions: {:?}\n\
-                         turn: {}, seed: {}\n\
-                         state_json: {}",
-                        std::mem::discriminant(screen),
-                        actions,
-                        session.turn,
-                        session.seed,
-                        state_json,
-                    );
-                });
-            let best_action = best_action.clone();
-            let best_visits = *visits;
-
-            // Record (state, action) in trajectory
-            if let Some(last) = session.trajectory.last_mut() {
-                last.1 = Some(best_action.clone());
-            }
-
-            // Apply action to base state
-            session.base_state.inner.apply(&best_action);
-
-            // Check terminal or step limit
-            let finished = if session.base_state.is_terminal() {
-                let victory = is_victory(&session.base_state.inner);
-                session.result = Some(TerminalResult {
-                    victory,
-                    hp: session.base_state.inner.hp,
-                    max_hp: session.base_state.inner.max_hp,
-                    floor: session.base_state.inner.floor,
-                    timed_out: false,
-                });
-                session.trajectory.push((session.base_state.inner.clone(), None));
-                true
-            } else if session.turn >= self.max_steps {
-                eprintln!(
-                    "TIMEOUT: seed={}, steps={}, floor={}, hp={}/{}",
-                    session.seed, session.turn, session.base_state.inner.floor,
-                    session.base_state.inner.hp, session.base_state.inner.max_hp,
-                );
-                session.result = Some(TerminalResult {
-                    victory: false,
-                    hp: session.base_state.inner.hp,
-                    max_hp: session.base_state.inner.max_hp,
-                    floor: session.base_state.inner.floor,
-                    timed_out: true,
-                });
-                session.trajectory.push((session.base_state.inner.clone(), None));
-                true
-            } else {
-                session.trajectory.push((session.base_state.inner.clone(), None));
-                session.turn += 1;
-                session.roots = GameSession::build_trees(
-                    &session.base_state,
-                    self.num_roots,
-                    session.seed,
-                    session.turn,
-                );
-                false
-            };
-
+        let mut results = Vec::with_capacity(stepped.len());
+        for (best_action, best_visits, finished) in stepped {
             let dict = PyDict::new(py);
             let action_json = serde_json::to_string(&best_action)
                 .map_err(|e| PyValueError::new_err(format!("Serialization error: {e}")))?;

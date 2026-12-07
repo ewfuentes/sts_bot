@@ -48,6 +48,15 @@ def _embed(embedding: nn.Embedding, indices: torch.Tensor) -> torch.Tensor:
     return embedding(indices.to(_device(embedding)))
 
 
+def _padding_mask(lengths, max_len: int, device: torch.device) -> torch.Tensor:
+    """(batch, max_len) bool mask, True at padding: position >= that row's length.
+
+    Built in one vectorized op; a per-row Python loop costs one GPU kernel per row.
+    """
+    lengths = torch.as_tensor(lengths, dtype=torch.long, device=device)
+    return torch.arange(max_len, device=device).unsqueeze(0) >= lengths.unsqueeze(1)
+
+
 PLAYER_FIELDS = ["hp", "max_hp", "gold", "floor"]
 
 # Outcome classes: index f (0..=MAX_FLOOR) = lost on floor f, last index = win.
@@ -183,9 +192,7 @@ class StateEncoder(nn.Module):
         tokens = (_embed(self.card_id_embedding, deck_indices)
                   + _embed(self.token_type_embedding,
                            torch.tensor(self.idx_from_token_type["deck"])).unsqueeze(0).unsqueeze(0))
-        mask = torch.ones(batch, deck_indices.shape[1], dtype=torch.bool, device=dev)
-        for i, length in enumerate(td.deck_lengths):
-            mask[i, :length] = False
+        mask = _padding_mask(td.deck_lengths, deck_indices.shape[1], dev)
         return tokens, mask
 
     def _featurize_combat_scalars(self, td: sts.TokenData, batch: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -215,9 +222,7 @@ class StateEncoder(nn.Module):
         pile_type_idx = pile_type_map[torch.tensor(td.pile_type_indices, dtype=torch.long)]
         tokens = (_embed(self.card_id_embedding, pile_card_idx)
                   + _embed(self.token_type_embedding, pile_type_idx))
-        mask = torch.ones(batch, pile_card_idx.shape[1], dtype=torch.bool, device=dev)
-        for i, length in enumerate(td.pile_lengths):
-            mask[i, :length] = False
+        mask = _padding_mask(td.pile_lengths, pile_card_idx.shape[1], dev)
         return tokens, mask
 
     def _featurize_monsters(self, td: sts.TokenData, batch: int) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -250,7 +255,6 @@ class StateEncoder(nn.Module):
         scalar_encoded = fourier_encode(m_scalars, num_freqs).to(dev)
 
         m_tokens = torch.zeros(batch, max_monster_tokens, self.model_dim, device=dev)
-        m_mask = torch.ones(batch, max_monster_tokens, dtype=torch.bool, device=dev)
 
         for j in range(int(max_m)):
             offset = j * tokens_per_m
@@ -260,10 +264,8 @@ class StateEncoder(nn.Module):
                                                 + scalar_type_embeds[k]
                                                 + pos_embeds[:, j])
 
-        for i in range(batch):
-            n_alive = int(td.monster_counts[i])
-            m_mask[i, :n_alive * tokens_per_m] = False
-
+        m_mask = _padding_mask([int(n) * tokens_per_m for n in td.monster_counts],
+                               max_monster_tokens, dev)
         return m_tokens, m_mask
 
     def _featurize_monster_intents(self, td: sts.TokenData, batch: int) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -284,9 +286,7 @@ class StateEncoder(nn.Module):
         tokens = (_embed(self.intent_embedding, intent_idx)
                   + intent_type_embed
                   + _embed(self.token_type_embedding, pos_type_lut[m_pos_idx]))
-        mask = torch.ones(batch, int(max_m), dtype=torch.bool, device=dev)
-        for i in range(batch):
-            mask[i, :int(td.monster_counts[i])] = False
+        mask = _padding_mask(td.monster_counts, int(max_m), dev)
         return tokens, mask
 
     def _featurize_player_powers(self, td: sts.TokenData, batch: int) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -305,9 +305,7 @@ class StateEncoder(nn.Module):
                   + _embed(self.power_id_embedding, power_idx)
                   + _embed(self.token_type_embedding,
                            torch.tensor(self.idx_from_token_type["player_power"])))
-        mask = torch.ones(batch, int(max_pp), dtype=torch.bool, device=dev)
-        for i in range(batch):
-            mask[i, :int(td.player_power_counts[i])] = False
+        mask = _padding_mask(td.player_power_counts, int(max_pp), dev)
         return tokens, mask
 
     def _featurize_monster_powers(self, td: sts.TokenData, batch: int) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -332,9 +330,7 @@ class StateEncoder(nn.Module):
                   + _embed(self.token_type_embedding, pos_type_lut[pos_idx])
                   + _embed(self.token_type_embedding,
                            torch.tensor(self.idx_from_token_type["monster_power"])))
-        mask = torch.ones(batch, int(max_mp), dtype=torch.bool, device=dev)
-        for i in range(batch):
-            mask[i, :int(td.monster_power_counts[i])] = False
+        mask = _padding_mask(td.monster_power_counts, int(max_mp), dev)
         return tokens, mask
 
     def featurize_game_state(self, states: list[sts.GameState]) -> tuple[torch.Tensor, torch.Tensor]:
