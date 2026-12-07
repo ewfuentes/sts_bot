@@ -2217,9 +2217,9 @@ impl GameState {
                 }
             }
             Effect::ShuffleDiscardIntoDraw => {
-                if let Some(Screen::Combat { draw_pile, discard_pile, player_powers, .. }) = find_combat_in(&mut self.screen) {
+                if let Some(Screen::Combat { draw_pile, discard_pile, player_powers, rng, .. }) = find_combat_in(&mut self.screen) {
                     draw_pile.append(discard_pile);
-                    draw_pile.reverse();
+                    rng.shuffle(draw_pile);
 
                     let triggered = power_db::collect_triggered_effects(
                         power_db::Trigger::OnShuffle,
