@@ -1,16 +1,27 @@
-"""Ring buffer for training data, storing GameState objects and scalar targets."""
+"""Ring buffer for training data, storing GameState objects and raw outcome targets.
+
+Targets are stored as raw outcomes (outcome class, HP at end of floor), not as a
+utility, so the utility can change during training without relabeling the buffer.
+"""
 
 import random
+from typing import NamedTuple
+
+
+class Target(NamedTuple):
+    outcome_class: int  # see model.outcome_class
+    hp_at_floor_end: int  # HP when the state's floor ended (0 if the run died on it)
+    legacy_value: float  # final floor + hp/max_hp, for the "gaussian" value head
 
 
 class ReplayBuffer:
     def __init__(self, capacity: int):
         self.capacity = capacity
         self.states: list = []
-        self.targets: list[float] = []
+        self.targets: list[Target] = []
         self.pos = 0
 
-    def add(self, state, target: float):
+    def add(self, state, target: Target):
         if len(self.states) < self.capacity:
             self.states.append(state)
             self.targets.append(target)
@@ -19,11 +30,11 @@ class ReplayBuffer:
             self.targets[self.pos] = target
         self.pos = (self.pos + 1) % self.capacity
 
-    def add_batch(self, states: list, targets: list[float]):
+    def add_batch(self, states: list, targets: list[Target]):
         for s, t in zip(states, targets):
             self.add(s, t)
 
-    def sample(self, batch_size: int) -> tuple[list, list[float]]:
+    def sample(self, batch_size: int) -> tuple[list, list[Target]]:
         """Sample a random batch. Returns (states, targets)."""
         n = min(batch_size, len(self))
         indices = random.sample(range(len(self)), n)

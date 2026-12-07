@@ -228,9 +228,16 @@ fn draw(frame: &mut Frame, app: &App) {
             let prefix = if i == app.selected { "▸ " } else { "  " };
             let action_str = format_action(action, &app.state);
 
-            let label = if let Some(&(mean, log_var)) = app.action_values.get(i) {
-                let std = (log_var / 2.0).exp();
-                format!("{}{} [{:.2} ± {:.2}]", prefix, action_str, mean, std)
+            let value_head = app.evaluator.as_ref().map(|e| e.value_head.as_str());
+            let label = if let Some(&(a, b)) = app.action_values.get(i) {
+                if value_head == Some("outcome") {
+                    // (utility, p_win)
+                    format!("{}{} [U {:.2} | win {:.0}%]", prefix, action_str, a, b * 100.0)
+                } else {
+                    // (mean, log_var)
+                    let std = (b / 2.0).exp();
+                    format!("{}{} [{:.2} ± {:.2}]", prefix, action_str, a, std)
+                }
             } else {
                 format!("{}{}", prefix, action_str)
             };

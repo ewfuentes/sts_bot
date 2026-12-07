@@ -6,8 +6,11 @@ use pyo3::types::PyList;
 
 /// Wraps a Python StateEncoder model for evaluating game states.
 pub struct ModelEvaluator {
-    /// Python function: takes a list of JSON state strings, returns list of (mean, log_var)
+    /// Python function: takes a list of JSON state strings, returns a list of pairs.
+    /// For a "gaussian" model each pair is (mean, log_var); for "outcome" it is (utility, p_win).
     eval_fn: PyObject,
+    /// The checkpoint's value head type: "gaussian" or "outcome".
+    pub value_head: String,
 }
 
 impl ModelEvaluator {
@@ -20,7 +23,7 @@ impl ModelEvaluator {
 def _setup_model(checkpoint_path):
     import torch
     from training.model import StateEncoder
-    from sts_simulator import GameState
+    from sts_simulator import GameState, DEFAULT_PROGRESS_WEIGHT
 
     device = torch.device('cpu')
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
@@ -32,10 +35,13 @@ def _setup_model(checkpoint_path):
     def evaluate(state_jsons):
         states = [GameState.from_json(s) for s in state_jsons]
         with torch.no_grad():
-            mean, log_var = model(states)
-        return list(zip(mean.tolist(), log_var.tolist()))
+            out = model(states)
+        if out.mean is not None:
+            return list(zip(out.mean.tolist(), out.log_var.tolist()))
+        u = out.value(DEFAULT_PROGRESS_WEIGHT)
+        return list(zip(u.tolist(), out.p_win().tolist()))
 
-    return evaluate
+    return evaluate, config.value_head
 ";
             let locals = pyo3::types::PyDict::new(py);
             py.run(code, None, Some(&locals))
@@ -46,17 +52,17 @@ def _setup_model(checkpoint_path):
                 .map_err(|e| format!("Failed to get setup function: {e}"))?
                 .ok_or("_setup_model not found")?;
 
-            let eval_fn = setup_fn
+            let (eval_fn, value_head): (PyObject, String) = setup_fn
                 .call1((checkpoint_path,))
-                .map_err(|e| format!("Failed to load model: {e}"))?;
+                .map_err(|e| format!("Failed to load model: {e}"))?
+                .extract()
+                .map_err(|e| format!("Unexpected setup result: {e}"))?;
 
-            Ok(ModelEvaluator {
-                eval_fn: eval_fn.into(),
-            })
+            Ok(ModelEvaluator { eval_fn, value_head })
         })
     }
 
-    /// Evaluate a single game state. Returns (mean, log_variance).
+    /// Evaluate a single game state. Returns a pair whose meaning depends on `value_head`.
     #[allow(dead_code)]
     pub fn evaluate(&self, state: &sts_simulator::GameState) -> (f64, f64) {
         Python::with_gil(|py| {
@@ -71,7 +77,7 @@ def _setup_model(checkpoint_path):
         })
     }
 
-    /// Evaluate multiple game states. Returns vec of (mean, log_variance).
+    /// Evaluate multiple game states. Returns pairs whose meaning depends on `value_head`.
     pub fn evaluate_batch(&self, states: &[sts_simulator::GameState]) -> Vec<(f64, f64)> {
         Python::with_gil(|py| {
             let jsons: Vec<String> = states

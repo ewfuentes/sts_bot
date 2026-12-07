@@ -91,12 +91,32 @@ impl mcts::GameState for StsState {
     }
 
     fn terminal_value(&self) -> f64 {
-        progress_value(&self.inner)
+        TerminalValue::Progress.of(&self.inner)
+    }
+}
+
+/// How terminal (and rollout-truncated) states are scored by the search.
+/// Must match the value head the leaf evaluator uses, so values share a scale.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum TerminalValue {
+    /// Legacy heuristic: floor + hp/max_hp. Pairs with the "gaussian" value head.
+    #[default]
+    Progress,
+    /// Outcome utility in [0, 1]. Pairs with the "outcome" value head.
+    Outcome { progress_weight: f64 },
+}
+
+impl TerminalValue {
+    pub fn of(&self, state: &StsGameState) -> f64 {
+        match *self {
+            TerminalValue::Progress => progress_value(state),
+            TerminalValue::Outcome { progress_weight } => outcome_utility(state, progress_weight),
+        }
     }
 }
 
 /// Value heuristic: floor + hp/max_hp.
-fn progress_value(state: &StsGameState) -> f64 {
+pub fn progress_value(state: &StsGameState) -> f64 {
     let hp_fraction = if state.max_hp > 0 {
         state.hp as f64 / state.max_hp as f64
     } else {
@@ -105,8 +125,35 @@ fn progress_value(state: &StsGameState) -> f64 {
     state.floor as f64 + hp_fraction
 }
 
+/// Floor of the Act 1 boss. Losses on later floors are clamped to this.
+pub const MAX_FLOOR: u8 = 13;
+
+/// Weight on floor progress vs. winning used when no weight is configured.
+pub const DEFAULT_PROGRESS_WEIGHT: f64 = 0.5;
+
+/// Whether the state is a won game.
+pub fn is_victory(state: &StsGameState) -> bool {
+    matches!(state.current_screen(), Screen::GameOver { victory: true })
+}
+
+/// Utility of an outcome, in [0, 1]:
+///   progress_weight * (floor / MAX_FLOOR) + (1 - progress_weight) * win
+/// A win counts as full progress. Any non-won state (including timeouts and
+/// unfinished rollouts) is treated as a loss on its current floor.
+/// Must match `utility()` in training/training/model.py.
+pub fn outcome_utility(state: &StsGameState, progress_weight: f64) -> f64 {
+    if is_victory(state) {
+        return 1.0;
+    }
+    let progress = state.floor.min(MAX_FLOOR) as f64 / MAX_FLOOR as f64;
+    progress_weight * progress
+}
+
 /// Random rollout evaluator for StS combat.
-pub struct StsRandomEvaluator;
+#[derive(Default)]
+pub struct StsRandomEvaluator {
+    pub terminal: TerminalValue,
+}
 
 impl mcts::Evaluator<StsState> for StsRandomEvaluator {
     fn evaluate(&self, state: &StsState, rng: &mut impl rand::Rng) -> f64 {
@@ -122,9 +169,9 @@ impl mcts::Evaluator<StsState> for StsRandomEvaluator {
             sim.apply(&actions[idx]);
             steps += 1;
             if steps > 2000 {
-                return progress_value(&sim.inner);
+                break;
             }
         }
-        sim.terminal_value()
+        self.terminal.of(&sim.inner)
     }
 }

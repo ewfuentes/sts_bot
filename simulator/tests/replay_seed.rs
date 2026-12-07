@@ -41,7 +41,7 @@ fn replay_game(seed: u64, num_roots: usize, iterations_per_step: usize, max_step
             .collect();
 
         // Run random rollout iterations
-        let evaluator = StsRandomEvaluator;
+        let evaluator = StsRandomEvaluator::default();
         for tree in trees.iter_mut() {
             let rng_seed = seed.wrapping_add(turn * 1000);
             let mut rng = rand::rngs::SmallRng::seed_from_u64(rng_seed);

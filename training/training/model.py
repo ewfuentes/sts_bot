@@ -1,6 +1,7 @@
 """Value network and state featurization for StS combat."""
 
 import math
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
@@ -29,6 +30,13 @@ class StateEncoderConfig(msgspec.Struct):
     model_dim: int
     num_heads: int
     num_layers: int
+    # "gaussian": legacy (mean, log_var) regression of floor + hp/max_hp.
+    # "outcome": classification over outcome classes plus an auxiliary HP head.
+    # Defaults to "gaussian" so checkpoints saved before this field existed still load.
+    value_head: str = "gaussian"
+
+
+VALUE_HEADS = ("gaussian", "outcome")
 
 
 def _device(embedding: nn.Embedding) -> torch.device:
@@ -41,6 +49,56 @@ def _embed(embedding: nn.Embedding, indices: torch.Tensor) -> torch.Tensor:
 
 
 PLAYER_FIELDS = ["hp", "max_hp", "gold", "floor"]
+
+# Outcome classes: index f (0..=MAX_FLOOR) = lost on floor f, last index = win.
+MAX_FLOOR = sts.MAX_FLOOR
+WIN_CLASS = MAX_FLOOR + 1
+NUM_OUTCOMES = MAX_FLOOR + 2
+
+# Auxiliary HP head: classification over HP at the end of the current floor.
+HP_CLASSES = 32
+
+
+def outcome_class(victory: bool, floor: int) -> int:
+    """Map a game result to its outcome class. Timeouts count as losses."""
+    if victory:
+        return WIN_CLASS
+    return min(max(floor, 0), MAX_FLOOR)
+
+
+def utility(outcome_logits: torch.Tensor, progress_weight: float) -> torch.Tensor:
+    """Expected utility in [0, 1] from outcome logits of shape (batch, NUM_OUTCOMES).
+
+    U = progress_weight * E[floor / MAX_FLOOR] + (1 - progress_weight) * P(win),
+    where a win counts as full progress. Must match `outcome_utility` in
+    simulator/src/mcts_adapter.rs.
+    """
+    probs = outcome_logits.softmax(dim=-1)
+    progress = torch.arange(NUM_OUTCOMES, device=probs.device, dtype=probs.dtype) / MAX_FLOOR
+    progress[WIN_CLASS] = 1.0
+    expected_progress = (probs * progress).sum(dim=-1)
+    p_win = probs[:, WIN_CLASS]
+    return progress_weight * expected_progress + (1.0 - progress_weight) * p_win
+
+
+class ModelOutput(NamedTuple):
+    # Set when value_head == "outcome".
+    outcome_logits: torch.Tensor | None = None  # (batch, NUM_OUTCOMES)
+    hp_logits: torch.Tensor | None = None  # (batch, HP_CLASSES)
+    # Set when value_head == "gaussian".
+    mean: torch.Tensor | None = None  # (batch,)
+    log_var: torch.Tensor | None = None  # (batch,)
+
+    def value(self, progress_weight: float) -> torch.Tensor:
+        """Scalar value used by the search, on the same scale as the Rust terminal values."""
+        if self.outcome_logits is not None:
+            return utility(self.outcome_logits, progress_weight)
+        return self.mean
+
+    def p_win(self) -> torch.Tensor | None:
+        if self.outcome_logits is None:
+            return None
+        return self.outcome_logits.softmax(dim=-1)[:, WIN_CLASS]
 
 
 class StateEncoder(nn.Module):
@@ -55,11 +113,23 @@ class StateEncoder(nn.Module):
         self.encoder = nn.TransformerEncoder(encoder_layer, config.num_layers)
         self.model_dim = config.model_dim
 
-        self.value_head = nn.Sequential(
-            nn.Linear(config.model_dim, config.model_dim),
-            nn.ReLU(),
-            nn.Linear(config.model_dim, 2),  # [mean, log_variance]
-        )
+        if config.value_head not in VALUE_HEADS:
+            raise ValueError(f"Unknown value_head {config.value_head!r}; expected one of {VALUE_HEADS}")
+        self.value_head_type = config.value_head
+
+        def mlp_head(out_dim: int) -> nn.Sequential:
+            return nn.Sequential(
+                nn.Linear(config.model_dim, config.model_dim),
+                nn.ReLU(),
+                nn.Linear(config.model_dim, out_dim),
+            )
+
+        if config.value_head == "gaussian":
+            self.value_head = mlp_head(2)  # [mean, log_variance]
+        else:
+            self.outcome_head = mlp_head(NUM_OUTCOMES)
+            # Auxiliary head: trained for representation learning, not used by search.
+            self.hp_head = mlp_head(HP_CLASSES)
 
         COMBAT_SCALAR_FIELDS = ["block", "energy", "die_roll", "turn"]
         self.combat_scalar_fields = COMBAT_SCALAR_FIELDS
@@ -330,8 +400,8 @@ class StateEncoder(nn.Module):
         mask = torch.cat(all_masks, dim=1)
         return tokens, mask
 
-    def forward(self, states: list[sts.GameState]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns (mean, log_variance), each of shape (batch,)."""
+    def forward(self, states: list[sts.GameState]) -> ModelOutput:
+        """Returns the head outputs for this model's value_head type (see ModelOutput)."""
         features, mask = self.featurize_game_state(states)
 
         encoded = self.encoder(features, src_key_padding_mask=mask, is_causal=False)
@@ -340,5 +410,10 @@ class StateEncoder(nn.Module):
         valid = (~mask).unsqueeze(-1).float()  # (batch, seq_len, 1)
         pooled = (encoded * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1)
 
-        out = self.value_head(pooled)  # (batch, 2)
-        return out[:, 0], out[:, 1]
+        if self.value_head_type == "gaussian":
+            out = self.value_head(pooled)  # (batch, 2)
+            return ModelOutput(mean=out[:, 0], log_var=out[:, 1])
+        return ModelOutput(
+            outcome_logits=self.outcome_head(pooled),
+            hp_logits=self.hp_head(pooled),
+        )
