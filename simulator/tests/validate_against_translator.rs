@@ -41,6 +41,7 @@ fn action_type(action: &Action) -> &str {
         Action::TakeCard { .. } => "take_card",
         Action::SkipCardReward => "skip_card_reward",
         Action::TakeReward { .. } => "take_reward",
+        Action::TakeRewardCard { .. } => "take_reward_card",
         Action::PickBossRelic { .. } => "pick_boss_relic",
         Action::SkipBossRelic => "skip_boss_relic",
         Action::BuyCard { .. } => "buy_card",

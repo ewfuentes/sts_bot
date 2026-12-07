@@ -791,14 +791,19 @@ impl GameState {
                     }
                 }
             }
-            Action::TakeCard { card, .. } => {
-                // Remove taken card from reward pool (permanently gone)
-                if let Some(pools) = &mut self.reward_pools {
-                    pools.card_deck.remove(&card.id);
-                    pools.rare_deck.remove(&card.id);
-                    pools.colorless_deck.remove(&card.id);
+            Action::TakeRewardCard { card, reward_index, .. } => {
+                // Flattened card reward: take the card straight from the rewards screen.
+                // Only this reward is consumed; other card rewards stay available.
+                if let Screen::CombatRewards { rewards } = self.current_screen() {
+                    let idx = *reward_index as usize;
+                    if idx < rewards.len() && rewards[idx].cards.contains(card) {
+                        self.gain_reward_card(card);
+                        self.remove_reward(idx);
+                    }
                 }
-                self.deck.push(card.clone());
+            }
+            Action::TakeCard { card, .. } => {
+                self.gain_reward_card(card);
 
                 match self.current_screen() {
                     Screen::BossRelic { .. } => {
@@ -1502,6 +1507,17 @@ impl GameState {
             }
             _ => {}
         }
+    }
+
+    /// Add a card chosen from a reward to the deck and remove it from the
+    /// reward pools (taken cards are permanently gone from the pools).
+    fn gain_reward_card(&mut self, card: &Card) {
+        if let Some(pools) = &mut self.reward_pools {
+            pools.card_deck.remove(&card.id);
+            pools.rare_deck.remove(&card.id);
+            pools.colorless_deck.remove(&card.id);
+        }
+        self.deck.push(card.clone());
     }
 
     /// Remove a reward by index from the current CombatRewards screen.
@@ -2924,13 +2940,25 @@ fn card_reward_actions(cards: &[Card]) -> Vec<Action> {
 }
 
 fn combat_reward_actions(rewards: &[crate::screen::Reward]) -> Vec<Action> {
-    let mut actions: Vec<Action> = rewards
-        .iter()
-        .enumerate()
-        .map(|(i, _)| Action::TakeReward {
-            choice_index: i as u8,
-        })
-        .collect();
+    let mut actions = Vec::new();
+    for (i, reward) in rewards.iter().enumerate() {
+        if reward.cards.is_empty() {
+            // Gold/potion/relic, or a card reward whose offer is unknown (states
+            // translated from the live game): open it the usual way.
+            actions.push(Action::TakeReward { choice_index: i as u8 });
+        } else {
+            // Known card offer: take a card directly. There is no per-reward skip;
+            // leaving a card reward untaken is just Proceed (or taking something else),
+            // so no action returns to the same state.
+            for (j, card) in reward.cards.iter().enumerate() {
+                actions.push(Action::TakeRewardCard {
+                    card: card.clone(),
+                    reward_index: i as u8,
+                    card_index: j as u8,
+                });
+            }
+        }
+    }
     actions.push(Action::Proceed);
     actions
 }
