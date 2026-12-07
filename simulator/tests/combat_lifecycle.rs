@@ -219,6 +219,36 @@ fn end_turn_reshuffles_when_draw_pile_small() {
     }
 }
 
+/// End the turn with an empty hand and draw pile, so the whole next hand comes
+/// from reshuffling `discard` with a combat RNG seeded by `seed`.
+fn hand_after_reshuffle(discard: &[&str], seed: u64) -> Vec<String> {
+    let discard_pile = discard.iter().map(|id| make_card(id, 1, "ATTACK")).collect();
+    let mut state = combat_state(vec![], vec![], discard_pile, vec![], 3, 0);
+    if let Screen::Combat { rng, .. } = state.current_screen_mut() {
+        *rng = sts_simulator::Rng::from_seed(seed);
+    }
+    state.apply(&Action::EndTurn);
+    match state.current_screen() {
+        Screen::Combat { hand, .. } => hand.iter().map(|h| h.card.id.clone()).collect(),
+        other => panic!("Expected Combat screen, got {:?}", other),
+    }
+}
+
+#[test]
+fn reshuffle_randomizes_draw_order() {
+    let discard = ["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"];
+    let hands: Vec<Vec<String>> = (0..20).map(|seed| hand_after_reshuffle(&discard, seed)).collect();
+
+    // Same seed, same order: the shuffle comes from the combat RNG.
+    assert_eq!(hands[0], hand_after_reshuffle(&discard, 0));
+    // Different seeds give different hands. The old reverse-based reshuffle
+    // drew the discard pile in its original order every time.
+    let distinct: std::collections::HashSet<_> = hands.iter().collect();
+    assert!(distinct.len() > 10, "only {} distinct hands across 20 seeds", distinct.len());
+    let in_order: Vec<String> = discard[..5].iter().map(|s| s.to_string()).collect();
+    assert!(hands.iter().filter(|h| **h == in_order).count() <= 1);
+}
+
 #[test]
 fn end_turn_ethereal_cards_exhaust() {
     let hand = vec![
