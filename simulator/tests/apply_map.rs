@@ -1,4 +1,8 @@
-use sts_simulator::{Action, GameState, MapNodeKind, Screen};
+use sts_simulator::{Action, ActMap, GameState, MapNode, MapNodeKind, Screen};
+
+fn node(x: u8, kind: MapNodeKind, encounter: Option<&str>) -> MapNode {
+    MapNode { x, y: 3, kind, edges: vec![], encounter: encounter.map(String::from), seed: 0 }
+}
 
 fn make_map_state() -> GameState {
     let json = serde_json::json!({
@@ -12,13 +16,25 @@ fn make_map_state() -> GameState {
         "screen": {
             "type": "map",
             "available_nodes": [
-                {"label": "x=1", "kind": "monster"},
-                {"label": "x=3", "kind": "rest"},
-                {"label": "x=5", "kind": "shop"},
+                {"label": "x=1", "kind": "monster", "node_index": 0},
+                {"label": "x=3", "kind": "rest", "node_index": 1},
+                {"label": "x=5", "kind": "shop", "node_index": 2},
+                {"label": "x=7", "kind": "elite", "node_index": 3},
             ]
         }
     });
-    GameState::from_json(&json.to_string()).unwrap()
+    let mut state = GameState::from_json(&json.to_string()).unwrap();
+    // Encounters are hidden from serialization, so attach a map with them assigned
+    // (traveling to a combat node without an encounter panics).
+    state.map = Some(ActMap {
+        nodes: vec![
+            node(1, MapNodeKind::Monster, Some("BoardGame:Jaw Worm (Easy)")),
+            node(3, MapNodeKind::Rest, None),
+            node(5, MapNodeKind::Shop, None),
+            node(7, MapNodeKind::Elite, Some("BoardGame:Gremlin Nob")),
+        ],
+    });
+    state
 }
 
 #[test]
@@ -73,12 +89,15 @@ fn travel_to_elite() {
     let mut state = make_map_state();
     state.apply(&Action::TravelTo {
         kind: MapNodeKind::Elite,
-        label: "x=1".to_string(),
-        choice_index: 0,
+        label: "x=7".to_string(),
+        choice_index: 3,
     });
 
     assert_eq!(state.floor, 4);
-    assert!(matches!(state.current_screen(), Screen::Combat { .. }));
+    match state.current_screen() {
+        Screen::Combat { monsters, .. } => assert_eq!(monsters[0].id, "BGGremlinNob"),
+        other => panic!("Expected Combat screen, got {:?}", other),
+    }
 }
 
 #[test]
