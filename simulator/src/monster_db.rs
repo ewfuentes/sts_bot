@@ -566,6 +566,10 @@ static MONSTERS: &[MonsterInfo] = &[
         pattern: MovePattern::Sequence(&[0, 1, 2]),
         starting_effects: &[Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGSplit", amount: 1 }],
     },
+    // One id for both versions, as in the mod (BGAcidSlime_L's `hard` flag):
+    // - the Large Slime encounter (moves 0-2): Splash → Wound → Summon an Acid Slime M, repeating;
+    // - Slime Boss's split (moves 3-5): rolls its move from the die, with a per-instance
+    //   move order from ACID_SLIME_L_SUMMON_ORDERS (set by the split's SpawnMonster).
     MonsterInfo {
         id: "BGAcidSlime_L",
         moves: &[
@@ -581,10 +585,28 @@ static MONSTERS: &[MonsterInfo] = &[
                 ],
             },
             MonsterMove {
+                name: "Summon",
+                effects: &[Effect::SpawnMonster {
+                    id: "BGAcidSlime_M", hp: 5, move_orders: ACID_SLIME_M_SUMMON_ORDERS, max_alive: 4,
+                }],
+            },
+            // Split-spawned moves: '4', 'S', 'W' in the mod's behavior strings.
+            MonsterMove {
+                name: "Tackle",
+                effects: &[Effect::Damage(4)],
+            },
+            MonsterMove {
                 name: "Slime Tackle",
                 effects: &[
                     Effect::Damage(3),
                     Effect::AddCardToPile { card_id: "BGSlimed", pile: Pile::Discard, count: 2 },
+                ],
+            },
+            MonsterMove {
+                name: "Lick",
+                effects: &[
+                    Effect::Damage(1),
+                    Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGWeakened", amount: 2 },
                 ],
             },
         ],
@@ -592,6 +614,17 @@ static MONSTERS: &[MonsterInfo] = &[
         starting_effects: &[],
     },
 ];
+
+// Summon behavior pools (BGExordium.getSummon*): the die-roll move orders a summoned
+// slime draws from, translated to this file's move indices. The mod draws without
+// replacement from a pool shared across the act; here each spawn picks uniformly.
+
+/// Acid Slime L from Slime Boss's split: "4SW", "SW4", "W4S", "W4S" (4=3, S=4, W=5).
+pub const ACID_SLIME_L_SUMMON_ORDERS: &[[u8; 3]] = &[[3, 4, 5], [4, 5, 3], [5, 3, 4], [5, 3, 4]];
+/// Acid Slime M: "CAL", "LCA", "ALC", "LAC" (C=Corrosive Spit 0, A=Tackle 1, L=Lick 2).
+pub const ACID_SLIME_M_SUMMON_ORDERS: &[[u8; 3]] = &[[0, 1, 2], [2, 0, 1], [1, 2, 0], [2, 1, 0]];
+/// Spike Slime M: "2DV", "V2D", "DV2", "VD2" (V=1 damage + Vulnerable 0, D=1 damage + Dazed 1, 2=2 damage 2).
+pub const SPIKE_SLIME_M_SUMMON_ORDERS: &[[u8; 3]] = &[[2, 1, 0], [0, 2, 1], [1, 0, 2], [0, 1, 2]];
 
 pub fn lookup(id: &str) -> Option<&'static MonsterInfo> {
     MONSTERS.iter().find(|m| m.id == id)

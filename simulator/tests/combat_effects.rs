@@ -3885,9 +3885,58 @@ fn slime_boss_splits_on_death() {
         assert_eq!(monsters[3].id, "BGSpikeSlime_M");
         assert_eq!(monsters[3].hp, 5);
         assert!(monsters[1].state == MonsterState::Alive);
+
+        // Split spawns roll their moves from the die, with an order from the mod's summon pools.
+        use sts_simulator::monster_db::{
+            MovePattern, ACID_SLIME_L_SUMMON_ORDERS, ACID_SLIME_M_SUMMON_ORDERS, SPIKE_SLIME_M_SUMMON_ORDERS,
+        };
+        for (m, pool) in monsters[1..].iter().zip(
+            [ACID_SLIME_L_SUMMON_ORDERS, ACID_SLIME_M_SUMMON_ORDERS, SPIKE_SLIME_M_SUMMON_ORDERS],
+        ) {
+            match m.pattern {
+                MovePattern::DieRoll3(order) => assert!(pool.contains(&order), "{}: {:?}", m.id, order),
+                other => panic!("{}: expected DieRoll3, got {:?}", m.id, other),
+            }
+        }
     } else {
         panic!("Expected Combat screen");
     }
+}
+
+#[test]
+fn large_slime_summons_acid_slime_m_every_third_turn_into_four_slots() {
+    use sts_simulator::mcts_adapter::make_combat_state;
+    use sts_simulator::monster_db::{MovePattern, ACID_SLIME_M_SUMMON_ORDERS};
+
+    // Large Slime encounter: Splash → Wound → Summon an Acid Slime M, repeating.
+    let mut state = make_combat_state(3, "BoardGame:Large Slime");
+    state.max_hp = 999;
+    state.hp = 999;
+    let acid_m = |s: &GameState| match s.current_screen() {
+        Screen::Combat { monsters, .. } => monsters.iter()
+            .filter(|m| m.id == "BGAcidSlime_M" && m.state == MonsterState::Alive)
+            .cloned()
+            .collect::<Vec<_>>(),
+        other => panic!("Expected Combat screen, got {:?}", other),
+    };
+
+    state.apply(&Action::EndTurn);
+    state.apply(&Action::EndTurn);
+    assert!(acid_m(&state).is_empty());
+    state.apply(&Action::EndTurn);
+    let summoned = acid_m(&state);
+    assert_eq!(summoned.len(), 1, "Summons on its third turn");
+    assert_eq!(summoned[0].hp, 5);
+    match summoned[0].pattern {
+        MovePattern::DieRoll3(order) => assert!(ACID_SLIME_M_SUMMON_ORDERS.contains(&order)),
+        other => panic!("expected DieRoll3, got {:?}", other),
+    }
+
+    // Five summon turns, but only four slots while none of them die.
+    for _ in 0..12 {
+        state.apply(&Action::EndTurn);
+    }
+    assert_eq!(acid_m(&state).len(), 4);
 }
 
 // ── Potions ──

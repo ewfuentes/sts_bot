@@ -2351,7 +2351,23 @@ impl GameState {
             Effect::StealGold(amount) => {
                 self.gold = self.gold.saturating_sub(*amount);
             }
-            Effect::SpawnMonster { id, hp } => {
+            Effect::SpawnMonster { id, hp, move_orders, max_alive } => {
+                // Pick the spawned monster's move order and its first move. Like every other
+                // monster, the move it shows is chosen from the current die roll.
+                let mut chosen_order = None;
+                let mut roll = 1;
+                if let Some(Screen::Combat { monsters, rng, die_roll, .. }) = find_combat_in(&mut self.screen) {
+                    let alive = monsters.iter()
+                        .filter(|m| m.id == *id && m.state == MonsterState::Alive)
+                        .count();
+                    if *max_alive > 0 && alive >= *max_alive as usize {
+                        return EffectResult::Continue; // no free slot
+                    }
+                    if !move_orders.is_empty() {
+                        chosen_order = Some(move_orders[rng.gen_range(move_orders.len() as u64) as usize]);
+                    }
+                    roll = die_roll.unwrap_or(1);
+                }
                 let mut monster = Monster {
                     id: id.to_string(),
                     name: id.to_string(),
@@ -2367,8 +2383,14 @@ impl GameState {
                     pattern: monster_db::MovePattern::default(),
                 };
                 if let Some(info) = monster_db::lookup(id) {
-                    monster.pattern = info.pattern;
-                    let actual_move = monster_db::resolve_move_index(monster.pattern, 0);
+                    monster.pattern = match chosen_order {
+                        Some(order) => monster_db::MovePattern::DieRoll3(order),
+                        None => info.pattern,
+                    };
+                    if chosen_order.is_some() {
+                        monster.move_index = monster_db::next_move(monster.pattern, roll, 1, 0);
+                    }
+                    let actual_move = monster_db::resolve_move_index(monster.pattern, monster.move_index);
                     update_monster_display(&mut monster, info, actual_move);
                 }
                 if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
@@ -2598,7 +2620,7 @@ impl GameState {
                                 Effect::MonsterEscape => {
                                     self.effect_queue.push_back((effect.clone(), ResolvedTarget::Monster(monster_idx)));
                                 }
-                                Effect::StealGold(_) => {
+                                Effect::StealGold(_) | Effect::SpawnMonster { .. } => {
                                     self.effect_queue.push_back((effect.clone(), ResolvedTarget::NoTarget));
                                 }
                                 _ => {
