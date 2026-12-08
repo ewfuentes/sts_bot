@@ -230,3 +230,37 @@ def test_boss_hp_scale_is_a_network_input():
     with torch.no_grad():
         out = model([make_combat_state(), make_combat_state(boss_hp_scale=0.2)])
     assert not torch.allclose(out.outcome_logits[0], out.outcome_logits[1])
+
+
+def test_fourier_encoding_keeps_nearby_values_similar():
+    from training.model import fourier_encode
+    # Similarity to 10 falls off with distance (the old 1..1000 frequencies made
+    # 10 and 11 nearly orthogonal).
+    e = fourier_encode(torch.tensor([10.0, 11.0, 50.0, 300.0]), 32)
+    sims = [torch.nn.functional.cosine_similarity(e[0], e[i], dim=0).item() for i in range(1, 4)]
+    assert sims == sorted(sims, reverse=True)
+    assert sims[0] > 0.3
+
+
+@pytest.mark.parametrize("overrides", [
+    {"potions": [{"id": "BoardGame:BGFire Potion", "name": "Fire Potion"}, None]},
+    {"relics": [
+        {"id": "BoardGame:BurningBlood", "name": "Burning Blood", "counter": -1},
+        {"id": "BGAnchor", "name": "Anchor", "counter": -1},
+    ]},
+])
+def test_potions_and_relics_are_network_inputs(overrides):
+    torch.manual_seed(0)
+    model = StateEncoder(StateEncoderConfig(
+        model_dim=32, num_heads=2, num_layers=1, value_head="outcome"))
+    model.eval()
+    with torch.no_grad():
+        out = model([make_combat_state(), make_combat_state(**overrides)])
+    assert not torch.allclose(out.outcome_logits[0], out.outcome_logits[1])
+
+
+def test_every_pool_potion_and_relic_has_an_embedding():
+    import sts_simulator as sts
+    potions, relics = set(sts.all_potion_ids()), set(sts.all_relic_ids())
+    assert "BoardGame:BGFire Potion" in potions
+    assert {"BoardGame:BurningBlood", "BGAnchor", "BGBlood Vial", "BGBloodVial"} <= relics

@@ -115,3 +115,15 @@ pub fn collect_relic_triggered_effects(
 pub fn lookup(id: &str) -> Option<&'static RelicInfo> {
     RELICS.iter().find(|r| r.id == id)
 }
+
+/// Sorted IDs of every relic a player can hold: implemented ones plus everything
+/// in the relic and boss-relic pools (which can be obtained without effects).
+pub fn all_relic_ids() -> Vec<&'static str> {
+    let mut ids: Vec<&'static str> = RELICS.iter().map(|r| r.id)
+        .chain(crate::pools::RELICS.iter().copied())
+        .chain(crate::pools::BOSS_RELICS.iter().copied())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}

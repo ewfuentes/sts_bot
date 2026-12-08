@@ -10,18 +10,25 @@ import msgspec
 import sts_simulator as sts
 
 
-def fourier_encode(x: torch.Tensor, num_freqs: int, max_freq: float = 1000.0) -> torch.Tensor:
+def fourier_encode(
+    x: torch.Tensor, num_freqs: int, min_freq: float = 1e-3, max_freq: float = 1000.0,
+) -> torch.Tensor:
     """Encode scalar values using sinusoidal features.
+
+    One encoding for every number, integer or fractional. Frequencies are in
+    cycles per unit: the lowest (one cycle per 1000 units) is nearly linear over
+    the game's ranges, so nearby values get similar features and "more" has a
+    direction the network can learn; the highest resolve fractional values.
 
     Args:
         x: Tensor of any shape (...,)
         num_freqs: Number of frequency bands. Output dim is 2 * num_freqs.
-        max_freq: Maximum frequency. Frequencies are log-spaced from 1 to max_freq.
+        min_freq, max_freq: Frequencies are log-spaced between these, in cycles per unit.
 
     Returns:
         Tensor of shape (..., 2 * num_freqs) with [sin, cos] pairs.
     """
-    freqs = torch.logspace(0, math.log10(max_freq), num_freqs, device=x.device)
+    freqs = torch.logspace(math.log10(min_freq), math.log10(max_freq), num_freqs, device=x.device)
     angles = x.unsqueeze(-1) * freqs * (2 * math.pi)
     return torch.cat([angles.sin(), angles.cos()], dim=-1)
 
@@ -169,7 +176,8 @@ class StateEncoder(nn.Module):
                        + MONSTER_SCALAR_FIELDS
                        + ["monster_id", "monster_intent"]
                        + [f"monster_{i}" for i in range(MAX_MONSTERS)]
-                       + ["player_power", "monster_power"])
+                       + ["player_power", "monster_power"]
+                       + ["potion", "relic"])
         self.idx_from_token_type = {x: i for i, x in enumerate(TOKEN_TYPES)}
         self.token_type_embedding = nn.Embedding(len(TOKEN_TYPES), self.model_dim)
 
@@ -181,6 +189,13 @@ class StateEncoder(nn.Module):
 
         self.idx_from_power_id = {x: i for i, x in enumerate(sts.all_power_ids())}
         self.power_id_embedding = nn.Embedding(len(self.idx_from_power_id), self.model_dim)
+
+        self.idx_from_potion_id = {x: i for i, x in enumerate(sts.all_potion_ids())}
+        self.idx_from_relic_id = {x: i for i, x in enumerate(sts.all_relic_ids())}
+        self.id_embeddings = nn.ModuleDict({
+            "potion": nn.Embedding(len(self.idx_from_potion_id), self.model_dim),
+            "relic": nn.Embedding(len(self.idx_from_relic_id), self.model_dim),
+        })
 
         # 4 intent types: UNKNOWN=0, ATTACK=1, ATTACK_BUFF=2, BUFF=3
         self.intent_embedding = nn.Embedding(4, self.model_dim)
@@ -198,6 +213,21 @@ class StateEncoder(nn.Module):
         player_type_indices = torch.tensor([self.idx_from_token_type[f] for f in PLAYER_FIELDS])
         tokens = player_encoded + _embed(self.token_type_embedding, player_type_indices).unsqueeze(0)
         mask = torch.zeros(batch, len(PLAYER_FIELDS), dtype=torch.bool, device=dev)
+        return tokens, mask
+
+    def _featurize_id_set(
+        self, ids: list[list[int]], lengths: list[int], token_type: str,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """A padded set of IDs (potions or relics) -> (batch, max_len, model_dim)
+        tokens: ID embedding + token-type embedding. None if every set is empty."""
+        dev = self.device
+        indices = torch.tensor(ids, dtype=torch.long)
+        if indices.ndim < 2 or indices.shape[1] == 0:
+            return None
+        tokens = (_embed(self.id_embeddings[token_type], indices)
+                  + _embed(self.token_type_embedding,
+                           torch.tensor(self.idx_from_token_type[token_type])).unsqueeze(0).unsqueeze(0))
+        mask = _padding_mask(lengths, indices.shape[1], dev)
         return tokens, mask
 
     def _featurize_deck(self, td: sts.TokenData, batch: int) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -358,7 +388,9 @@ class StateEncoder(nn.Module):
         """
         td = sts.extract_token_data(states, list(self.idx_from_card_id.keys()),
                                     list(self.idx_from_monster_id.keys()),
-                                    list(self.idx_from_power_id.keys()))
+                                    list(self.idx_from_power_id.keys()),
+                                    list(self.idx_from_potion_id.keys()),
+                                    list(self.idx_from_relic_id.keys()))
         batch = len(states)
         all_tokens = []
         all_masks = []
@@ -373,6 +405,16 @@ class StateEncoder(nn.Module):
         if result is not None:
             all_tokens.append(result[0])
             all_masks.append(result[1])
+
+        # Potions and relics
+        for ids, lengths, token_type in [
+            (td.potion_indices, td.potion_lengths, "potion"),
+            (td.relic_indices, td.relic_lengths, "relic"),
+        ]:
+            result = self._featurize_id_set(ids, lengths, token_type)
+            if result is not None:
+                all_tokens.append(result[0])
+                all_masks.append(result[1])
 
         # Combat scalars
         tokens, mask = self._featurize_combat_scalars(td, batch)

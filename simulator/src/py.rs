@@ -583,6 +583,18 @@ struct TokenData {
     /// Combat scalars: (batch, 4) — [block, energy, die_roll, turn]. 0 if not in combat.
     #[pyo3(get)]
     combat_scalars: Vec<Vec<f32>>,
+    /// Held potion ID indices (empty slots skipped): (batch, max_potions). Padded with 0.
+    #[pyo3(get)]
+    potion_indices: Vec<Vec<u32>>,
+    /// Number of held potions per state: (batch,)
+    #[pyo3(get)]
+    potion_lengths: Vec<u32>,
+    /// Relic ID indices: (batch, max_relics). Padded with 0.
+    #[pyo3(get)]
+    relic_indices: Vec<Vec<u32>>,
+    /// Number of relics per state: (batch,)
+    #[pyo3(get)]
+    relic_lengths: Vec<u32>,
     /// Deck card ID indices: (batch, max_deck). Padded with 0.
     #[pyo3(get)]
     deck_card_indices: Vec<Vec<u32>>,
@@ -651,10 +663,16 @@ fn extract_token_data(
     card_ids: Vec<String>,
     monster_ids: Vec<String>,
     power_ids: Vec<String>,
+    potion_ids: Vec<String>,
+    relic_ids: Vec<String>,
 ) -> PyResult<TokenData> {
     use std::collections::HashMap;
 
     let card_id_map: HashMap<&str, u32> = card_ids.iter().enumerate()
+        .map(|(i, s)| (s.as_str(), i as u32)).collect();
+    let potion_id_map: HashMap<&str, u32> = potion_ids.iter().enumerate()
+        .map(|(i, s)| (s.as_str(), i as u32)).collect();
+    let relic_id_map: HashMap<&str, u32> = relic_ids.iter().enumerate()
         .map(|(i, s)| (s.as_str(), i as u32)).collect();
     let num_powers = power_ids.len();
     let power_id_map: HashMap<&str, u32> = power_ids.iter().enumerate()
@@ -672,6 +690,8 @@ fn extract_token_data(
     let mut in_combat = Vec::with_capacity(batch);
     let mut combat_scalars = Vec::with_capacity(batch);
     let mut deck_cards: Vec<Vec<u32>> = Vec::with_capacity(batch);
+    let mut potion_out: Vec<Vec<u32>> = Vec::with_capacity(batch);
+    let mut relic_out: Vec<Vec<u32>> = Vec::with_capacity(batch);
     let mut pile_cards: Vec<Vec<u32>> = Vec::with_capacity(batch);
     let mut pile_types: Vec<Vec<u32>> = Vec::with_capacity(batch);
     let mut monster_counts = Vec::with_capacity(batch);
@@ -701,6 +721,22 @@ fn extract_token_data(
             d.push(idx);
         }
         deck_cards.push(d);
+
+        // Potions (held ones only) and relics
+        let mut p = Vec::new();
+        for potion in s.potions.iter().flatten() {
+            let idx = potion_id_map.get(potion.id.as_str()).copied()
+                .ok_or_else(|| PyValueError::new_err(format!("Unknown potion ID: {}", potion.id)))?;
+            p.push(idx);
+        }
+        potion_out.push(p);
+        let mut r = Vec::with_capacity(s.relics.len());
+        for relic in &s.relics {
+            let idx = relic_id_map.get(relic.id.as_str()).copied()
+                .ok_or_else(|| PyValueError::new_err(format!("Unknown relic ID: {}", relic.id)))?;
+            r.push(idx);
+        }
+        relic_out.push(r);
 
         // Screen-dependent data
         if let Screen::Combat {
@@ -821,6 +857,13 @@ fn extract_token_data(
     let pile_lengths: Vec<u32> = pile_cards.iter().map(|p| p.len() as u32).collect();
 
     for d in &mut deck_cards { d.resize(max_deck, 0); }
+
+    let potion_lengths: Vec<u32> = potion_out.iter().map(|v| v.len() as u32).collect();
+    let max_potions = potion_out.iter().map(|v| v.len()).max().unwrap_or(0);
+    for v in &mut potion_out { v.resize(max_potions, 0); }
+    let relic_lengths: Vec<u32> = relic_out.iter().map(|v| v.len() as u32).collect();
+    let max_relics = relic_out.iter().map(|v| v.len()).max().unwrap_or(0);
+    for v in &mut relic_out { v.resize(max_relics, 0); }
     for p in &mut pile_cards { p.resize(max_pile, 0); }
     for p in &mut pile_types { p.resize(max_pile, 0); }
     for m in &mut monster_ids_out { m.resize(max_m, 0); }
@@ -843,6 +886,10 @@ fn extract_token_data(
         player_scalars,
         in_combat,
         combat_scalars,
+        potion_indices: potion_out,
+        potion_lengths,
+        relic_indices: relic_out,
+        relic_lengths,
         deck_card_indices: deck_cards,
         deck_lengths,
         pile_card_indices: pile_cards,
@@ -881,6 +928,18 @@ fn all_power_ids() -> Vec<String> {
     crate::power_db::all_power_ids().into_iter().map(|s| s.to_string()).collect()
 }
 
+/// Return a sorted list of all potion IDs a player can hold.
+#[pyfunction]
+fn all_potion_ids() -> Vec<String> {
+    crate::potion_db::all_potion_ids().into_iter().map(|s| s.to_string()).collect()
+}
+
+/// Return a sorted list of all relic IDs a player can hold.
+#[pyfunction]
+fn all_relic_ids() -> Vec<String> {
+    crate::relic_db::all_relic_ids().into_iter().map(|s| s.to_string()).collect()
+}
+
 #[pymodule]
 pub fn sts_simulator(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyGameState>()?;
@@ -889,6 +948,8 @@ pub fn sts_simulator(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(all_card_ids, m)?)?;
     m.add_function(wrap_pyfunction!(all_monster_ids, m)?)?;
     m.add_function(wrap_pyfunction!(all_power_ids, m)?)?;
+    m.add_function(wrap_pyfunction!(all_potion_ids, m)?)?;
+    m.add_function(wrap_pyfunction!(all_relic_ids, m)?)?;
     m.add_function(wrap_pyfunction!(extract_token_data, m)?)?;
     m.add("MAX_FLOOR", MAX_FLOOR)?;
     m.add("DEFAULT_PROGRESS_WEIGHT", DEFAULT_PROGRESS_WEIGHT)?;

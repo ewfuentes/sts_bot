@@ -93,3 +93,13 @@ static POTIONS: &[PotionInfo] = &[
 pub fn lookup(id: &str) -> Option<&'static PotionInfo> {
     POTIONS.iter().find(|p| p.id == id)
 }
+
+/// Sorted IDs of every potion a player can hold: implemented ones plus the potion pool.
+pub fn all_potion_ids() -> Vec<&'static str> {
+    let mut ids: Vec<&'static str> = POTIONS.iter().map(|p| p.id)
+        .chain(crate::pools::POTIONS.iter().copied())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
