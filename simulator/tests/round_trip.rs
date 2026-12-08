@@ -94,3 +94,29 @@ fn map_action_to_commod_command() {
 
     assert_eq!(actions[0].to_commod_command(), "choose 0");
 }
+
+/// Monster move patterns are not serialized; `from_json` must restore them so a
+/// mid-combat state keeps cycling through the boss's moves instead of repeating move 0.
+#[test]
+fn mid_combat_round_trip_keeps_monster_move_cycle() {
+    use sts_simulator::mcts_adapter::make_combat_state;
+
+    let mut state = make_combat_state(1, "BoardGame:Hexaghost");
+    state.max_hp = 999;
+    state.hp = 999; // survive several passed turns
+    state.apply(&Action::EndTurn);
+    let mut restored = GameState::from_json(&serde_json::to_string(&state).unwrap()).unwrap();
+
+    let moves = |s: &GameState| match s.current_screen() {
+        Screen::Combat { monsters, .. } => monsters.iter().map(|m| (m.pattern, m.move_index)).collect::<Vec<_>>(),
+        other => panic!("Expected Combat screen, got {:?}", other),
+    };
+    assert_eq!(moves(&restored), moves(&state));
+
+    // Hexaghost's moves don't depend on the die, so both copies stay in step.
+    for _ in 0..3 {
+        state.apply(&Action::EndTurn);
+        restored.apply(&Action::EndTurn);
+        assert_eq!(moves(&restored), moves(&state));
+    }
+}

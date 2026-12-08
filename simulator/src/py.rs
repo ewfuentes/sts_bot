@@ -241,6 +241,53 @@ struct MctsWorker {
     terminal: TerminalValue,
 }
 
+impl MctsWorker {
+    fn from_initial_states(
+        initial_states: Vec<GameState>,
+        num_roots: usize,
+        exploration_constant: f64,
+        seed: u64,
+        max_steps: u64,
+        value_head: &str,
+        progress_weight: f64,
+    ) -> PyResult<Self> {
+        let terminal = match value_head {
+            "gaussian" => TerminalValue::Progress,
+            "outcome" => TerminalValue::Outcome { progress_weight },
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "Unknown value_head {other:?}; expected \"gaussian\" or \"outcome\""
+                )))
+            }
+        };
+        let sessions = initial_states
+            .into_iter()
+            .enumerate()
+            .map(|(i, inner)| {
+                let seed_i = seed.wrapping_add(i as u64);
+                let base_state = StsState::new(inner.clone());
+                let roots = GameSession::build_trees(&base_state, num_roots, seed_i, 0);
+                GameSession {
+                    base_state,
+                    roots,
+                    trajectory: vec![(inner, None)], // initial state, no action yet
+                    seed: seed_i,
+                    turn: 0,
+                    result: None,
+                }
+            })
+            .collect();
+        Ok(MctsWorker {
+            sessions,
+            pending_leaves: Vec::new(),
+            num_roots,
+            exploration_constant,
+            max_steps,
+            terminal,
+        })
+    }
+}
+
 #[pymethods]
 impl MctsWorker {
     /// `value_head` selects the terminal value scale: "gaussian" (legacy floor + hp/max_hp)
@@ -258,43 +305,35 @@ impl MctsWorker {
         value_head: &str,
         progress_weight: f64,
     ) -> PyResult<Self> {
-        let terminal = match value_head {
-            "gaussian" => TerminalValue::Progress,
-            "outcome" => TerminalValue::Outcome { progress_weight },
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "Unknown value_head {other:?}; expected \"gaussian\" or \"outcome\""
-                )))
-            }
-        };
-        let mut sessions = Vec::with_capacity(num_games);
-        for i in 0..num_games {
-            let seed_i = seed.wrapping_add(i as u64);
-            let inner = if combat_only {
-                let enc = encounter.as_deref().unwrap_or("BoardGame:Jaw Worm (Easy)");
-                make_combat_state(seed_i, enc)
-            } else {
-                GameState::new_ironclad_game(seed_i)
-            };
-            let base_state = StsState::new(inner.clone());
-            let roots = GameSession::build_trees(&base_state, num_roots, seed_i, 0);
-            sessions.push(GameSession {
-                base_state,
-                roots,
-                trajectory: vec![(inner, None)], // initial state, no action yet
-                seed: seed_i,
-                turn: 0,
-                result: None,
-            });
-        }
-        Ok(MctsWorker {
-            sessions,
-            pending_leaves: Vec::new(),
-            num_roots,
-            exploration_constant,
-            max_steps,
-            terminal,
-        })
+        let initial_states = (0..num_games)
+            .map(|i| {
+                let seed_i = seed.wrapping_add(i as u64);
+                if combat_only {
+                    let enc = encounter.as_deref().unwrap_or("BoardGame:Jaw Worm (Easy)");
+                    make_combat_state(seed_i, enc)
+                } else {
+                    GameState::new_ironclad_game(seed_i)
+                }
+            })
+            .collect();
+        Self::from_initial_states(initial_states, num_roots, exploration_constant, seed, max_steps, value_head, progress_weight)
+    }
+
+    /// Start one game from each of the given states (e.g. positions captured from
+    /// earlier self-play), instead of from fresh games. Game i uses seed `seed + i`.
+    #[staticmethod]
+    #[pyo3(signature = (states, num_roots, exploration_constant, seed, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT))]
+    fn from_states(
+        states: Vec<PyGameState>,
+        num_roots: usize,
+        exploration_constant: f64,
+        seed: u64,
+        max_steps: u64,
+        value_head: &str,
+        progress_weight: f64,
+    ) -> PyResult<Self> {
+        let initial_states = states.into_iter().map(|s| s.inner).collect();
+        Self::from_initial_states(initial_states, num_roots, exploration_constant, seed, max_steps, value_head, progress_weight)
     }
 
     /// Select and expand one leaf per tree for all active games.
