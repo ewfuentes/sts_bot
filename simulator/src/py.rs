@@ -548,6 +548,12 @@ struct TokenData {
     monster_power_counts: Vec<u32>,
 }
 
+/// Monsters the network sees: living ones, plus those about to summon (Slime Boss
+/// waiting to split), which are still part of the fight.
+fn is_encoded_monster(m: &crate::types::Monster) -> bool {
+    matches!(m.state, crate::types::MonsterState::Alive | crate::types::MonsterState::DeadPendingSummon)
+}
+
 /// Extract token data from a batch of GameStates.
 /// card_ids, monster_ids, and power_ids define the index mappings (must match the embedding tables).
 #[pyfunction]
@@ -644,7 +650,7 @@ fn extract_token_data(
             let mut m_scalars = Vec::new();
             let mut m_intents = Vec::new();
             for (m_idx, m) in monsters.iter().enumerate().take(max_monsters) {
-                if m.state != crate::types::MonsterState::Alive {
+                if !is_encoded_monster(m) {
                     continue;
                 }
                 let mid = monster_id_map.get(m.id.as_str()).copied()
@@ -671,7 +677,7 @@ fn extract_token_data(
             let mut mp_amts = Vec::new();
             let mut mp_pos = Vec::new();
             for (m_idx, m) in monsters.iter().enumerate().take(max_monsters) {
-                if m.state != crate::types::MonsterState::Alive {
+                if !is_encoded_monster(m) {
                     continue;
                 }
                 for p in &m.powers {

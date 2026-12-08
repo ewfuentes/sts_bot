@@ -1676,7 +1676,9 @@ impl GameState {
                 if let ResolvedTarget::Monster(idx) = target {
                     let idx = idx as usize;
                     if let Some(Screen::Combat { monsters, player_powers, .. }) = find_combat_in(&mut self.screen) {
-                        if idx < monsters.len() && monsters[idx].state != MonsterState::Alive {
+                        // Only a real kill counts: in the mod, a half-dead monster (e.g. Slime
+                        // Boss waiting to split, DeadPendingSummon here) doesn't trigger Feed.
+                        if idx < monsters.len() && monsters[idx].state == MonsterState::Dead {
                             apply_power(player_powers, "Strength", *amount as i32);
                         }
                     }
@@ -3206,7 +3208,8 @@ fn has_summon_on_death(powers: &[crate::types::Power]) -> bool {
         power_db::lookup(&p.id)
             .map(|info| info.triggers.iter().any(|te| {
                 te.trigger == power_db::Trigger::MonsterOnDeath
-                    && te.effects.iter().any(|e| matches!(e, Effect::SpawnMonster { .. }))
+                    && te.effects.iter().chain(te.front_effects.iter())
+                        .any(|e| matches!(e, Effect::SpawnMonster { .. }))
             }))
             .unwrap_or(false)
     })
@@ -3228,6 +3231,10 @@ fn apply_damage_to_monster(monster: &mut crate::types::Monster, damage: u16) -> 
     if died {
         if has_summon_on_death(&monster.powers) {
             monster.state = MonsterState::DeadPendingSummon;
+            // Its next move is the summon (the mod's SPLIT, Intent.UNKNOWN), not its old move.
+            monster.intent = "UNKNOWN".to_string();
+            monster.damage = None;
+            monster.hits = 1;
         } else {
             monster.state = MonsterState::Dead;
         }
