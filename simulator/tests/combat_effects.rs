@@ -3878,16 +3878,96 @@ fn slime_boss_splits_on_death() {
     if let Screen::Combat { monsters, .. } = state.current_screen() {
         assert_eq!(monsters[0].state, MonsterState::Dead, "Slime Boss should be Dead");
         assert_eq!(monsters.len(), 4, "Should have 4 monsters (1 dead boss + 3 spawned)");
-        assert_eq!(monsters[1].id, "BGAcidSlime_L");
+        assert_eq!(monsters[1].id, "BGAcidSlime_L_Split");
         assert_eq!(monsters[1].hp, 12);
         assert_eq!(monsters[2].id, "BGAcidSlime_M");
         assert_eq!(monsters[2].hp, 5);
         assert_eq!(monsters[3].id, "BGSpikeSlime_M");
         assert_eq!(monsters[3].hp, 5);
         assert!(monsters[1].state == MonsterState::Alive);
+
+        // Split spawns roll their moves from the die, with an order from their behavior pools.
+        use sts_simulator::monster_db::{
+            MovePattern, ACID_SLIME_L_SPLIT_ORDERS, ACID_SLIME_M_ORDERS, SPIKE_SLIME_M_ORDERS,
+        };
+        for (m, pool) in monsters[1..].iter().zip(
+            [ACID_SLIME_L_SPLIT_ORDERS, ACID_SLIME_M_ORDERS, SPIKE_SLIME_M_ORDERS],
+        ) {
+            match m.pattern {
+                MovePattern::DieRoll3(order) => assert!(pool.contains(&order), "{}: {:?}", m.id, order),
+                other => panic!("{}: expected DieRoll3, got {:?}", m.id, other),
+            }
+        }
     } else {
         panic!("Expected Combat screen");
     }
+}
+
+#[test]
+fn large_slime_summons_acid_slime_m_every_third_turn_into_four_slots() {
+    use sts_simulator::mcts_adapter::make_combat_state;
+    use sts_simulator::monster_db::{MovePattern, ACID_SLIME_M_ORDERS};
+
+    // Large Slime encounter: Splash → Wound → Summon an Acid Slime M, repeating.
+    let mut state = make_combat_state(3, "BoardGame:Large Slime");
+    state.max_hp = 999;
+    state.hp = 999;
+    let acid_m = |s: &GameState| match s.current_screen() {
+        Screen::Combat { monsters, .. } => monsters.iter()
+            .filter(|m| m.id == "BGAcidSlime_M" && m.state == MonsterState::Alive)
+            .cloned()
+            .collect::<Vec<_>>(),
+        other => panic!("Expected Combat screen, got {:?}", other),
+    };
+
+    state.apply(&Action::EndTurn);
+    state.apply(&Action::EndTurn);
+    assert!(acid_m(&state).is_empty());
+    state.apply(&Action::EndTurn);
+    let summoned = acid_m(&state);
+    assert_eq!(summoned.len(), 1, "Summons on its third turn");
+    assert_eq!(summoned[0].hp, 5);
+    match summoned[0].pattern {
+        MovePattern::DieRoll3(order) => assert!(ACID_SLIME_M_ORDERS.contains(&order)),
+        other => panic!("expected DieRoll3, got {:?}", other),
+    }
+
+    // Five summon turns, but only four slots while none of them die.
+    for _ in 0..12 {
+        state.apply(&Action::EndTurn);
+    }
+    assert_eq!(acid_m(&state).len(), 4);
+}
+
+#[test]
+fn encounter_slimes_draw_move_orders_from_their_pools() {
+    use sts_simulator::mcts_adapter::make_combat_state;
+    use sts_simulator::monster_db::{MovePattern, ACID_SLIME_M_ORDERS, SPIKE_SLIME_M_ORDERS};
+    use std::collections::HashSet;
+
+    // The pools apply to every instance, not only summoned ones.
+    let mut seen_acid = HashSet::new();
+    for seed in 0..40 {
+        let state = make_combat_state(seed, "BoardGame:Slime Trio");
+        let Screen::Combat { monsters, .. } = state.current_screen() else { panic!("Expected Combat") };
+        for m in monsters {
+            let pool = match m.id.as_str() {
+                "BGAcidSlime_M" => ACID_SLIME_M_ORDERS,
+                "BGSpikeSlime_M" => SPIKE_SLIME_M_ORDERS,
+                _ => continue,
+            };
+            match m.pattern {
+                MovePattern::DieRoll3(order) => {
+                    assert!(pool.contains(&order), "{}: {:?}", m.id, order);
+                    if m.id == "BGAcidSlime_M" {
+                        seen_acid.insert(order);
+                    }
+                }
+                other => panic!("{}: expected DieRoll3, got {:?}", m.id, other),
+            }
+        }
+    }
+    assert_eq!(seen_acid.len(), ACID_SLIME_M_ORDERS.len(), "every pool order shows up");
 }
 
 #[test]

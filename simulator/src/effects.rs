@@ -175,8 +175,11 @@ pub enum Effect {
     MonsterEscape,
     /// Monster steals gold from the player.
     StealGold(u16),
-    /// Spawn a new monster into the current combat.
-    SpawnMonster { id: &'static str, hp: u16 },
+    /// Spawn a new monster into the current combat. It gets its move pattern the same way
+    /// as a monster created for an encounter (`monster_db::instantiate_pattern`).
+    /// `max_alive`: if non-zero, spawn only while fewer than this many monsters with this
+    /// id are alive (e.g. Acid Slime L summons into 4 slots).
+    SpawnMonster { id: &'static str, hp: u16, max_alive: u8 },
     /// Roll the die and check for die-modifying potions/relics. If any are
     /// present, pushes a ConfirmDieRoll to the front of the queue.
     RollDie,
