@@ -322,10 +322,9 @@ impl MctsWorker {
     /// `value_head` selects the terminal value scale: "gaussian" (legacy floor + hp/max_hp)
     /// or "outcome" (utility in [0, 1] with the given progress_weight).
     /// `normalize_q` rescales Q to each tree's observed value range during selection.
-    /// `boss_hp_scale` multiplies boss-fight monster HP (curriculum); `max_combat_turns`
-    /// ends a fight that outlasts it as a loss (0 disables).
+    /// `boss_hp_scale` multiplies boss-fight monster HP (curriculum).
     #[new]
-    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, boss_hp_scale=1.0, max_combat_turns=0))]
+    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, boss_hp_scale=1.0))]
     fn new(
         num_games: usize,
         num_roots: usize,
@@ -338,7 +337,6 @@ impl MctsWorker {
         progress_weight: f64,
         normalize_q: bool,
         boss_hp_scale: f32,
-        max_combat_turns: u16,
     ) -> PyResult<Self> {
         let initial_states = (0..num_games)
             .map(|i| {
@@ -350,7 +348,6 @@ impl MctsWorker {
                     GameState::new_ironclad_game(seed_i)
                 };
                 state.boss_hp_scale = boss_hp_scale;
-                state.max_combat_turns = max_combat_turns;
                 state
             })
             .collect();

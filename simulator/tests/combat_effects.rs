@@ -5134,35 +5134,3 @@ fn boss_hp_scale_shrinks_split_summons() {
     assert_eq!(spawned, vec![6, 3, 3]);
     assert!((state.fight_progress() - expected).abs() < 1e-6, "after split: {}", state.fight_progress());
 }
-
-#[test]
-fn combat_turn_cap_ends_the_run_as_a_loss() {
-    use sts_simulator::mcts_adapter::loss_fight_progress;
-    let monsters = vec![make_monster("BGJawWorm", "Jaw Worm", 8, 0, vec![])];
-    let hand = vec![HandCard { card: make_card("BGStrike_R", 1, "ATTACK"), cost_override: None }];
-    let mut state = combat_state_with_monsters(hand, monsters, 3, 0, vec![]);
-    state.hp = 100;
-    state.max_combat_turns = 2;
-    state.apply(&play_action("BGStrike_R", 1, "ATTACK", 0, Some(0)));
-    state.apply(&Action::EndTurn);
-    assert!(matches!(state.current_screen(), Screen::Combat { turn: 2, .. }),
-        "turn 2 is still allowed: {:?}", state.current_screen());
-    state.apply(&Action::EndTurn);
-    assert!(matches!(state.current_screen(), Screen::GameOver { victory: false }),
-        "screen: {:?}", state.current_screen());
-    assert!(state.hp > 0);
-    // The Strike removed 1 of the Jaw Worm's 8 HP.
-    assert!((loss_fight_progress(&state) - 1.0 / 8.0).abs() < 1e-6);
-}
-
-#[test]
-fn no_turn_cap_by_default() {
-    let monsters = vec![make_monster("BGJawWorm", "Jaw Worm", 8, 0, vec![])];
-    let mut state = combat_state_with_monsters(vec![], monsters, 3, 0, vec![]);
-    state.hp = 100;
-    for _ in 0..5 {
-        state.apply(&Action::EndTurn);
-    }
-    assert!(matches!(state.current_screen(), Screen::Combat { turn: 6, .. }),
-        "screen: {:?}", state.current_screen());
-}

@@ -65,10 +65,6 @@ pub struct GameState {
     /// the boss easier for curriculum training.
     #[serde(default = "default_boss_hp_scale")]
     pub boss_hp_scale: f32,
-    /// A combat still going after this many turns ends the run as a loss.
-    /// 0 disables the cap.
-    #[serde(default)]
-    pub max_combat_turns: u16,
 }
 
 fn default_boss_hp_scale() -> f32 {
@@ -340,7 +336,6 @@ impl GameState {
             effect_queue: std::collections::VecDeque::new(),
             death_fight_progress: 0.0,
             boss_hp_scale: 1.0,
-            max_combat_turns: 0,
         };
 
         state.reward_pools = Some(RewardPools::new(
@@ -1317,17 +1312,6 @@ impl GameState {
                 self.execute_monster_turns();
                 if !matches!(self.current_screen(), Screen::Combat { .. }) {
                     return;
-                }
-
-                // Turn cap: a fight that outlasts it ends the run as a loss.
-                if self.max_combat_turns > 0 {
-                    if let Screen::Combat { turn, .. } = self.current_screen() {
-                        if *turn >= self.max_combat_turns {
-                            self.death_fight_progress = self.fight_progress();
-                            self.set_screen(Screen::GameOver { victory: false });
-                            return;
-                        }
-                    }
                 }
 
                 if let Screen::Combat {

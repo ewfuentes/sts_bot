@@ -240,8 +240,6 @@ def main():
                         help="Rescale Q to each search tree's observed value range during selection")
     parser.add_argument("--val-fraction", type=float, default=0.1,
                         help="Fraction of self-play games held out of training to measure overfitting")
-    parser.add_argument("--max-combat-turns", type=int, default=30,
-                        help="A fight still going after this many turns ends the run as a loss (0: no cap)")
     parser.add_argument("--boss-hp-scale-start", type=float, default=0.2,
                         help="Curriculum: initial boss HP multiplier (1.0 disables the curriculum)")
     parser.add_argument("--boss-hp-scale-step", type=float, default=0.1,
@@ -302,7 +300,6 @@ def main():
             progress_weight=args.progress_weight,
             normalize_q=args.normalize_q,
             boss_hp_scale=curriculum.scale,
-            max_combat_turns=args.max_combat_turns,
         )
         boss_hp_scale = curriculum.scale
 
@@ -329,9 +326,6 @@ def main():
             n = len(game_results)
             wins = sum(1 for r in game_results if r["victory"])
             timed_out = sum(1 for r in game_results if r["timed_out"])
-            # A loss with HP left that didn't hit the step limit ended at the turn cap.
-            turn_capped = sum(1 for r in game_results
-                              if not r["victory"] and r["hp"] > 0 and not r["timed_out"])
             floors = [r["floor"] for r in game_results]
             avg_floor = sum(floors) / n
             max_floor = max(floors)
@@ -355,7 +349,6 @@ def main():
             writer.add_scalar("selfplay/avg_hp_at_end", avg_hp, epoch)
             writer.add_scalar("selfplay/avg_steps", avg_steps, epoch)
             writer.add_scalar("selfplay/timed_out", timed_out, epoch)
-            writer.add_scalar("selfplay/turn_capped", turn_capped, epoch)
             writer.add_histogram("selfplay/floor_distribution", torch.tensor(floors, dtype=torch.float32), epoch)
 
             writer.add_scalar("curriculum/boss_hp_scale", boss_hp_scale, epoch)
@@ -363,7 +356,7 @@ def main():
                 print(f"  curriculum: boss HP scale {boss_hp_scale} -> {curriculum.scale}")
 
             print(f"  games={n}, wins={wins}/{n}, boss_hp_scale={boss_hp_scale}, "
-                  f"timed_out={timed_out}, turn_capped={turn_capped}, avg_floor={avg_floor:.1f}, "
+                  f"timed_out={timed_out}, avg_floor={avg_floor:.1f}, "
                   f"floors={floors}")
 
         selfplay_time = time.time() - t0
