@@ -3852,7 +3852,9 @@ fn slime_boss_splits_on_death() {
         panic!("Expected Combat screen (combat should not end with DeadPendingSummon)");
     }
 
+    let hp_before = state.hp;
     state.apply(&Action::EndTurn);
+    assert_eq!(state.hp, hp_before, "Splitting is the boss's move; the spawned slimes first act next turn");
 
     if let Screen::Combat { monsters, .. } = state.current_screen() {
         assert_eq!(monsters[0].state, MonsterState::Dead, "Slime Boss should be Dead");
