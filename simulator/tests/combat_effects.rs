@@ -5017,3 +5017,46 @@ fn regal_pillow_adds_heal_at_rest() {
     // 3 base heal + 3 from Regal Pillow = 6
     assert_eq!(state.hp, 8); // 2 + 6
 }
+
+#[test]
+fn fight_progress_recorded_at_death() {
+    use sts_simulator::mcts_adapter::{loss_fight_progress, outcome_utility, MAX_FLOOR};
+    let monsters = vec![
+        make_monster("BGJawWorm", "Jaw Worm", 4, 0, vec![]),
+        make_monster("BGJawWorm", "Jaw Worm", 4, 0, vec![]),
+    ];
+    let hand = vec![HandCard { card: make_card("BGStrike_R", 1, "ATTACK"), cost_override: None }];
+    let mut state = combat_state_with_monsters(hand, monsters, 3, 0, vec![]);
+    state.hp = 1;
+    assert_eq!(state.fight_progress(), 0.0);
+
+    state.apply(&play_action("BGStrike_R", 1, "ATTACK", 0, Some(0)));
+    let expected = 1.0 - 7.0 / 8.0;
+    assert!((state.fight_progress() - expected).abs() < 1e-6);
+
+    state.apply(&Action::EndTurn);
+    assert!(matches!(state.current_screen(), Screen::GameOver { victory: false }));
+    // The combat screen is gone, but d was recorded when the player died.
+    assert_eq!(state.fight_progress(), 0.0);
+    assert!((state.death_fight_progress - expected).abs() < 1e-6);
+    assert!((loss_fight_progress(&state) - expected as f64).abs() < 1e-6);
+
+    let pw = 0.5;
+    let floor = state.floor as f64;
+    let u = outcome_utility(&state, pw);
+    assert!((u - pw * (floor + expected as f64) / (MAX_FLOOR as f64 + 1.0)).abs() < 1e-6);
+}
+
+#[test]
+fn fight_progress_counts_summoned_monsters() {
+    // Slime Boss at 1 HP: killing it removes all of its HP, but the split adds
+    // 22 more HP to the fight, so progress drops once the children spawn.
+    let monsters = vec![make_monster("BGSlimeBoss", "Slime Boss", 1, 0, vec![make_power("BGSplit", 1)])];
+    let hand = vec![HandCard { card: make_card("BGStrike_R", 1, "ATTACK"), cost_override: None }];
+    let mut state = combat_state_with_monsters(hand, monsters, 3, 0, vec![]);
+    state.apply(&play_action("BGStrike_R", 1, "ATTACK", 0, Some(0)));
+    assert_eq!(state.fight_progress(), 1.0);
+    state.apply(&Action::EndTurn);
+    // 1 (boss) + 12 + 5 + 5 total, only the boss's 1 HP removed.
+    assert!((state.fight_progress() - 1.0 / 23.0).abs() < 1e-6);
+}

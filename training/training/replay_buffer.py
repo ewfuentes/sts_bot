@@ -11,6 +11,7 @@ from typing import NamedTuple
 class Target(NamedTuple):
     outcome_class: int  # see model.outcome_class
     hp_at_floor_end: int  # HP when the state's floor ended (0 if the run died on it)
+    fight_progress: float  # d: fraction of enemy HP removed in the fight the run died in (0 on a win)
     legacy_value: float  # final floor + hp/max_hp, for the "gaussian" value head
 
 

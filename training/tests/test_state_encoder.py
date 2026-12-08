@@ -65,7 +65,8 @@ def make_map_state(**overrides) -> GameState:
 def _check_output(out):
     assert out.outcome_logits.shape == (2, NUM_OUTCOMES)
     assert out.hp_logits.shape == (2, HP_CLASSES)
-    u = utility(out.outcome_logits, 0.5)
+    assert out.fight_progress_logits.shape == (2, WIN_CLASS)
+    u = out.value(0.5)
     assert u.shape == (2,)
     assert ((u >= 0) & (u <= 1)).all()
 
@@ -118,15 +119,46 @@ def test_outcome_class():
     assert outcome_class(False, MAX_FLOOR + 3) == MAX_FLOOR
 
 
+def _d_logits(d: float) -> torch.Tensor:
+    """Fight-progress logits predicting E[d | f] = d for every loss floor."""
+    return torch.full((1, WIN_CLASS), torch.logit(torch.tensor(d)).item())
+
+
 def test_utility_matches_rust_formula():
-    # Win = 1, loss on floor f = progress_weight * f / MAX_FLOOR.
+    # Win = 1, loss on floor f with d removed = progress_weight * (f + d) / (MAX_FLOOR + 1).
     pw = 0.5
-    assert utility(_one_hot_logits(WIN_CLASS), pw).item() == pytest.approx(1.0)
-    assert utility(_one_hot_logits(MAX_FLOOR), pw).item() == pytest.approx(0.5)
-    assert utility(_one_hot_logits(0), pw).item() == pytest.approx(0.0)
-    assert utility(_one_hot_logits(6), pw).item() == pytest.approx(pw * 6 / MAX_FLOOR)
+    d = _d_logits(0.25)
+    assert utility(_one_hot_logits(WIN_CLASS), d, pw).item() == pytest.approx(1.0)
+    assert utility(_one_hot_logits(MAX_FLOOR), d, pw).item() == pytest.approx(pw * 13.25 / 14)
+    assert utility(_one_hot_logits(6), d, pw).item() == pytest.approx(pw * 6.25 / 14)
+    # A boss loss now scores below a win even with the boss nearly dead.
+    assert utility(_one_hot_logits(MAX_FLOOR), _d_logits(0.99), pw).item() < 1.0
     # Pure win-probability utility ignores progress.
-    assert utility(_one_hot_logits(MAX_FLOOR), 0.0).item() == pytest.approx(0.0)
+    assert utility(_one_hot_logits(MAX_FLOOR), d, 0.0).item() == pytest.approx(0.0)
+
+
+def test_utility_uses_per_floor_d():
+    # Half the mass on dying at floor 2, half at the boss; d differs per floor.
+    logits = torch.full((1, NUM_OUTCOMES), -1e9)
+    logits[0, 2] = 0.0
+    logits[0, MAX_FLOOR] = 0.0
+    d_logits = torch.full((1, WIN_CLASS), -1e9)
+    d_logits[0, 2] = torch.logit(torch.tensor(0.5))
+    d_logits[0, MAX_FLOOR] = torch.logit(torch.tensor(0.1))
+    expected = 0.5 * (2.5 + 13.1) / 14
+    assert utility(logits, d_logits, 1.0).item() == pytest.approx(expected, rel=1e-5)
+
+
+def test_fight_progress_loss_trains_only_observed_loss_floor():
+    from training.train import fight_progress_loss
+    logits = torch.zeros(3, WIN_CLASS, requires_grad=True)
+    outcome = torch.tensor([4, WIN_CLASS, MAX_FLOOR])
+    d = torch.tensor([0.7, 0.0, 0.2])
+    fight_progress_loss(logits, outcome, d).backward()
+    nonzero = (logits.grad != 0).nonzero().tolist()
+    assert nonzero == [[0, 4], [2, MAX_FLOOR]]
+    # Gradient pushes sigmoid(logit) toward the target: 0.5 -> 0.7 up, 0.5 -> 0.2 down.
+    assert logits.grad[0, 4] < 0 and logits.grad[2, MAX_FLOOR] > 0
 
 
 def test_compute_targets_hp_at_floor_end():
@@ -136,10 +168,11 @@ def test_compute_targets_hp_at_floor_end():
     states = [make_map_state(floor=f, hp=h) for f, h in floors_hps]
     actions = ["a", "a", "a", None, "a", None]
     results = [
-        {"victory": False, "floor": 2, "hp": 0, "max_hp": 8},
-        {"victory": True, "floor": 13, "hp": 4, "max_hp": 8},
+        {"victory": False, "floor": 2, "hp": 0, "max_hp": 8, "fight_progress": 0.4},
+        {"victory": True, "floor": 13, "hp": 4, "max_hp": 8, "fight_progress": 0.0},
     ]
     targets = compute_targets(states, actions, results)
     assert [t.outcome_class for t in targets] == [2, 2, 2, 2, WIN_CLASS, WIN_CLASS]
+    assert [t.fight_progress for t in targets] == [0.4] * 4 + [0.0] * 2
     assert [t.hp_at_floor_end for t in targets] == [6, 6, 0, 0, 7, 4]
     assert [t.legacy_value for t in targets] == [2.0] * 4 + [13.5] * 2

@@ -4,7 +4,8 @@ use pyo3::types::PyDict;
 
 use crate::action::Action;
 use crate::mcts_adapter::{
-    StsState, TerminalValue, make_combat_state, is_victory, MAX_FLOOR, DEFAULT_PROGRESS_WEIGHT,
+    StsState, TerminalValue, make_combat_state, is_victory, loss_fight_progress, MAX_FLOOR,
+    DEFAULT_PROGRESS_WEIGHT,
 };
 use crate::screen::Screen;
 use crate::state::GameState;
@@ -63,6 +64,13 @@ impl PyGameState {
         self.inner.floor
     }
 
+    /// Fraction of enemy HP removed in the current fight, or in the fight the
+    /// player died in once the game is lost. In [0, 1]; 0 outside combat.
+    #[getter]
+    fn fight_progress(&self) -> f64 {
+        loss_fight_progress(&self.inner)
+    }
+
     /// Determinize all unordered pools by shuffling with the given seed.
     /// After this, pool-dependent actions (card rewards, relics, etc.) can be simulated.
     fn determinize(&mut self, seed: u64) {
@@ -97,6 +105,8 @@ struct TerminalResult {
     hp: u16,
     max_hp: u16,
     floor: u8,
+    /// Fraction of enemy HP removed in the fight the game ended in (0 on a win).
+    fight_progress: f64,
     timed_out: bool,
 }
 
@@ -191,6 +201,7 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
             hp: session.base_state.inner.hp,
             max_hp: session.base_state.inner.max_hp,
             floor: session.base_state.inner.floor,
+            fight_progress: if victory { 0.0 } else { loss_fight_progress(&session.base_state.inner) },
             timed_out: false,
         });
         session.trajectory.push((session.base_state.inner.clone(), None));
@@ -206,6 +217,7 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
             hp: session.base_state.inner.hp,
             max_hp: session.base_state.inner.max_hp,
             floor: session.base_state.inner.floor,
+            fight_progress: loss_fight_progress(&session.base_state.inner),
             timed_out: true,
         });
         session.trajectory.push((session.base_state.inner.clone(), None));
@@ -502,6 +514,7 @@ impl MctsWorker {
             result_dict.set_item("hp", result.hp)?;
             result_dict.set_item("max_hp", result.max_hp)?;
             result_dict.set_item("floor", result.floor)?;
+            result_dict.set_item("fight_progress", result.fight_progress)?;
             result_dict.set_item("timed_out", result.timed_out)?;
             result_dict.set_item("num_steps", session.trajectory.len())?;
             results.push(result_dict);

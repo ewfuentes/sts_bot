@@ -11,7 +11,7 @@ from torch.utils.tensorboard import SummaryWriter
 from sts_simulator import MctsWorker
 
 from .model import (
-    HP_CLASSES, MAX_FLOOR, VALUE_HEADS, ModelOutput, StateEncoder, StateEncoderConfig,
+    HP_CLASSES, MAX_FLOOR, VALUE_HEADS, WIN_CLASS, ModelOutput, StateEncoder, StateEncoderConfig,
     outcome_class,
 )
 from .replay_buffer import ReplayBuffer, Target
@@ -36,6 +36,7 @@ def compute_targets(
             continue
         r = game_results[result_idx]
         cls = outcome_class(r["victory"], r["floor"])
+        fight_progress = r["fight_progress"]
         hp_frac = r["hp"] / r["max_hp"] if r["max_hp"] > 0 else 0.0
         legacy_value = r["floor"] + hp_frac
 
@@ -47,7 +48,8 @@ def compute_targets(
             if states[i].floor != cur_floor:
                 cur_floor = states[i].floor
                 floor_end_hp = states[i].hp
-            game_targets.append(Target(cls, min(floor_end_hp, HP_CLASSES - 1), legacy_value))
+            game_targets.append(
+                Target(cls, min(floor_end_hp, HP_CLASSES - 1), fight_progress, legacy_value))
         targets.extend(reversed(game_targets))
 
         start = end + 1
@@ -93,8 +95,25 @@ def gaussian_nll_loss(mean: torch.Tensor, log_var: torch.Tensor, target: torch.T
     return 0.5 * (log_var + (target - mean) ** 2 / log_var.exp()).mean()
 
 
+def fight_progress_loss(
+    fight_progress_logits: torch.Tensor, outcome_target: torch.Tensor, d_target: torch.Tensor,
+) -> torch.Tensor:
+    """BCE on E[d | observed loss floor]: each lost game trains only the entry for
+    the floor it died on; wins train nothing (a win's progress doesn't use d).
+    BCE with a soft target in [0, 1] is minimized at the conditional mean."""
+    lost = outcome_target != WIN_CLASS
+    if not lost.any():
+        return fight_progress_logits.sum() * 0.0
+    logits = fight_progress_logits[lost].gather(1, outcome_target[lost].unsqueeze(1)).squeeze(1)
+    return F.binary_cross_entropy_with_logits(logits, d_target[lost])
+
+
 def compute_losses(
-    out: ModelOutput, targets: list[Target], hp_loss_weight: float, device: torch.device,
+    out: ModelOutput,
+    targets: list[Target],
+    hp_loss_weight: float,
+    fight_progress_loss_weight: float,
+    device: torch.device,
 ) -> dict[str, torch.Tensor]:
     """Losses for whichever value head produced `out`. The "loss" key is the total."""
     if out.mean is not None:
@@ -103,12 +122,15 @@ def compute_losses(
 
     outcome_target = torch.tensor([t.outcome_class for t in targets], dtype=torch.long, device=device)
     hp_target = torch.tensor([t.hp_at_floor_end for t in targets], dtype=torch.long, device=device)
+    d_target = torch.tensor([t.fight_progress for t in targets], dtype=torch.float32, device=device)
     outcome_loss = F.cross_entropy(out.outcome_logits, outcome_target)
     hp_loss = F.cross_entropy(out.hp_logits, hp_target)
+    d_loss = fight_progress_loss(out.fight_progress_logits, outcome_target, d_target)
     return {
-        "loss": outcome_loss + hp_loss_weight * hp_loss,
+        "loss": outcome_loss + hp_loss_weight * hp_loss + fight_progress_loss_weight * d_loss,
         "outcome_loss": outcome_loss,
         "hp_loss": hp_loss,
+        "fight_progress_loss": d_loss,
         "mean_pred_win_prob": out.p_win().mean(),
     }
 
@@ -137,6 +159,8 @@ def main():
                         help="Outcome head only: utility weight on floor progress; the rest goes to P(win)")
     parser.add_argument("--hp-loss-weight", type=float, default=0.25,
                         help="Outcome head only: weight of the auxiliary HP-at-floor-end loss")
+    parser.add_argument("--fight-progress-loss-weight", type=float, default=1.0,
+                        help="Outcome head only: weight of the per-floor E[d] (enemy HP removed) loss")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -205,6 +229,13 @@ def main():
             avg_steps = sum(r["num_steps"] for r in game_results) / n
 
             reached_boss = sum(1 for r in game_results if r["floor"] >= MAX_FLOOR)
+            losses_d = [r["fight_progress"] for r in game_results if not r["victory"]]
+            if losses_d:
+                writer.add_scalar("selfplay/death_fight_progress", sum(losses_d) / len(losses_d), epoch)
+            boss_d = [r["fight_progress"] for r in game_results
+                      if not r["victory"] and r["floor"] >= MAX_FLOOR]
+            if boss_d:
+                writer.add_scalar("selfplay/boss_death_fight_progress", sum(boss_d) / len(boss_d), epoch)
 
             writer.add_scalar("selfplay/win_rate", wins / n, epoch)
             writer.add_scalar("selfplay/reached_boss_rate", reached_boss / n, epoch)
@@ -235,7 +266,8 @@ def main():
             batch_states, batch_targets = replay_buffer.sample(args.batch_size)
 
             out = model(batch_states)
-            losses = compute_losses(out, batch_targets, args.hp_loss_weight, device)
+            losses = compute_losses(
+                out, batch_targets, args.hp_loss_weight, args.fight_progress_loss_weight, device)
 
             optimizer.zero_grad()
             losses["loss"].backward()

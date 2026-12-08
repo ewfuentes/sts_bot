@@ -55,6 +55,11 @@ pub struct GameState {
     /// be used both inside and outside combat.
     #[serde(skip)]
     pub effect_queue: std::collections::VecDeque<(Effect, ResolvedTarget)>,
+    /// `fight_progress()` of the fight the player died in, recorded at death
+    /// (the GameOver screen replaces the combat screen). 0 if the run ended
+    /// outside combat or hasn't ended.
+    #[serde(default)]
+    pub death_fight_progress: f32,
 }
 
 /// All the draw-from-top pools used in the Board Game mod.
@@ -315,6 +320,7 @@ impl GameState {
             actions: vec![],
             reward_pools: None,
             effect_queue: std::collections::VecDeque::new(),
+            death_fight_progress: 0.0,
         };
 
         state.reward_pools = Some(RewardPools::new(
@@ -441,6 +447,28 @@ impl GameState {
     pub fn current_screen(&self) -> &Screen {
         static COMPLETE: Screen = Screen::Complete;
         self.screen.last().unwrap_or(&COMPLETE)
+    }
+
+    /// Fraction of the current fight's enemy HP removed, in [0, 1]:
+    /// 1 − (HP of living monsters) / (max HP of every monster in the fight).
+    /// Dead, escaped and mid-fight summoned monsters all count toward the total,
+    /// so a split or summon lowers the fraction. 0 outside combat.
+    pub fn fight_progress(&self) -> f32 {
+        let Some(Screen::Combat { monsters, .. }) =
+            self.screen.iter().rev().find(|s| matches!(s, Screen::Combat { .. }))
+        else {
+            return 0.0;
+        };
+        let total: u32 = monsters.iter().map(|m| m.max_hp as u32).sum();
+        if total == 0 {
+            return 0.0;
+        }
+        let remaining: u32 = monsters
+            .iter()
+            .filter(|m| m.state == MonsterState::Alive)
+            .map(|m| m.hp.min(m.max_hp) as u32)
+            .sum();
+        1.0 - remaining as f32 / total as f32
     }
 
     pub fn current_screen_mut(&mut self) -> &mut Screen {
@@ -1558,6 +1586,7 @@ impl GameState {
                 self.potions[slot] = None;
                 self.hp = 2;
             } else {
+                self.death_fight_progress = self.fight_progress();
                 self.set_screen(Screen::GameOver { victory: false });
             }
         }

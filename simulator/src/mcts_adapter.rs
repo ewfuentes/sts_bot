@@ -136,16 +136,29 @@ pub fn is_victory(state: &StsGameState) -> bool {
     matches!(state.current_screen(), Screen::GameOver { victory: true })
 }
 
+/// Fraction of enemy HP removed in the fight a lost (or unfinished) game is
+/// scored on: the fight the player died in, or the current fight for timeouts
+/// and truncated rollouts. In [0, 1].
+pub fn loss_fight_progress(state: &StsGameState) -> f64 {
+    let d = match state.current_screen() {
+        Screen::GameOver { victory: false } => state.death_fight_progress,
+        _ => state.fight_progress(),
+    };
+    d.clamp(0.0, 1.0) as f64
+}
+
 /// Utility of an outcome, in [0, 1]:
-///   progress_weight * (floor / MAX_FLOOR) + (1 - progress_weight) * win
-/// A win counts as full progress. Any non-won state (including timeouts and
-/// unfinished rollouts) is treated as a loss on its current floor.
-/// Must match `utility()` in training/training/model.py.
+///   progress_weight * progress + (1 - progress_weight) * win
+/// where a loss on floor f with fraction d of that fight's enemy HP removed has
+/// progress (f + d) / (MAX_FLOOR + 1), and a win has progress 1. Any non-won
+/// state (including timeouts and unfinished rollouts) is treated as a loss on
+/// its current floor. Must match `utility()` in training/training/model.py.
 pub fn outcome_utility(state: &StsGameState, progress_weight: f64) -> f64 {
     if is_victory(state) {
         return 1.0;
     }
-    let progress = state.floor.min(MAX_FLOOR) as f64 / MAX_FLOOR as f64;
+    let floor = state.floor.min(MAX_FLOOR) as f64;
+    let progress = (floor + loss_fight_progress(state)) / (MAX_FLOOR as f64 + 1.0);
     progress_weight * progress
 }
 

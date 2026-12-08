@@ -75,24 +75,37 @@ def outcome_class(victory: bool, floor: int) -> int:
     return min(max(floor, 0), MAX_FLOOR)
 
 
-def utility(outcome_logits: torch.Tensor, progress_weight: float) -> torch.Tensor:
-    """Expected utility in [0, 1] from outcome logits of shape (batch, NUM_OUTCOMES).
+def utility(
+    outcome_logits: torch.Tensor,
+    fight_progress_logits: torch.Tensor,
+    progress_weight: float,
+) -> torch.Tensor:
+    """Expected utility in [0, 1].
 
-    U = progress_weight * E[floor / MAX_FLOOR] + (1 - progress_weight) * P(win),
-    where a win counts as full progress. Must match `outcome_utility` in
-    simulator/src/mcts_adapter.rs.
+    outcome_logits: (batch, NUM_OUTCOMES), over "lost on floor f" and win.
+    fight_progress_logits: (batch, WIN_CLASS); sigmoid of entry f is
+        E[d | lost on floor f], where d is the fraction of enemy HP removed in
+        the fight the run died in.
+
+    U = progress_weight * E[progress] + (1 - progress_weight) * P(win), where a
+    loss on floor f has progress (f + d) / (MAX_FLOOR + 1) and a win has
+    progress 1. Progress is linear in d, so the conditional means are enough:
+    E[progress] = sum_f p_f (f + E[d | f]) / (MAX_FLOOR + 1) + P(win).
+    Must match `outcome_utility` in simulator/src/mcts_adapter.rs.
     """
     probs = outcome_logits.softmax(dim=-1)
-    progress = torch.arange(NUM_OUTCOMES, device=probs.device, dtype=probs.dtype) / MAX_FLOOR
-    progress[WIN_CLASS] = 1.0
-    expected_progress = (probs * progress).sum(dim=-1)
+    loss_probs = probs[:, :WIN_CLASS]
     p_win = probs[:, WIN_CLASS]
+    floors = torch.arange(WIN_CLASS, device=probs.device, dtype=probs.dtype)
+    loss_progress = (floors + fight_progress_logits.sigmoid()) / (MAX_FLOOR + 1)
+    expected_progress = (loss_probs * loss_progress).sum(dim=-1) + p_win
     return progress_weight * expected_progress + (1.0 - progress_weight) * p_win
 
 
 class ModelOutput(NamedTuple):
     # Set when value_head == "outcome".
     outcome_logits: torch.Tensor | None = None  # (batch, NUM_OUTCOMES)
+    fight_progress_logits: torch.Tensor | None = None  # (batch, WIN_CLASS); see utility()
     hp_logits: torch.Tensor | None = None  # (batch, HP_CLASSES)
     # Set when value_head == "gaussian".
     mean: torch.Tensor | None = None  # (batch,)
@@ -101,7 +114,7 @@ class ModelOutput(NamedTuple):
     def value(self, progress_weight: float) -> torch.Tensor:
         """Scalar value used by the search, on the same scale as the Rust terminal values."""
         if self.outcome_logits is not None:
-            return utility(self.outcome_logits, progress_weight)
+            return utility(self.outcome_logits, self.fight_progress_logits, progress_weight)
         return self.mean
 
     def p_win(self) -> torch.Tensor | None:
@@ -137,6 +150,8 @@ class StateEncoder(nn.Module):
             self.value_head = mlp_head(2)  # [mean, log_variance]
         else:
             self.outcome_head = mlp_head(NUM_OUTCOMES)
+            # E[d | lost on floor f] per loss class, as logits. Used by search via utility().
+            self.fight_progress_head = mlp_head(WIN_CLASS)
             # Auxiliary head: trained for representation learning, not used by search.
             self.hp_head = mlp_head(HP_CLASSES)
 
@@ -411,5 +426,6 @@ class StateEncoder(nn.Module):
             return ModelOutput(mean=out[:, 0], log_var=out[:, 1])
         return ModelOutput(
             outcome_logits=self.outcome_head(pooled),
+            fight_progress_logits=self.fight_progress_head(pooled),
             hp_logits=self.hp_head(pooled),
         )
