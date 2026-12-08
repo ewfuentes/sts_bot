@@ -320,7 +320,9 @@ impl MctsWorker {
     }
 
     /// Start one game from each of the given states (e.g. positions captured from
-    /// earlier self-play), instead of from fresh games. Game i uses seed `seed + i`.
+    /// earlier self-play), instead of from fresh games. States must not be terminal.
+    /// Game i uses seed `seed + i`, as in the regular constructor: pass a different base
+    /// seed than the run the states came from, or the searches reuse its determinizations.
     #[staticmethod]
     #[pyo3(signature = (states, num_roots, exploration_constant, seed, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT))]
     fn from_states(
@@ -332,6 +334,11 @@ impl MctsWorker {
         value_head: &str,
         progress_weight: f64,
     ) -> PyResult<Self> {
+        if let Some(i) = states.iter().position(|s| StsState::new(s.inner.clone()).is_terminal()) {
+            return Err(PyValueError::new_err(format!(
+                "state {i} is terminal; from_states needs games that are still in progress"
+            )));
+        }
         let initial_states = states.into_iter().map(|s| s.inner).collect();
         Self::from_initial_states(initial_states, num_roots, exploration_constant, seed, max_steps, value_head, progress_weight)
     }

@@ -100,6 +100,7 @@ fn map_action_to_commod_command() {
 #[test]
 fn mid_combat_round_trip_keeps_monster_move_cycle() {
     use sts_simulator::mcts_adapter::make_combat_state;
+    use sts_simulator::monster_db::MovePattern;
 
     let mut state = make_combat_state(1, "BoardGame:Hexaghost");
     state.max_hp = 999;
@@ -112,6 +113,16 @@ fn mid_combat_round_trip_keeps_monster_move_cycle() {
         other => panic!("Expected Combat screen, got {:?}", other),
     };
     assert_eq!(moves(&restored), moves(&state));
+
+    // Per-instance shuffled die-roll move orders survive the round trip too.
+    for order in [MovePattern::DieRoll2([1, 0]), MovePattern::DieRoll3([2, 0, 1])] {
+        let mut shuffled = state.clone();
+        if let Screen::Combat { monsters, .. } = shuffled.current_screen_mut() {
+            monsters[0].pattern = order;
+        }
+        let back = GameState::from_json(&serde_json::to_string(&shuffled).unwrap()).unwrap();
+        assert_eq!(moves(&back), moves(&shuffled));
+    }
 
     // Hexaghost's moves don't depend on the die, so both copies stay in step.
     for _ in 0..3 {
