@@ -3890,6 +3890,32 @@ fn slime_boss_splits_on_death() {
     }
 }
 
+#[test]
+fn spore_cloud_applies_vulnerable_immediately_on_death() {
+    // Non-summon on-death triggers fire at once (not deferred like Slime Boss's split).
+    let monsters = vec![
+        make_monster("BGFungiBeast", "Fungi Beast", 1, 0, vec![make_power("BGSporeCloud", 1)]),
+        make_monster("BGJawWorm", "Jaw Worm", 8, 0, vec![]),
+    ];
+    let hand = vec![HandCard { card: make_card("BGStrike_R", 1, "ATTACK"), cost_override: None }];
+    let mut state = combat_state_with_monsters(hand, monsters, 3, 0, vec![]);
+
+    state.apply(&Action::PlayCard {
+        card: make_card("BGStrike_R", 1, "ATTACK"),
+        hand_index: 0,
+        target_index: Some(0),
+        target_name: Some("Fungi Beast".into()),
+    });
+
+    if let Screen::Combat { monsters, player_powers, .. } = state.current_screen() {
+        assert_eq!(monsters[0].state, MonsterState::Dead);
+        let vuln = player_powers.iter().find(|p| p.id == "BGVulnerable").expect("Spore Cloud should apply Vulnerable");
+        assert_eq!(vuln.amount, 1);
+    } else {
+        panic!("Expected Combat screen");
+    }
+}
+
 // ── Potions ──
 
 #[test]
