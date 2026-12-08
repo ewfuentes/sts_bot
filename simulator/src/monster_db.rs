@@ -47,6 +47,37 @@ pub enum MovePattern {
     StateMachine {
         states: &'static [SmState],
     },
+    /// Like DieRoll3, with the move order drawn per instance from this pool when the
+    /// monster is created (the mod's per-type behavior pools, `BGExordium.getSummon*`).
+    /// Only appears in monster_db; instances hold the drawn DieRoll3 (see
+    /// `instantiate_pattern`).
+    DieRoll3Pool(&'static [[u8; 3]]),
+}
+
+/// The pattern a new monster instance gets from its monster_db pattern: die-roll move
+/// orders are shuffled per instance, and pool patterns draw one of their orders.
+pub fn instantiate_pattern(pattern: MovePattern, rng: &mut crate::rng::Rng) -> MovePattern {
+    match pattern {
+        MovePattern::DieRoll2(mut indices) => {
+            rng.shuffle(&mut indices);
+            MovePattern::DieRoll2(indices)
+        }
+        MovePattern::DieRoll3(mut indices) => {
+            rng.shuffle(&mut indices);
+            MovePattern::DieRoll3(indices)
+        }
+        other => draw_from_pool(other, rng),
+    }
+}
+
+/// Resolve a pool pattern to one of its move orders; other patterns are returned as is.
+pub fn draw_from_pool(pattern: MovePattern, rng: &mut crate::rng::Rng) -> MovePattern {
+    match pattern {
+        MovePattern::DieRoll3Pool(orders) => {
+            MovePattern::DieRoll3(orders[rng.gen_range(orders.len() as u64) as usize])
+        }
+        other => other,
+    }
 }
 
 impl MovePattern {
@@ -163,7 +194,7 @@ static MONSTERS: &[MonsterInfo] = &[
                 effects: &[Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGWeakened", amount: 1 }],
             },
         ],
-        pattern: MovePattern::DieRoll3([0, 1, 2]),
+        pattern: MovePattern::DieRoll3Pool(ACID_SLIME_M_ORDERS),
         starting_effects: &[],
     },
     MonsterInfo {
@@ -188,7 +219,7 @@ static MONSTERS: &[MonsterInfo] = &[
                 effects: &[Effect::Damage(2)],
             },
         ],
-        pattern: MovePattern::DieRoll3([0, 1, 2]),
+        pattern: MovePattern::DieRoll3Pool(SPIKE_SLIME_M_ORDERS),
         starting_effects: &[],
     },
     MonsterInfo {
@@ -226,7 +257,7 @@ static MONSTERS: &[MonsterInfo] = &[
                 effects: &[Effect::Damage(2)],
             },
         ],
-        pattern: MovePattern::DieRoll3([0, 1, 2]),
+        pattern: MovePattern::DieRoll3Pool(GREEN_LOUSE_ORDERS),
         starting_effects: &[Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGCurlUp", amount: 2 }],
     },
     MonsterInfo {
@@ -566,10 +597,10 @@ static MONSTERS: &[MonsterInfo] = &[
         pattern: MovePattern::Sequence(&[0, 1, 2]),
         starting_effects: &[Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGSplit", amount: 1 }],
     },
-    // One id for both versions, as in the mod (BGAcidSlime_L's `hard` flag):
-    // - the Large Slime encounter (moves 0-2): Splash → Wound → Summon an Acid Slime M, repeating;
-    // - Slime Boss's split (moves 3-5): rolls its move from the die, with a per-instance
-    //   move order from ACID_SLIME_L_SUMMON_ORDERS (set by the split's SpawnMonster).
+    // The mod's BGAcidSlime_L has two versions, selected by its `hard` constructor flag.
+    // Here they are separate monsters: BGAcidSlime_L (the Large Slime encounter) and
+    // BGAcidSlime_L_Split (spawned by Slime Boss's split). Both are BGAcidSlime_L in the
+    // live game; the split version is the one with 12 max HP.
     MonsterInfo {
         id: "BGAcidSlime_L",
         moves: &[
@@ -586,11 +617,17 @@ static MONSTERS: &[MonsterInfo] = &[
             },
             MonsterMove {
                 name: "Summon",
-                effects: &[Effect::SpawnMonster {
-                    id: "BGAcidSlime_M", hp: 5, move_orders: ACID_SLIME_M_SUMMON_ORDERS, max_alive: 4,
-                }],
+                // The mod's mediumslimes array has 4 slots.
+                effects: &[Effect::SpawnMonster { id: "BGAcidSlime_M", hp: 5, max_alive: 4 }],
             },
-            // Split-spawned moves: '4', 'S', 'W' in the mod's behavior strings.
+        ],
+        pattern: MovePattern::Sequence(&[0, 1, 2]),
+        starting_effects: &[],
+    },
+    MonsterInfo {
+        id: "BGAcidSlime_L_Split",
+        moves: &[
+            // '4', 'S', 'W' in the mod's behavior strings.
             MonsterMove {
                 name: "Tackle",
                 effects: &[Effect::Damage(4)],
@@ -610,21 +647,24 @@ static MONSTERS: &[MonsterInfo] = &[
                 ],
             },
         ],
-        pattern: MovePattern::Sequence(&[0, 1, 2]),
+        pattern: MovePattern::DieRoll3Pool(ACID_SLIME_L_SPLIT_ORDERS),
         starting_effects: &[],
     },
 ];
 
-// Summon behavior pools (BGExordium.getSummon*): the die-roll move orders a summoned
-// slime draws from, translated to this file's move indices. The mod draws without
-// replacement from a pool shared across the act; here each spawn picks uniformly.
+// Behavior pools (the mod's BGExordium.getSummon*, used whenever these monsters are
+// created, not only when summoned): the die-roll move orders an instance draws from,
+// as indices into the monster's move table. The mod draws without replacement from a
+// pool shared across the act; here each instance draws uniformly.
 
-/// Acid Slime L from Slime Boss's split: "4SW", "SW4", "W4S", "W4S" (4=3, S=4, W=5).
-pub const ACID_SLIME_L_SUMMON_ORDERS: &[[u8; 3]] = &[[3, 4, 5], [4, 5, 3], [5, 3, 4], [5, 3, 4]];
+/// Acid Slime L (split): "4SW", "SW4", "W4S", "W4S" (4=Tackle 0, S=Slime Tackle 1, W=Lick 2).
+pub const ACID_SLIME_L_SPLIT_ORDERS: &[[u8; 3]] = &[[0, 1, 2], [1, 2, 0], [2, 0, 1], [2, 0, 1]];
 /// Acid Slime M: "CAL", "LCA", "ALC", "LAC" (C=Corrosive Spit 0, A=Tackle 1, L=Lick 2).
-pub const ACID_SLIME_M_SUMMON_ORDERS: &[[u8; 3]] = &[[0, 1, 2], [2, 0, 1], [1, 2, 0], [2, 1, 0]];
+pub const ACID_SLIME_M_ORDERS: &[[u8; 3]] = &[[0, 1, 2], [2, 0, 1], [1, 2, 0], [2, 1, 0]];
 /// Spike Slime M: "2DV", "V2D", "DV2", "VD2" (V=1 damage + Vulnerable 0, D=1 damage + Dazed 1, 2=2 damage 2).
-pub const SPIKE_SLIME_M_SUMMON_ORDERS: &[[u8; 3]] = &[[2, 1, 0], [0, 2, 1], [1, 0, 2], [0, 1, 2]];
+pub const SPIKE_SLIME_M_ORDERS: &[[u8; 3]] = &[[2, 1, 0], [0, 2, 1], [1, 0, 2], [0, 1, 2]];
+/// Green Louse: "1W2", "21W" (1=Bite 0, W=Spit Web 1, 2=Chomp 2).
+pub const GREEN_LOUSE_ORDERS: &[[u8; 3]] = &[[0, 1, 2], [2, 0, 1]];
 
 pub fn lookup(id: &str) -> Option<&'static MonsterInfo> {
     MONSTERS.iter().find(|m| m.id == id)
@@ -650,7 +690,8 @@ pub fn next_move(pattern: MovePattern, die_roll: u8, turn: u16, current_state: u
             let bucket = if die_roll <= 3 { 0 } else { 1 };
             indices[bucket]
         }
-        MovePattern::DieRoll3(indices) => {
+        // Instances hold a drawn DieRoll3; an undrawn pool falls back to its first order.
+        MovePattern::DieRoll3(indices) | MovePattern::DieRoll3Pool(&[indices, ..]) => {
             let bucket = match die_roll {
                 1..=2 => 0,
                 3..=4 => 1,
@@ -670,6 +711,7 @@ pub fn next_move(pattern: MovePattern, die_roll: u8, turn: u16, current_state: u
                 0
             }
         }
+        MovePattern::DieRoll3Pool(&[]) => 0,
     }
 }
 

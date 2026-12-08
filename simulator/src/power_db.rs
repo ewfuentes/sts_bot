@@ -244,18 +244,9 @@ static POWERS: &[PowerInfo] = &[
         triggers: &[TriggeredEffect {
             trigger: Trigger::MonsterOnDeath,
             effects: &[
-                Effect::SpawnMonster {
-                    id: "BGAcidSlime_L", hp: 12,
-                    move_orders: crate::monster_db::ACID_SLIME_L_SUMMON_ORDERS, max_alive: 0,
-                },
-                Effect::SpawnMonster {
-                    id: "BGAcidSlime_M", hp: 5,
-                    move_orders: crate::monster_db::ACID_SLIME_M_SUMMON_ORDERS, max_alive: 0,
-                },
-                Effect::SpawnMonster {
-                    id: "BGSpikeSlime_M", hp: 5,
-                    move_orders: crate::monster_db::SPIKE_SLIME_M_SUMMON_ORDERS, max_alive: 0,
-                },
+                Effect::SpawnMonster { id: "BGAcidSlime_L_Split", hp: 12, max_alive: 0 },
+                Effect::SpawnMonster { id: "BGAcidSlime_M", hp: 5, max_alive: 0 },
+                Effect::SpawnMonster { id: "BGSpikeSlime_M", hp: 5, max_alive: 0 },
                 Effect::MonsterEscape,
             ],
             front_effects: &[],

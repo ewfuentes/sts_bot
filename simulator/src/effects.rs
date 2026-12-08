@@ -175,13 +175,11 @@ pub enum Effect {
     MonsterEscape,
     /// Monster steals gold from the player.
     StealGold(u16),
-    /// Spawn a new monster into the current combat.
-    /// - `move_orders`: if non-empty, the spawned monster gets a DieRoll3 pattern with one
-    ///   of these move orders, picked with the combat RNG (the mod's summon behavior pools,
-    ///   e.g. `BGExordium.getSummonAcidSlime`). Empty: the monster_db pattern.
-    /// - `max_alive`: if non-zero, spawn only while fewer than this many monsters with
-    ///   this id are alive (e.g. Acid Slime L summons into 4 slots).
-    SpawnMonster { id: &'static str, hp: u16, move_orders: &'static [[u8; 3]], max_alive: u8 },
+    /// Spawn a new monster into the current combat. It gets its move pattern the same way
+    /// as a monster created for an encounter (`monster_db::instantiate_pattern`).
+    /// `max_alive`: if non-zero, spawn only while fewer than this many monsters with this
+    /// id are alive (e.g. Acid Slime L summons into 4 slots).
+    SpawnMonster { id: &'static str, hp: u16, max_alive: u8 },
     /// Roll the die and check for die-modifying potions/relics. If any are
     /// present, pushes a ConfirmDieRoll to the front of the queue.
     RollDie,

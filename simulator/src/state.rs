@@ -238,12 +238,13 @@ impl GameState {
         // Only per-instance die-roll move orders are serialized (`move_order`); other move
         // patterns are fixed per monster type. Restore those from monster_db so a mid-combat
         // state keeps its move cycle (move_index is serialized). States without move_order
-        // (e.g. from the translator) get the unshuffled monster_db order.
-        if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut state.screen) {
+        // (e.g. from the translator) get the unshuffled monster_db order, or a draw from
+        // the monster's behavior pool.
+        if let Some(Screen::Combat { monsters, rng, .. }) = find_combat_in(&mut state.screen) {
             for monster in monsters.iter_mut() {
                 if monster.pattern == monster_db::MovePattern::default() {
                     if let Some(info) = monster_db::lookup(&monster.id) {
-                        monster.pattern = info.pattern;
+                        monster.pattern = monster_db::draw_from_pool(info.pattern, rng);
                     }
                 }
             }
@@ -348,7 +349,7 @@ impl GameState {
                 if let Some(info) = monster_db::lookup(&monster.id) {
                     // Initialize pattern from monster_db if not already set (e.g. deserialized)
                     if monster.pattern == monster_db::MovePattern::default() {
-                        monster.pattern = info.pattern;
+                        monster.pattern = monster_db::draw_from_pool(info.pattern, rng);
                     }
                     let move_idx = monster_db::next_move(monster.pattern, roll, 1, monster.move_index);
                     monster.move_index = move_idx;
@@ -372,12 +373,12 @@ impl GameState {
     }
 
     pub fn apply_monster_starting_effects(&mut self) {
-        if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
+        if let Some(Screen::Combat { monsters, rng, .. }) = find_combat_in(&mut self.screen) {
             for (i, monster) in monsters.iter_mut().enumerate() {
                 if let Some(info) = monster_db::lookup(&monster.id) {
                     // Initialize pattern from monster_db if not already set
                     if monster.pattern == monster_db::MovePattern::default() {
-                        monster.pattern = info.pattern;
+                        monster.pattern = monster_db::draw_from_pool(info.pattern, rng);
                     }
                     for effect in info.starting_effects {
                         self.effect_queue.push_back((effect.clone(), ResolvedTarget::Monster(i as u8)));
@@ -1039,21 +1040,9 @@ impl GameState {
                         if let Some(enc) = encounter_db::lookup(enc_id) {
                             if let Screen::Combat { monsters, rng, .. } = &mut combat {
                                 for em in enc.monsters {
-                                    // Copy pattern from monster_db, shuffling die roll indices per instance
+                                    // Per-instance pattern: shuffled die-roll order or a pool draw
                                     let pattern = if let Some(info) = monster_db::lookup(em.id) {
-                                        match info.pattern {
-                                            monster_db::MovePattern::DieRoll2(indices) => {
-                                                let mut shuffled = indices;
-                                                rng.shuffle(&mut shuffled);
-                                                monster_db::MovePattern::DieRoll2(shuffled)
-                                            }
-                                            monster_db::MovePattern::DieRoll3(indices) => {
-                                                let mut shuffled = indices;
-                                                rng.shuffle(&mut shuffled);
-                                                monster_db::MovePattern::DieRoll3(shuffled)
-                                            }
-                                            other => other,
-                                        }
+                                        monster_db::instantiate_pattern(info.pattern, rng)
                                     } else {
                                         monster_db::MovePattern::default()
                                     };
@@ -2365,10 +2354,9 @@ impl GameState {
             Effect::StealGold(amount) => {
                 self.gold = self.gold.saturating_sub(*amount);
             }
-            Effect::SpawnMonster { id, hp, move_orders, max_alive } => {
-                // Pick the spawned monster's move order and its first move. Like every other
-                // monster, the move it shows is chosen from the current die roll.
-                let mut chosen_order = None;
+            Effect::SpawnMonster { id, hp, max_alive } => {
+                // The spawned monster gets its per-instance pattern like an encounter monster.
+                let mut pattern = monster_db::MovePattern::default();
                 let mut roll = 1;
                 if let Some(Screen::Combat { monsters, rng, die_roll, .. }) = find_combat_in(&mut self.screen) {
                     let alive = monsters.iter()
@@ -2377,8 +2365,8 @@ impl GameState {
                     if *max_alive > 0 && alive >= *max_alive as usize {
                         return EffectResult::Continue; // no free slot
                     }
-                    if !move_orders.is_empty() {
-                        chosen_order = Some(move_orders[rng.gen_range(move_orders.len() as u64) as usize]);
+                    if let Some(info) = monster_db::lookup(id) {
+                        pattern = monster_db::instantiate_pattern(info.pattern, rng);
                     }
                     roll = die_roll.unwrap_or(1);
                 }
@@ -2397,12 +2385,10 @@ impl GameState {
                     pattern: monster_db::MovePattern::default(),
                 };
                 if let Some(info) = monster_db::lookup(id) {
-                    monster.pattern = match chosen_order {
-                        Some(order) => monster_db::MovePattern::DieRoll3(order),
-                        None => info.pattern,
-                    };
-                    if chosen_order.is_some() {
-                        monster.move_index = monster_db::next_move(monster.pattern, roll, 1, 0);
+                    monster.pattern = pattern;
+                    // Die-roll monsters show the move for the current roll, like the others.
+                    if matches!(pattern, monster_db::MovePattern::DieRoll2(_) | monster_db::MovePattern::DieRoll3(_)) {
+                        monster.move_index = monster_db::next_move(pattern, roll, 1, 0);
                     }
                     let actual_move = monster_db::resolve_move_index(monster.pattern, monster.move_index);
                     update_monster_display(&mut monster, info, actual_move);
