@@ -1690,7 +1690,9 @@ impl GameState {
                 if let ResolvedTarget::Monster(idx) = target {
                     let idx = idx as usize;
                     if let Some(Screen::Combat { monsters, player_powers, .. }) = find_combat_in(&mut self.screen) {
-                        if idx < monsters.len() && monsters[idx].state != MonsterState::Alive {
+                        // Only a real kill counts: in the mod, a half-dead monster (e.g. Slime
+                        // Boss waiting to split, DeadPendingSummon here) doesn't trigger Feed.
+                        if idx < monsters.len() && monsters[idx].state == MonsterState::Dead {
                             apply_power(player_powers, "Strength", *amount as i32);
                         }
                     }
@@ -2471,8 +2473,10 @@ impl GameState {
             Effect::MonsterDeath(monster_idx) => {
                 let idx = *monster_idx as usize;
                 if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
-                    if idx < monsters.len() && monsters[idx].state != MonsterState::Alive {
-                        // Fire on-death triggers (SporeCloud, Split, etc.)
+                    // DeadPendingSummon monsters resolve their death triggers on the
+                    // next monster turn (see execute_monster_turns).
+                    if idx < monsters.len() && monsters[idx].state == MonsterState::Dead {
+                        // Fire on-death triggers (e.g. SporeCloud)
                         let triggered = power_db::collect_triggered_effects(
                             power_db::Trigger::MonsterOnDeath,
                             &monsters[idx].powers,
@@ -2549,13 +2553,20 @@ impl GameState {
     }
 
     fn execute_monster_turns(&mut self) {
+        // A DeadPendingSummon monster's move this turn is its summon (Slime Boss's split):
+        // queue its on-death triggers (spawns, then MonsterEscape → Dead). Spawned monsters
+        // join after this turn's moves are queued, so they first act next turn. A monster
+        // that dies during this monster turn summons on the following one.
         if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
-            for monster in monsters.iter() {
-                assert!(
-                    monster.state != MonsterState::DeadPendingSummon,
-                    "DeadPendingSummon monster {} should have been resolved before execute_monster_turns",
-                    monster.id,
-                );
+            for (i, monster) in monsters.iter().enumerate() {
+                if monster.state == MonsterState::DeadPendingSummon {
+                    let triggered = power_db::collect_triggered_effects(
+                        power_db::Trigger::MonsterOnDeath,
+                        &monster.powers,
+                        ResolvedTarget::Monster(i as u8),
+                    );
+                    queue_triggered(&mut self.effect_queue, triggered);
+                }
             }
         }
 
@@ -3202,6 +3213,22 @@ enum DamageKind {
     NonAttack,
 }
 
+/// Whether a dying monster summons others (e.g. Slime Boss's BGSplit). Such a monster
+/// becomes DeadPendingSummon and performs the summon as its move on the next monster
+/// turn, as in the mod (the boss goes half-dead with a SPLIT intent). Other on-death
+/// triggers (e.g. BGSporeCloud) fire immediately via Effect::MonsterDeath.
+fn has_summon_on_death(powers: &[crate::types::Power]) -> bool {
+    powers.iter().any(|p| {
+        power_db::lookup(&p.id)
+            .map(|info| info.triggers.iter().any(|te| {
+                te.trigger == power_db::Trigger::MonsterOnDeath
+                    && te.effects.iter().chain(te.front_effects.iter())
+                        .any(|e| matches!(e, Effect::SpawnMonster { .. }))
+            }))
+            .unwrap_or(false)
+    })
+}
+
 fn apply_damage_to_monster(monster: &mut crate::types::Monster, damage: u16) -> DamageResult {
     let hp_before = monster.hp;
     let had_block = monster.block > 0;
@@ -3216,13 +3243,12 @@ fn apply_damage_to_monster(monster: &mut crate::types::Monster, damage: u16) -> 
     let block_broken = had_block && monster.block == 0;
     let died = monster.hp == 0 && monster.state == MonsterState::Alive;
     if died {
-        let has_death_triggers = monster.powers.iter().any(|p| {
-            power_db::lookup(&p.id)
-                .map(|info| info.triggers.iter().any(|te| te.trigger == power_db::Trigger::MonsterOnDeath))
-                .unwrap_or(false)
-        });
-        if has_death_triggers {
+        if has_summon_on_death(&monster.powers) {
             monster.state = MonsterState::DeadPendingSummon;
+            // Its next move is the summon (the mod's SPLIT, Intent.UNKNOWN), not its old move.
+            monster.intent = "UNKNOWN".to_string();
+            monster.damage = None;
+            monster.hits = 1;
         } else {
             monster.state = MonsterState::Dead;
         }

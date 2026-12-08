@@ -2138,6 +2138,23 @@ fn feed_gains_strength_on_kill() {
 }
 
 #[test]
+fn feed_no_strength_for_slime_boss_waiting_to_split() {
+    // In the mod, BGFeedAction skips half-dead monsters; Slime Boss is half-dead until it splits.
+    let hand = vec![make_hand_card("BGFeed", 1, "ATTACK")];
+    let monsters = vec![make_monster("BGSlimeBoss", "Slime Boss", 3, 0, vec![make_power("BGSplit", 1)])];
+    let mut state = combat_state_with_monsters(hand, monsters, 3, 0, vec![]);
+
+    state.apply(&play_action("BGFeed", 1, "ATTACK", 0, Some(0)));
+
+    if let Screen::Combat { monsters, player_powers, .. } = state.current_screen() {
+        assert_eq!(monsters[0].state, MonsterState::DeadPendingSummon);
+        assert!(player_powers.iter().find(|p| p.id == "Strength").is_none());
+    } else {
+        panic!("Expected Combat screen");
+    }
+}
+
+#[test]
 fn feed_no_strength_if_target_survives() {
     let hand = vec![make_hand_card("BGFeed", 1, "ATTACK")];
     let monsters = vec![make_monster("BGJawWorm", "Jaw Worm", 10, 0, vec![])];
@@ -3847,12 +3864,16 @@ fn slime_boss_splits_on_death() {
     if let Screen::Combat { monsters, .. } = state.current_screen() {
         assert_eq!(monsters[0].state, MonsterState::DeadPendingSummon,
             "Slime Boss should be DeadPendingSummon");
+        assert_eq!(monsters[0].intent, "UNKNOWN", "Its next move is the split, not an attack");
+        assert_eq!(monsters[0].damage, None);
         assert_eq!(monsters.len(), 1, "No children spawned yet");
     } else {
         panic!("Expected Combat screen (combat should not end with DeadPendingSummon)");
     }
 
+    let hp_before = state.hp;
     state.apply(&Action::EndTurn);
+    assert_eq!(state.hp, hp_before, "Splitting is the boss's move; the spawned slimes first act next turn");
 
     if let Screen::Combat { monsters, .. } = state.current_screen() {
         assert_eq!(monsters[0].state, MonsterState::Dead, "Slime Boss should be Dead");
@@ -3864,6 +3885,32 @@ fn slime_boss_splits_on_death() {
         assert_eq!(monsters[3].id, "BGSpikeSlime_M");
         assert_eq!(monsters[3].hp, 5);
         assert!(monsters[1].state == MonsterState::Alive);
+    } else {
+        panic!("Expected Combat screen");
+    }
+}
+
+#[test]
+fn spore_cloud_applies_vulnerable_immediately_on_death() {
+    // Non-summon on-death triggers fire at once (not deferred like Slime Boss's split).
+    let monsters = vec![
+        make_monster("BGFungiBeast", "Fungi Beast", 1, 0, vec![make_power("BGSporeCloud", 1)]),
+        make_monster("BGJawWorm", "Jaw Worm", 8, 0, vec![]),
+    ];
+    let hand = vec![HandCard { card: make_card("BGStrike_R", 1, "ATTACK"), cost_override: None }];
+    let mut state = combat_state_with_monsters(hand, monsters, 3, 0, vec![]);
+
+    state.apply(&Action::PlayCard {
+        card: make_card("BGStrike_R", 1, "ATTACK"),
+        hand_index: 0,
+        target_index: Some(0),
+        target_name: Some("Fungi Beast".into()),
+    });
+
+    if let Screen::Combat { monsters, player_powers, .. } = state.current_screen() {
+        assert_eq!(monsters[0].state, MonsterState::Dead);
+        let vuln = player_powers.iter().find(|p| p.id == "BGVulnerable").expect("Spore Cloud should apply Vulnerable");
+        assert_eq!(vuln.amount, 1);
     } else {
         panic!("Expected Combat screen");
     }
