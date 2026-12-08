@@ -5049,14 +5049,48 @@ fn fight_progress_recorded_at_death() {
 
 #[test]
 fn fight_progress_counts_summoned_monsters() {
-    // Slime Boss at 1 HP: killing it removes all of its HP, but the split adds
-    // 22 more HP to the fight, so progress drops once the children spawn.
+    // Slime Boss at 1 HP: killing it removes its 1 HP, but the split adds 22
+    // more HP to the fight. The pending children count before they spawn, so
+    // progress is the same before and after the split (no spike to 1.0).
     let monsters = vec![make_monster("BGSlimeBoss", "Slime Boss", 1, 0, vec![make_power("BGSplit", 1)])];
     let hand = vec![HandCard { card: make_card("BGStrike_R", 1, "ATTACK"), cost_override: None }];
     let mut state = combat_state_with_monsters(hand, monsters, 3, 0, vec![]);
     state.apply(&play_action("BGStrike_R", 1, "ATTACK", 0, Some(0)));
-    assert_eq!(state.fight_progress(), 1.0);
-    state.apply(&Action::EndTurn);
     // 1 (boss) + 12 + 5 + 5 total, only the boss's 1 HP removed.
-    assert!((state.fight_progress() - 1.0 / 23.0).abs() < 1e-6);
+    let expected = 1.0 / 23.0;
+    assert!((state.fight_progress() - expected).abs() < 1e-6, "pending split: {}", state.fight_progress());
+    state.apply(&Action::EndTurn);
+    assert!((state.fight_progress() - expected).abs() < 1e-6, "after split: {}", state.fight_progress());
+}
+
+#[test]
+fn fight_progress_does_not_count_escaped_hp() {
+    let mut monsters = vec![
+        make_monster("BGJawWorm", "Jaw Worm", 4, 0, vec![]),
+        make_monster("BGLooter", "Looter", 4, 0, vec![]),
+    ];
+    // The Looter fled at full HP; nothing was damaged.
+    monsters[1].state = MonsterState::Dead;
+    let state = combat_state_with_monsters(vec![], monsters, 3, 0, vec![]);
+    assert_eq!(state.fight_progress(), 0.0);
+}
+
+#[test]
+fn death_stops_the_drain_before_a_queued_killing_blow() {
+    // An HP loss queued ahead of a lethal Strike: the player dies first, the
+    // drain stops, and the Strike never lands. d is read from the combat screen,
+    // which is still there, and reflects the monster that survived.
+    use sts_simulator::mcts_adapter::loss_fight_progress;
+    let monsters = vec![make_monster("BGJawWorm", "Jaw Worm", 1, 0, vec![])];
+    let hand = vec![HandCard { card: make_card("BGStrike_R", 1, "ATTACK"), cost_override: None }];
+    let mut state = combat_state_with_monsters(hand, monsters, 3, 0, vec![]);
+    state.hp = 1;
+    state.effect_queue.push_back((
+        sts_simulator::effects::Effect::LoseHP(1),
+        sts_simulator::effects::ResolvedTarget::NoTarget,
+    ));
+    state.apply(&play_action("BGStrike_R", 1, "ATTACK", 0, Some(0)));
+    assert!(matches!(state.current_screen(), Screen::GameOver { victory: false }),
+        "screen: {:?}", state.current_screen());
+    assert_eq!(loss_fight_progress(&state), 0.0);
 }
