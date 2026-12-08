@@ -235,6 +235,20 @@ impl GameState {
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
         let mut state: Self = serde_json::from_str(json)?;
 
+        // Only per-instance die-roll move orders are serialized (`move_order`); other move
+        // patterns are fixed per monster type. Restore those from monster_db so a mid-combat
+        // state keeps its move cycle (move_index is serialized). States without move_order
+        // (e.g. from the translator) get the unshuffled monster_db order.
+        if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut state.screen) {
+            for monster in monsters.iter_mut() {
+                if monster.pattern == monster_db::MovePattern::default() {
+                    if let Some(info) = monster_db::lookup(&monster.id) {
+                        monster.pattern = info.pattern;
+                    }
+                }
+            }
+        }
+
         // Build unordered reward pools from observed state if possible
         if state.reward_pools.is_none() {
             if let Some(character) = state.infer_character() {

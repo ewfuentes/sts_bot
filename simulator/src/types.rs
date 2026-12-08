@@ -76,7 +76,42 @@ pub struct Monster {
     #[serde(default)]
     pub move_index: u8,
     /// Per-instance move pattern, copied from monster_db at spawn time.
-    /// DieRoll3 indices are shuffled per instance for encounter variety.
-    #[serde(skip)]
+    /// DieRoll2/DieRoll3 indices are shuffled per instance for encounter variety.
+    /// Only that per-instance move order is serialized (as `move_order`); every other
+    /// pattern is fixed per monster type and is restored from monster_db by
+    /// `GameState::from_json`.
+    #[serde(
+        rename = "move_order",
+        default,
+        skip_serializing_if = "move_order::is_type_fixed",
+        with = "move_order"
+    )]
     pub pattern: crate::monster_db::MovePattern,
+}
+
+/// Serde for `Monster.pattern`: DieRoll2/DieRoll3 as their index array, nothing otherwise.
+mod move_order {
+    use crate::monster_db::MovePattern;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn is_type_fixed(p: &MovePattern) -> bool {
+        !matches!(p, MovePattern::DieRoll2(_) | MovePattern::DieRoll3(_))
+    }
+
+    pub fn serialize<S: Serializer>(p: &MovePattern, s: S) -> Result<S::Ok, S::Error> {
+        match p {
+            MovePattern::DieRoll2(idx) => s.collect_seq(idx),
+            MovePattern::DieRoll3(idx) => s.collect_seq(idx),
+            _ => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<MovePattern, D::Error> {
+        Ok(match Option::<Vec<u8>>::deserialize(d)?.as_deref() {
+            Some(&[a, b]) => MovePattern::DieRoll2([a, b]),
+            Some(&[a, b, c]) => MovePattern::DieRoll3([a, b, c]),
+            // Absent/other: placeholder, restored from monster_db by GameState::from_json.
+            _ => MovePattern::default(),
+        })
+    }
 }
