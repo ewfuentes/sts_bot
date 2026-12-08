@@ -80,6 +80,35 @@ def split_by_game(
     return (train_s, train_t), (val_s, val_t)
 
 
+def subsample(
+    states: list, targets: list[Target], keep_fraction: float, rng: random.Random,
+) -> tuple[list, list[Target]]:
+    """Keep each state independently with probability `keep_fraction`. States in a
+    game are near-duplicates sharing one label, so keeping fewer per game cuts how
+    often the network sees each game's label without losing many distinct games."""
+    if keep_fraction >= 1.0:
+        return states, targets
+    kept = [(s, t) for s, t in zip(states, targets) if rng.random() < keep_fraction]
+    return [s for s, _ in kept], [t for _, t in kept]
+
+
+class BossCurriculum:
+    """Boss-HP multiplier that starts low and steps up toward 1.0 whenever the
+    self-play win rate reaches `win_rate_threshold`."""
+
+    def __init__(self, start: float, step: float, win_rate_threshold: float):
+        self.scale = min(start, 1.0)
+        self.step = step
+        self.win_rate_threshold = win_rate_threshold
+
+    def update(self, win_rate: float) -> bool:
+        """Record an epoch's win rate; returns whether the scale went up."""
+        if self.scale >= 1.0 or win_rate < self.win_rate_threshold:
+            return False
+        self.scale = min(1.0, round(self.scale + self.step, 6))
+        return True
+
+
 @torch.no_grad()
 def evaluate_losses(
     model: StateEncoder,
@@ -186,10 +215,12 @@ def main():
     parser.add_argument("--exploration-constant", type=float, default=1.41)
     parser.add_argument("--iterations-per-step", type=int, default=100)
     parser.add_argument("--num-epochs", type=int, default=100)
-    parser.add_argument("--train-steps-per-epoch", type=int, default=200)
+    parser.add_argument("--train-steps-per-epoch", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--buffer-capacity", type=int, default=100_000)
+    parser.add_argument("--keep-fraction", type=float, default=0.25,
+                        help="Fraction of each game's states added to the replay buffer")
     parser.add_argument("--combat-only", action="store_true", default=False)
     parser.add_argument("--encounter", type=str, default="BoardGame:Jaw Worm (Easy)")
     parser.add_argument("--max-steps", type=int, default=500)
@@ -209,6 +240,14 @@ def main():
                         help="Rescale Q to each search tree's observed value range during selection")
     parser.add_argument("--val-fraction", type=float, default=0.1,
                         help="Fraction of self-play games held out of training to measure overfitting")
+    parser.add_argument("--max-combat-turns", type=int, default=30,
+                        help="A fight still going after this many turns ends the run as a loss (0: no cap)")
+    parser.add_argument("--boss-hp-scale-start", type=float, default=0.2,
+                        help="Curriculum: initial boss HP multiplier (1.0 disables the curriculum)")
+    parser.add_argument("--boss-hp-scale-step", type=float, default=0.1,
+                        help="Curriculum: how much the boss HP multiplier rises per step")
+    parser.add_argument("--curriculum-win-rate", type=float, default=0.3,
+                        help="Curriculum: self-play win rate at which the boss HP multiplier rises")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -236,9 +275,12 @@ def main():
     # Held-out games from recent epochs, never trained on.
     val_buffer = ReplayBuffer(capacity=max(1, int(args.buffer_capacity * args.val_fraction)))
     split_rng = random.Random(0)
+    curriculum = BossCurriculum(
+        args.boss_hp_scale_start, args.boss_hp_scale_step, args.curriculum_win_rate)
     grad_steps = 0
     samples_trained = 0
     samples_added = 0
+    games_added = 0
 
     num_params = sum(p.numel() for p in model.parameters())
     print(f"Model: {num_params} parameters, dim={args.model_dim}, "
@@ -259,7 +301,10 @@ def main():
             value_head=args.value_head,
             progress_weight=args.progress_weight,
             normalize_q=args.normalize_q,
+            boss_hp_scale=curriculum.scale,
+            max_combat_turns=args.max_combat_turns,
         )
+        boss_hp_scale = curriculum.scale
 
         model.eval()
         states, actions, game_results = self_play_epoch(
@@ -271,15 +316,22 @@ def main():
         # Add to the replay buffer, holding out whole games for validation
         (train_states, train_targets), (val_states, val_targets) = split_by_game(
             states, actions, targets, args.val_fraction, split_rng)
+        train_states, train_targets = subsample(
+            train_states, train_targets, args.keep_fraction, split_rng)
+        val_states, val_targets = subsample(val_states, val_targets, args.keep_fraction, split_rng)
         replay_buffer.add_batch(train_states, train_targets)
         val_buffer.add_batch(val_states, val_targets)
         samples_added += len(train_states)
+        games_added += round(len(game_results) * (1 - args.val_fraction))
 
         # Per-game stats
         if game_results:
             n = len(game_results)
             wins = sum(1 for r in game_results if r["victory"])
             timed_out = sum(1 for r in game_results if r["timed_out"])
+            # A loss with HP left that didn't hit the step limit ended at the turn cap.
+            turn_capped = sum(1 for r in game_results
+                              if not r["victory"] and r["hp"] > 0 and not r["timed_out"])
             floors = [r["floor"] for r in game_results]
             avg_floor = sum(floors) / n
             max_floor = max(floors)
@@ -303,10 +355,15 @@ def main():
             writer.add_scalar("selfplay/avg_hp_at_end", avg_hp, epoch)
             writer.add_scalar("selfplay/avg_steps", avg_steps, epoch)
             writer.add_scalar("selfplay/timed_out", timed_out, epoch)
+            writer.add_scalar("selfplay/turn_capped", turn_capped, epoch)
             writer.add_histogram("selfplay/floor_distribution", torch.tensor(floors, dtype=torch.float32), epoch)
 
-            print(f"  games={n}, wins={wins}/{n}, "
-                  f"timed_out={timed_out}, avg_floor={avg_floor:.1f}, "
+            writer.add_scalar("curriculum/boss_hp_scale", boss_hp_scale, epoch)
+            if curriculum.update(wins / n):
+                print(f"  curriculum: boss HP scale {boss_hp_scale} -> {curriculum.scale}")
+
+            print(f"  games={n}, wins={wins}/{n}, boss_hp_scale={boss_hp_scale}, "
+                  f"timed_out={timed_out}, turn_capped={turn_capped}, avg_floor={avg_floor:.1f}, "
                   f"floors={floors}")
 
         selfplay_time = time.time() - t0
@@ -345,6 +402,8 @@ def main():
         writer.add_scalar("train/grad_steps", grad_steps, epoch)
         # Average number of times each generated training state has been sampled.
         writer.add_scalar("train/replay_ratio", samples_trained / max(samples_added, 1), epoch)
+        # Times each game's (shared) label has been trained on, on average.
+        writer.add_scalar("train/samples_per_game", samples_trained / max(games_added, 1), epoch)
 
         # Overfitting check: held-out games vs. an equal-size sample of training
         # states, both in eval mode (the train/* losses above include dropout).

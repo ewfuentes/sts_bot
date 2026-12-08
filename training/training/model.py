@@ -57,7 +57,9 @@ def _padding_mask(lengths, max_len: int, device: torch.device) -> torch.Tensor:
     return torch.arange(max_len, device=device).unsqueeze(0) >= lengths.unsqueeze(1)
 
 
-PLAYER_FIELDS = ["hp", "max_hp", "gold", "floor"]
+# boss_hp_scale is the curriculum's boss-HP multiplier: the same state is worth
+# more against a weaker boss, so the network has to see it.
+PLAYER_FIELDS = ["hp", "max_hp", "gold", "floor", "boss_hp_scale"]
 
 # Outcome classes: index f (0..=MAX_FLOOR) = lost on floor f, last index = win.
 MAX_FLOOR = sts.MAX_FLOOR
@@ -188,7 +190,7 @@ class StateEncoder(nn.Module):
         return self.token_type_embedding.weight.device
 
     def _featurize_player_scalars(self, td: sts.TokenData, batch: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Player scalar fields -> (batch, 4, model_dim) tokens, all unmasked."""
+        """Player scalar fields -> (batch, len(PLAYER_FIELDS), model_dim) tokens, all unmasked."""
         num_freqs = self.model_dim // 2
         dev = self.device
         player_vals = torch.tensor(td.player_scalars)

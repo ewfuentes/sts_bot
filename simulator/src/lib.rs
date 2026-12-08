@@ -24,5 +24,5 @@ pub use action::Action;
 pub use map::{ActMap, MapNode, MapNodeKind};
 pub use rng::Rng;
 pub use screen::{HandCard, MapChoice, Screen, TargetReason};
-pub use state::{GameState, RewardPools};
+pub use state::{scale_hp, GameState, RewardPools};
 pub use types::{Card, Monster, MonsterState, Power, Potion, Relic};

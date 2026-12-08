@@ -36,6 +36,12 @@ impl PyGameState {
         Ok(())
     }
 
+    /// An independent copy of the full in-memory state. Unlike a to_json/from_json
+    /// round trip, this keeps the whole screen stack (e.g. the map under a combat).
+    fn copy(&self) -> Self {
+        self.clone()
+    }
+
     /// Return the current state as a JSON string.
     fn to_json(&self) -> PyResult<String> {
         serde_json::to_string(&self.inner)
@@ -316,8 +322,10 @@ impl MctsWorker {
     /// `value_head` selects the terminal value scale: "gaussian" (legacy floor + hp/max_hp)
     /// or "outcome" (utility in [0, 1] with the given progress_weight).
     /// `normalize_q` rescales Q to each tree's observed value range during selection.
+    /// `boss_hp_scale` multiplies boss-fight monster HP (curriculum); `max_combat_turns`
+    /// ends a fight that outlasts it as a loss (0 disables).
     #[new]
-    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true))]
+    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, boss_hp_scale=1.0, max_combat_turns=0))]
     fn new(
         num_games: usize,
         num_roots: usize,
@@ -329,16 +337,21 @@ impl MctsWorker {
         value_head: &str,
         progress_weight: f64,
         normalize_q: bool,
+        boss_hp_scale: f32,
+        max_combat_turns: u16,
     ) -> PyResult<Self> {
         let initial_states = (0..num_games)
             .map(|i| {
                 let seed_i = seed.wrapping_add(i as u64);
-                if combat_only {
+                let mut state = if combat_only {
                     let enc = encounter.as_deref().unwrap_or("BoardGame:Jaw Worm (Easy)");
                     make_combat_state(seed_i, enc)
                 } else {
                     GameState::new_ironclad_game(seed_i)
-                }
+                };
+                state.boss_hp_scale = boss_hp_scale;
+                state.max_combat_turns = max_combat_turns;
+                state
             })
             .collect();
         Self::from_initial_states(
@@ -564,7 +577,7 @@ impl MctsWorker {
 #[pyclass]
 #[derive(Clone)]
 struct TokenData {
-    /// Player scalars: (batch, 4) — [hp, max_hp, gold, floor]
+    /// Player scalars: (batch, 5) — [hp, max_hp, gold, floor, boss_hp_scale]
     #[pyo3(get)]
     player_scalars: Vec<Vec<f32>>,
     /// Whether each state is in combat: (batch,)
@@ -679,7 +692,9 @@ fn extract_token_data(
         let s = &state_ref.inner;
 
         // Player scalars
-        player_scalars.push(vec![s.hp as f32, s.max_hp as f32, s.gold as f32, s.floor as f32]);
+        player_scalars.push(vec![
+            s.hp as f32, s.max_hp as f32, s.gold as f32, s.floor as f32, s.boss_hp_scale,
+        ]);
 
         // Deck
         let mut d = Vec::with_capacity(s.deck.len());
