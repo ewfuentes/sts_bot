@@ -120,6 +120,8 @@ struct GameSession {
     turn: u64,
     /// None = in progress, Some = terminal.
     result: Option<TerminalResult>,
+    /// Rescale Q to the tree's observed range during selection (see mcts::QBounds).
+    normalize_q: bool,
 }
 
 /// Tracks a pending leaf awaiting a neural network value.
@@ -130,12 +132,18 @@ struct PendingLeaf {
 }
 
 impl GameSession {
-    fn build_trees(base_state: &StsState, num_roots: usize, seed: u64, turn: u64) -> Vec<MctsTree<StsState>> {
+    fn build_trees(
+        base_state: &StsState,
+        num_roots: usize,
+        seed: u64,
+        turn: u64,
+        normalize_q: bool,
+    ) -> Vec<MctsTree<StsState>> {
         (0..num_roots)
             .map(|j| {
                 let mut det_state = base_state.clone();
                 det_state.inner.determinize(seed.wrapping_add(j as u64).wrapping_add(turn * 1000));
-                MctsTree::new(det_state)
+                MctsTree::new(det_state).with_q_normalization(normalize_q)
             })
             .collect()
     }
@@ -230,6 +238,7 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
             num_roots,
             session.seed,
             session.turn,
+            session.normalize_q,
         );
         false
     };
@@ -262,6 +271,7 @@ impl MctsWorker {
         max_steps: u64,
         value_head: &str,
         progress_weight: f64,
+        normalize_q: bool,
     ) -> PyResult<Self> {
         let terminal = match value_head {
             "gaussian" => TerminalValue::Progress,
@@ -278,7 +288,7 @@ impl MctsWorker {
             .map(|(i, inner)| {
                 let seed_i = seed.wrapping_add(i as u64);
                 let base_state = StsState::new(inner.clone());
-                let roots = GameSession::build_trees(&base_state, num_roots, seed_i, 0);
+                let roots = GameSession::build_trees(&base_state, num_roots, seed_i, 0, normalize_q);
                 GameSession {
                     base_state,
                     roots,
@@ -286,6 +296,7 @@ impl MctsWorker {
                     seed: seed_i,
                     turn: 0,
                     result: None,
+                    normalize_q,
                 }
             })
             .collect();
@@ -304,8 +315,9 @@ impl MctsWorker {
 impl MctsWorker {
     /// `value_head` selects the terminal value scale: "gaussian" (legacy floor + hp/max_hp)
     /// or "outcome" (utility in [0, 1] with the given progress_weight).
+    /// `normalize_q` rescales Q to each tree's observed value range during selection.
     #[new]
-    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT))]
+    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true))]
     fn new(
         num_games: usize,
         num_roots: usize,
@@ -316,6 +328,7 @@ impl MctsWorker {
         max_steps: u64,
         value_head: &str,
         progress_weight: f64,
+        normalize_q: bool,
     ) -> PyResult<Self> {
         let initial_states = (0..num_games)
             .map(|i| {
@@ -328,7 +341,10 @@ impl MctsWorker {
                 }
             })
             .collect();
-        Self::from_initial_states(initial_states, num_roots, exploration_constant, seed, max_steps, value_head, progress_weight)
+        Self::from_initial_states(
+            initial_states, num_roots, exploration_constant, seed, max_steps, value_head,
+            progress_weight, normalize_q,
+        )
     }
 
     /// Start one game from each of the given states (e.g. positions captured from
@@ -336,7 +352,7 @@ impl MctsWorker {
     /// Game i uses seed `seed + i`, as in the regular constructor: pass a different base
     /// seed than the run the states came from, or the searches reuse its determinizations.
     #[staticmethod]
-    #[pyo3(signature = (states, num_roots, exploration_constant, seed, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT))]
+    #[pyo3(signature = (states, num_roots, exploration_constant, seed, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true))]
     fn from_states(
         states: Vec<PyGameState>,
         num_roots: usize,
@@ -345,6 +361,7 @@ impl MctsWorker {
         max_steps: u64,
         value_head: &str,
         progress_weight: f64,
+        normalize_q: bool,
     ) -> PyResult<Self> {
         if let Some(i) = states.iter().position(|s| StsState::new(s.inner.clone()).is_terminal()) {
             return Err(PyValueError::new_err(format!(
@@ -352,7 +369,10 @@ impl MctsWorker {
             )));
         }
         let initial_states = states.into_iter().map(|s| s.inner).collect();
-        Self::from_initial_states(initial_states, num_roots, exploration_constant, seed, max_steps, value_head, progress_weight)
+        Self::from_initial_states(
+            initial_states, num_roots, exploration_constant, seed, max_steps, value_head,
+            progress_weight, normalize_q,
+        )
     }
 
     /// Select and expand one leaf per tree for all active games.

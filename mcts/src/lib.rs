@@ -71,12 +71,41 @@ pub struct MctsNode<S: GameState> {
 }
 
 impl<S: GameState> MctsNode<S> {
-    fn ucb_value(&self, parent_visits: u32, exploration_constant: f64) -> f64 {
-        if self.visits == 0 {
-            return f64::INFINITY;
+    /// Mean backed-up value. Only meaningful when visits > 0.
+    pub fn q(&self) -> f64 {
+        self.total_value / (self.visits as f64)
+    }
+}
+
+/// Running min/max of node Q values seen in a tree, used to rescale Q to
+/// [0, 1] during selection (as in MuZero). This makes the exploration constant
+/// independent of the value scale: a 0.007 gap between the best and worst
+/// lines found in a fight is weighed the same as a 0.5 gap elsewhere.
+#[derive(Debug, Clone, Copy)]
+pub struct QBounds {
+    pub min: f64,
+    pub max: f64,
+}
+
+impl Default for QBounds {
+    fn default() -> Self {
+        QBounds { min: f64::INFINITY, max: f64::NEG_INFINITY }
+    }
+}
+
+impl QBounds {
+    pub fn update(&mut self, q: f64) {
+        self.min = self.min.min(q);
+        self.max = self.max.max(q);
+    }
+
+    /// Q rescaled to [0, 1]; unchanged until two distinct values have been seen.
+    pub fn normalize(&self, q: f64) -> f64 {
+        if self.max > self.min {
+            (q - self.min) / (self.max - self.min)
+        } else {
+            q
         }
-        self.total_value / (self.visits as f64) +
-           exploration_constant * ((parent_visits as f64).sqrt() / (self.visits as f64)).sqrt()
     }
 }
 
@@ -84,6 +113,10 @@ impl<S: GameState> MctsNode<S> {
 #[derive(Debug)]
 pub struct MctsTree<S: GameState> {
     pub nodes: Vec<MctsNode<S>>,
+    /// Min/max node Q seen during backprop.
+    pub q_bounds: QBounds,
+    /// Rescale Q with `q_bounds` during selection. On by default.
+    pub normalize_q: bool,
 }
 
 impl<S: GameState> MctsTree<S> {
@@ -99,7 +132,24 @@ impl<S: GameState> MctsTree<S> {
             total_value: 0.0,
             unexpanded_actions: available_actions,
         };
-        MctsTree { nodes: vec![root] }
+        MctsTree { nodes: vec![root], q_bounds: QBounds::default(), normalize_q: true }
+    }
+
+    /// Turn Q normalization on or off (builder style).
+    pub fn with_q_normalization(mut self, normalize_q: bool) -> Self {
+        self.normalize_q = normalize_q;
+        self
+    }
+
+    /// Polynomial UCB score of `child` (Shah et al. 2022): Q + c · N^(1/4) / n^(1/2),
+    /// with Q rescaled to [0, 1] by the tree's Q bounds when `normalize_q` is set.
+    fn ucb_value(&self, child: usize, parent_visits: u32, exploration_constant: f64) -> f64 {
+        let node = &self.nodes[child];
+        if node.visits == 0 {
+            return f64::INFINITY;
+        }
+        let q = if self.normalize_q { self.q_bounds.normalize(node.q()) } else { node.q() };
+        q + exploration_constant * ((parent_visits as f64).sqrt() / (node.visits as f64)).sqrt()
     }
 
     /// Get the root node index (always 0).
@@ -140,7 +190,9 @@ impl<S: GameState> MctsTree<S> {
 
             curr_node.total_value += leaf_value;
             curr_node.visits += 1;
+            let q = curr_node.q();
             maybe_curr_idx = curr_node.parent;
+            self.q_bounds.update(q);
         }
     }
 
@@ -191,8 +243,8 @@ impl<S: GameState> MctsTree<S> {
                 );
             }
             let best_child_idx = curr_node.children.iter().max_by(|&&idx_1, &&idx_2| {
-                let child_1_value = &self.nodes[idx_1].ucb_value(curr_node.visits, exploration_constant);
-                let child_2_value = &self.nodes[idx_2].ucb_value(curr_node.visits, exploration_constant);
+                let child_1_value = &self.ucb_value(idx_1, curr_node.visits, exploration_constant);
+                let child_2_value = &self.ucb_value(idx_2, curr_node.visits, exploration_constant);
                 child_1_value.partial_cmp(&child_2_value).unwrap()
             }).unwrap();
 
@@ -253,7 +305,12 @@ impl<S: GameState> MctsTree<S> {
             }
         }
 
-        Some(MctsTree { nodes: new_nodes })
+        // Recompute bounds from the kept subtree.
+        let mut q_bounds = QBounds::default();
+        for node in new_nodes.iter().filter(|n| n.visits > 0) {
+            q_bounds.update(node.q());
+        }
+        Some(MctsTree { nodes: new_nodes, q_bounds, normalize_q: self.normalize_q })
     }
 }
 
@@ -287,4 +344,75 @@ pub fn search<S: GameState>(
         tree.backprop(leaf_idx, leaf_value);
     }
     tree
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One-move bandit: each action ends the game with a fixed value.
+    #[derive(Clone, Debug)]
+    struct Bandit {
+        values: Vec<f64>,
+        chosen: Option<usize>,
+    }
+
+    impl GameState for Bandit {
+        type Action = usize;
+        fn available_actions(&self) -> Vec<usize> {
+            if self.chosen.is_some() { vec![] } else { (0..self.values.len()).collect() }
+        }
+        fn apply(&mut self, action: &usize) {
+            self.chosen = Some(*action);
+        }
+        fn is_terminal(&self) -> bool {
+            self.chosen.is_some()
+        }
+        fn terminal_value(&self) -> f64 {
+            self.values[self.chosen.unwrap()]
+        }
+    }
+
+    fn visits(values: &[f64], normalize_q: bool, iterations: u32) -> Vec<u32> {
+        let mut tree = MctsTree::new(Bandit { values: values.to_vec(), chosen: None })
+            .with_q_normalization(normalize_q);
+        for _ in 0..iterations {
+            let leaf = tree.select_and_expand(1.41);
+            let value = tree.nodes[leaf].state.terminal_value();
+            tree.backprop(leaf, value);
+        }
+        let mut v: Vec<(usize, u32)> = tree.root_action_visits();
+        v.sort();
+        v.into_iter().map(|(_, n)| n).collect()
+    }
+
+    #[test]
+    fn normalization_resolves_small_value_gaps() {
+        // Utility gaps the size of the d term in a lost boss fight.
+        let values = [0.460, 0.463, 0.467];
+        let raw = visits(&values, false, 100);
+        let normalized = visits(&values, true, 100);
+        // Raw Q: the 0.007 spread is swamped by the exploration bonus.
+        assert!(raw.iter().max().unwrap() - raw.iter().min().unwrap() <= 2, "raw: {raw:?}");
+        // Normalized Q: the best action dominates.
+        assert!(normalized[2] > normalized[0] + normalized[1], "normalized: {normalized:?}");
+    }
+
+    #[test]
+    fn normalization_is_scale_invariant() {
+        // The same ordering at two very different scales gives the same visits.
+        let small = visits(&[0.460, 0.463, 0.467], true, 100);
+        let large = visits(&[0.0, 3.0 / 7.0, 1.0], true, 100);
+        assert_eq!(small, large);
+    }
+
+    #[test]
+    fn q_bounds_leave_q_unchanged_until_a_range_exists() {
+        let mut b = QBounds::default();
+        assert_eq!(b.normalize(0.3), 0.3);
+        b.update(0.3);
+        assert_eq!(b.normalize(0.3), 0.3);
+        b.update(0.5);
+        assert!((b.normalize(0.4) - 0.5).abs() < 1e-12);
+    }
 }

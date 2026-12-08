@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import random
 import time
 
 import torch
@@ -56,6 +57,49 @@ def compute_targets(
         result_idx += 1
     assert len(targets) == len(states), "trajectory boundaries don't match game results"
     return targets
+
+
+def split_by_game(
+    states: list, actions: list, targets: list[Target], val_fraction: float, rng: random.Random,
+) -> tuple[tuple[list, list[Target]], tuple[list, list[Target]]]:
+    """Split states into (train, val) by whole game, holding out each game with
+    probability `val_fraction`. States in a game share a label, so a per-state
+    split would leak the label into validation.
+    A trajectory ends at the state whose action is None."""
+    train_s, train_t, val_s, val_t = [], [], [], []
+    held_out = rng.random() < val_fraction
+    for state, action, target in zip(states, actions, targets):
+        if held_out:
+            val_s.append(state)
+            val_t.append(target)
+        else:
+            train_s.append(state)
+            train_t.append(target)
+        if action is None:
+            held_out = rng.random() < val_fraction
+    return (train_s, train_t), (val_s, val_t)
+
+
+@torch.no_grad()
+def evaluate_losses(
+    model: StateEncoder,
+    buffer: ReplayBuffer,
+    batch_size: int,
+    hp_loss_weight: float,
+    fight_progress_loss_weight: float,
+    device: torch.device,
+) -> dict[str, float]:
+    """Mean losses over every state in `buffer` (no gradient)."""
+    totals: dict[str, float] = {}
+    n = len(buffer)
+    for start in range(0, n, batch_size):
+        batch_states = buffer.states[start:start + batch_size]
+        batch_targets = buffer.targets[start:start + batch_size]
+        losses = compute_losses(
+            model(batch_states), batch_targets, hp_loss_weight, fight_progress_loss_weight, device)
+        for k, v in losses.items():
+            totals[k] = totals.get(k, 0.0) + v.item() * len(batch_states)
+    return {k: v / n for k, v in totals.items()}
 
 
 def self_play_epoch(
@@ -142,7 +186,7 @@ def main():
     parser.add_argument("--exploration-constant", type=float, default=1.41)
     parser.add_argument("--iterations-per-step", type=int, default=100)
     parser.add_argument("--num-epochs", type=int, default=100)
-    parser.add_argument("--train-steps-per-epoch", type=int, default=50)
+    parser.add_argument("--train-steps-per-epoch", type=int, default=200)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--buffer-capacity", type=int, default=100_000)
@@ -161,6 +205,10 @@ def main():
                         help="Outcome head only: weight of the auxiliary HP-at-floor-end loss")
     parser.add_argument("--fight-progress-loss-weight", type=float, default=1.0,
                         help="Outcome head only: weight of the per-floor E[d] (enemy HP removed) loss")
+    parser.add_argument("--normalize-q", action=argparse.BooleanOptionalAction, default=True,
+                        help="Rescale Q to each search tree's observed value range during selection")
+    parser.add_argument("--val-fraction", type=float, default=0.1,
+                        help="Fraction of self-play games held out of training to measure overfitting")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -185,6 +233,12 @@ def main():
     model = StateEncoder(config).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     replay_buffer = ReplayBuffer(capacity=args.buffer_capacity)
+    # Held-out games from recent epochs, never trained on.
+    val_buffer = ReplayBuffer(capacity=max(1, int(args.buffer_capacity * args.val_fraction)))
+    split_rng = random.Random(0)
+    grad_steps = 0
+    samples_trained = 0
+    samples_added = 0
 
     num_params = sum(p.numel() for p in model.parameters())
     print(f"Model: {num_params} parameters, dim={args.model_dim}, "
@@ -204,6 +258,7 @@ def main():
             max_steps=args.max_steps,
             value_head=args.value_head,
             progress_weight=args.progress_weight,
+            normalize_q=args.normalize_q,
         )
 
         model.eval()
@@ -213,9 +268,12 @@ def main():
         # Compute training targets from raw game results
         targets = compute_targets(states, actions, game_results)
 
-        # Add to replay buffer
-        if states:
-            replay_buffer.add_batch(states, targets)
+        # Add to the replay buffer, holding out whole games for validation
+        (train_states, train_targets), (val_states, val_targets) = split_by_game(
+            states, actions, targets, args.val_fraction, split_rng)
+        replay_buffer.add_batch(train_states, train_targets)
+        val_buffer.add_batch(val_states, val_targets)
+        samples_added += len(train_states)
 
         # Per-game stats
         if game_results:
@@ -272,6 +330,8 @@ def main():
             optimizer.zero_grad()
             losses["loss"].backward()
             optimizer.step()
+            grad_steps += 1
+            samples_trained += len(batch_states)
             for k, v in losses.items():
                 totals[k] = totals.get(k, 0.0) + v.item()
 
@@ -282,6 +342,28 @@ def main():
         for k, v in totals.items():
             writer.add_scalar(f"train/{k}", v / steps, epoch)
         writer.add_scalar("train/buffer_size", len(replay_buffer), epoch)
+        writer.add_scalar("train/grad_steps", grad_steps, epoch)
+        # Average number of times each generated training state has been sampled.
+        writer.add_scalar("train/replay_ratio", samples_trained / max(samples_added, 1), epoch)
+
+        # Overfitting check: held-out games vs. an equal-size sample of training
+        # states, both in eval mode (the train/* losses above include dropout).
+        if len(val_buffer) > 0:
+            model.eval()
+            val_losses = evaluate_losses(
+                model, val_buffer, args.batch_size, args.hp_loss_weight,
+                args.fight_progress_loss_weight, device)
+            train_sample = ReplayBuffer(capacity=len(val_buffer))
+            train_sample.add_batch(*replay_buffer.sample(len(val_buffer)))
+            train_eval_losses = evaluate_losses(
+                model, train_sample, args.batch_size, args.hp_loss_weight,
+                args.fight_progress_loss_weight, device)
+            for k, v in val_losses.items():
+                writer.add_scalar(f"val/{k}", v, epoch)
+            for k, v in train_eval_losses.items():
+                writer.add_scalar(f"train_eval/{k}", v, epoch)
+            writer.add_scalar(
+                "val/generalization_gap", val_losses["loss"] - train_eval_losses["loss"], epoch)
         writer.add_scalar("timing/selfplay_s", selfplay_time, epoch)
         writer.add_scalar("timing/train_s", train_time, epoch)
         writer.add_scalar("train/trajectory_states", len(states), epoch)

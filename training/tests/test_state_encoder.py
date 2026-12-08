@@ -176,3 +176,22 @@ def test_compute_targets_hp_at_floor_end():
     assert [t.fight_progress for t in targets] == [0.4] * 4 + [0.0] * 2
     assert [t.hp_at_floor_end for t in targets] == [6, 6, 0, 0, 7, 4]
     assert [t.legacy_value for t in targets] == [2.0] * 4 + [13.5] * 2
+
+
+def test_split_by_game_keeps_games_whole():
+    import random
+    from training.train import split_by_game
+    # 50 games of 3 states each; the action None marks each game's last state.
+    states = [(g, i) for g in range(50) for i in range(3)]
+    actions = ["a" if i < 2 else None for g in range(50) for i in range(3)]
+    targets = list(range(len(states)))
+    (train_s, train_t), (val_s, val_t) = split_by_game(
+        states, actions, targets, 0.3, random.Random(1))
+    assert len(train_s) + len(val_s) == len(states)
+    train_games = {g for g, _ in train_s}
+    val_games = {g for g, _ in val_s}
+    assert train_games.isdisjoint(val_games)
+    assert all(sum(1 for g2, _ in val_s if g2 == g) == 3 for g in val_games)
+    assert 0 < len(val_games) < 50
+    # Targets stay aligned with their states.
+    assert [states.index(s) for s in val_s] == val_t
