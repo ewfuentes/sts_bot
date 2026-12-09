@@ -11,6 +11,9 @@ from typing import NamedTuple
 # Combat label for states outside a fight, or in one cut off by a timeout.
 COMBAT_UNLABELED = -1
 
+# Search value for terminal states, which have no search.
+SEARCH_VALUE_UNLABELED = -1.0
+
 
 class Target(NamedTuple):
     outcome_class: int  # see model.outcome_class
@@ -19,6 +22,9 @@ class Target(NamedTuple):
     legacy_value: float  # final floor + hp/max_hp, for the "gaussian" value head
     combat_won: float  # 1/0: the fight in progress was won/lost; COMBAT_UNLABELED outside a fight
     combat_end_hp: int  # HP when the fight in progress ended (0 if lost); COMBAT_UNLABELED outside a fight
+    # Mean search value of the action played (run-utility scale, with the progress
+    # weight used in self-play); SEARCH_VALUE_UNLABELED for terminal states.
+    search_value: float = SEARCH_VALUE_UNLABELED
 
 
 class ReplayBuffer:

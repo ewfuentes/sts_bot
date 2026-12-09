@@ -94,3 +94,23 @@ def test_winning_the_last_fight_is_worth_a_win():
     expected = p[0] * death + p[1:].sum()
     assert abs(LeafEvaluator(model, PW)([state]).item() - expected.item()) < 1e-5
 
+
+def test_training_leaf_values_match_the_search_and_train_the_combat_head():
+    from training.train import predicted_leaf_values
+    model = _model()
+    states = _run_states()[:16]
+    assert any(s.in_combat for s in states) and not all(s.in_combat for s in states)
+
+    # Same weights and mode: exactly the search's leaf values. (Train mode differs
+    # slightly even without dropout: eval mode uses PyTorch's fused fast path.)
+    with torch.no_grad():
+        values = predicted_leaf_values(model, model(states), states, PW, combine_combat=True)
+    assert torch.equal(values, LeafEvaluator(model, PW)(states))
+
+    # In a training step: train mode is restored, and the end-HP head gets a gradient.
+    model.train()
+    values = predicted_leaf_values(model, model(states), states, PW, combine_combat=True)
+    assert model.training, "should restore train mode after the post-combat pass"
+    values.sum().backward()
+    grad = sum(p.grad.abs().sum() for p in model.combat_hp_head.parameters() if p.grad is not None)
+    assert grad > 0, "the combat end-HP head should get a gradient"

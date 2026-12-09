@@ -222,6 +222,33 @@ def test_combat_targets_match_fight_result():
             game += 1
 
 
+def test_search_values_are_the_played_actions_mean_value():
+    from sts_simulator import MctsWorker
+    from training.replay_buffer import SEARCH_VALUE_UNLABELED
+    worker = MctsWorker(num_games=4, num_roots=2, exploration_constant=1.41, seed=3,
+                        combat_only=True, encounter="BoardGame:2 Louse", value_head="outcome")
+    while worker.active_game_count() > 0:
+        for _ in range(5):
+            leaves = worker.select_leaves()
+            if leaves:
+                worker.backprop([0.3] * len(leaves))
+        worker.step_games()
+    states, actions, results = worker.get_training_data()
+    values = worker.get_search_values()
+    assert len(values) == len(states)
+    # Terminal states (action None) have no search; every other state has a value in [0, 1].
+    assert [v is None for v in values] == [a is None for a in actions]
+    assert all(0.0 <= v <= 1.0 for v in values if v is not None)
+    # Five iterations from the start of a fight can't reach a terminal state, so the
+    # first move's value is the constant leaf value.
+    starts = [0] + [i + 1 for i, a in enumerate(actions[:-1]) if a is None]
+    assert [values[i] for i in starts] == pytest.approx([0.3] * 4)
+
+    targets = compute_targets(states, actions, results, values)
+    assert [t.search_value for t in targets] == [
+        SEARCH_VALUE_UNLABELED if v is None else v for v in values]
+
+
 def test_encoder_sees_combat_under_sub_screens():
     # Playing Whirlwind opens an X-cost select on top of the combat screen; the
     # encoder must still see the fight (it used to see only the top screen).

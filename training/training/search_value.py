@@ -39,28 +39,17 @@ class LeafEvaluator:
     def __call__(self, states: list) -> torch.Tensor:
         """(batch,) leaf values."""
         out = self.model(states)
-        values = out.value(self.progress_weight)
         if not self.combine_combat or out.combat_hp_logits is None:
-            return values
+            return out.value(self.progress_weight)
+        return combined_values(out, states, self.post_combat_values(states), self.progress_weight)
 
-        fighting = [i for i, s in enumerate(states) if s.in_combat]
-        if not fighting:
-            return values
-        keys = {i: states[i].post_combat_key() for i in fighting}
-        self._fill_cache({keys[i]: states[i] for i in fighting})
-
-        values = values.clone()
-        num_hp_classes = out.combat_hp_logits.shape[1]
-        for i in fighting:
-            s = states[i]
-            max_hp = min(s.max_hp, num_hp_classes - 1)
-            p = out.combat_hp_logits[i, :max_hp + 1].softmax(dim=0)
-            floor = min(s.floor, MAX_FLOOR)
-            d = out.fight_progress_logits[i, floor].sigmoid()
-            death = self.progress_weight * (floor + d) / (MAX_FLOOR + 1)
-            survive = self._post_combat_values[keys[i]][:max_hp]
-            values[i] = p[0] * death + (p[1:] * survive).sum()
-        return values
+    @torch.no_grad()
+    def post_combat_values(self, states: list) -> dict[int, torch.Tensor]:
+        """For each state in a fight, by index into `states`: V_run of its
+        post-combat states for HP h = 1..max_hp."""
+        keys = {i: s.post_combat_key() for i, s in enumerate(states) if s.in_combat}
+        self._fill_cache({key: states[i] for i, key in keys.items()})
+        return {i: self._post_combat_values[key] for i, key in keys.items()}
 
     def _fill_cache(self, fights: dict) -> None:
         """Compute V_run(post-combat state, HP h) for h = 1..max_hp for each
@@ -85,3 +74,29 @@ class LeafEvaluator:
         for key, (lo, hi) in spans.items():
             self._post_combat_values[key] = values[lo:hi]
 
+
+def combined_values(
+    out, states: list, post_values: dict[int, torch.Tensor], progress_weight: float,
+) -> torch.Tensor:
+    """(batch,) leaf values from a forward pass `out` over `states`: the run
+    utility, except for states in `post_values` (states in a fight), which get
+
+        P(end HP 0) * U_death + sum_{h>=1} P(end HP h) * post_values[i][h - 1]
+
+    (see LeafEvaluator). Gradients flow into `out` (the run utility, the combat
+    end-HP distribution and d), not into `post_values`."""
+    values = out.value(progress_weight)
+    if not post_values:
+        return values
+    values = values.clone()
+    num_hp_classes = out.combat_hp_logits.shape[1]
+    for i, survive_all in post_values.items():
+        s = states[i]
+        max_hp = min(s.max_hp, num_hp_classes - 1)
+        p = out.combat_hp_logits[i, :max_hp + 1].softmax(dim=0)
+        floor = min(s.floor, MAX_FLOOR)
+        d = out.fight_progress_logits[i, floor].sigmoid()
+        death = progress_weight * (floor + d) / (MAX_FLOOR + 1)
+        survive = survive_all[:max_hp].to(p.dtype)
+        values[i] = p[0] * death + (p[1:] * survive).sum()
+    return values

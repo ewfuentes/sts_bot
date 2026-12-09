@@ -150,8 +150,11 @@ struct TerminalResult {
 struct GameSession {
     base_state: StsState,
     roots: Vec<MctsTree<StsState>>,
-    /// (state_before_action, action_taken). Terminal state has action=None.
-    trajectory: Vec<(GameState, Option<Action>)>,
+    /// (state_before_action, action_taken, search_value): the search value is the
+    /// chosen child's Q, pooled over roots (its total value summed over roots /
+    /// its visits summed over roots), not the root's average over all children.
+    /// Terminal state has action=None and search_value=None.
+    trajectory: Vec<(GameState, Option<Action>, Option<f64>)>,
     seed: u64,
     turn: u64,
     /// None = in progress, Some = terminal.
@@ -212,7 +215,7 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
     // Pick best action by total visits, breaking ties by mean value (with one
     // visit per action, as after `expand_roots`, this is greedy on the leaf values).
     let mean = |v: u32, total: f64| if v > 0 { total / v as f64 } else { f64::NEG_INFINITY };
-    let (_, (visits, _, best_action)) = aggregated
+    let (_, (visits, total_value, best_action)) = aggregated
         .iter()
         .max_by(|(_, (v1, t1, _)), (_, (v2, t2, _))| {
             v1.cmp(v2).then(mean(*v1, *t1).total_cmp(&mean(*v2, *t2)))
@@ -236,10 +239,13 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
         });
     let best_action = best_action.clone();
     let best_visits = *visits;
+    // With no visits (no search ran) there is no value to record.
+    let search_value = (best_visits > 0).then(|| total_value / best_visits as f64);
 
-    // Record (state, action) in trajectory
+    // Record (state, action, search value) in trajectory
     if let Some(last) = session.trajectory.last_mut() {
         last.1 = Some(best_action.clone());
+        last.2 = search_value;
     }
 
     // Apply action to base state
@@ -256,7 +262,7 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
             fight_progress: if victory { 0.0 } else { loss_fight_progress(&session.base_state.inner) },
             timed_out: false,
         });
-        session.trajectory.push((session.base_state.inner.clone(), None));
+        session.trajectory.push((session.base_state.inner.clone(), None, None));
         true
     } else if session.turn >= max_steps {
         eprintln!(
@@ -272,10 +278,10 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
             fight_progress: loss_fight_progress(&session.base_state.inner),
             timed_out: true,
         });
-        session.trajectory.push((session.base_state.inner.clone(), None));
+        session.trajectory.push((session.base_state.inner.clone(), None, None));
         true
     } else {
-        session.trajectory.push((session.base_state.inner.clone(), None));
+        session.trajectory.push((session.base_state.inner.clone(), None, None));
         session.turn += 1;
         session.roots = GameSession::build_trees(
             &session.base_state,
@@ -336,7 +342,7 @@ impl MctsWorker {
                 GameSession {
                     base_state,
                     roots,
-                    trajectory: vec![(inner, None)], // initial state, no action yet
+                    trajectory: vec![(inner, None, None)], // initial state, no action yet
                     seed: seed_i,
                     turn: 0,
                     result: None,
@@ -618,7 +624,7 @@ impl MctsWorker {
             result_dict.set_item("num_steps", session.trajectory.len())?;
             results.push(result_dict);
 
-            for (state, action) in &session.trajectory {
+            for (state, action, _) in &session.trajectory {
                 states.push(PyGameState { inner: state.clone() });
                 actions.push(
                     action.as_ref().map(|a| serde_json::to_string(a).unwrap())
@@ -627,6 +633,17 @@ impl MctsWorker {
         }
 
         Ok((states, actions, results))
+    }
+
+    /// Search value of each state returned by `get_training_data` (same order):
+    /// the Q of the child that was played, pooled over roots by visits, on the
+    /// leaf-value scale. None for terminal states.
+    fn get_search_values(&self) -> Vec<Option<f64>> {
+        self.sessions
+            .iter()
+            .filter(|s| s.result.is_some())
+            .flat_map(|s| s.trajectory.iter().map(|(_, _, v)| *v))
+            .collect()
     }
 
     /// Count of games still in progress.
