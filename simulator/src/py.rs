@@ -70,6 +70,36 @@ impl PyGameState {
         self.inner.floor
     }
 
+    /// Whether a fight is in progress (including its target/hand/choice
+    /// sub-screens). False once the game is over.
+    #[getter]
+    fn in_combat(&self) -> bool {
+        self.inner.active_combat().is_some()
+    }
+
+    /// The state after the fight in progress ends with `hp` HP, rewards
+    /// ignored (see GameState::post_combat_state). Raises outside a fight.
+    fn post_combat(&self, hp: u16) -> PyResult<Self> {
+        self.inner.post_combat_state(hp)
+            .map(|inner| PyGameState { inner })
+            .ok_or_else(|| PyValueError::new_err("post_combat called outside a fight"))
+    }
+
+    /// Cache key shared by all of a fight's post-combat states (see
+    /// GameState::post_combat_key).
+    fn post_combat_key(&self) -> u64 {
+        self.inner.post_combat_key()
+    }
+
+    /// True/False once the game is won/lost; None while it is still going.
+    #[getter]
+    fn victory(&self) -> Option<bool> {
+        match self.inner.current_screen() {
+            Screen::GameOver { victory } => Some(*victory),
+            _ => None,
+        }
+    }
+
     /// Fraction of enemy HP removed in the current fight, or in the fight the
     /// player died in once the game is lost. In [0, 1]; 0 outside combat.
     #[getter]
@@ -738,12 +768,12 @@ fn extract_token_data(
         }
         relic_out.push(r);
 
-        // Screen-dependent data
-        if let Screen::Combat {
+        // Combat data, also while a sub-screen (target select, ...) is on top.
+        if let Some(Screen::Combat {
             player_block, player_energy, die_roll, turn,
             hand, draw_pile, discard_pile, exhaust_pile,
             monsters, player_powers, ..
-        } = s.current_screen() {
+        }) = s.active_combat() {
             in_combat.push(true);
             combat_scalars.push(vec![
                 *player_block as f32,

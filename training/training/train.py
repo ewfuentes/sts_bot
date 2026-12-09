@@ -15,9 +15,32 @@ from .model import (
     HP_CLASSES, MAX_FLOOR, VALUE_HEADS, WIN_CLASS, ModelOutput, StateEncoder, StateEncoderConfig,
     outcome_class,
 )
-from .replay_buffer import ReplayBuffer, Target
+from .replay_buffer import COMBAT_UNLABELED, ReplayBuffer, Target
+from .search_value import LeafEvaluator
 
 import tqdm
+
+
+def combat_end_labels(in_combat: list[bool], hps: list[int]) -> list[tuple[float, int]]:
+    """(won, HP when the fight ended) for each state of one game.
+
+    A fight ends at the first state after it that isn't in combat: its HP is
+    the fight's end HP, and the fight was won if that HP is above 0 (escaping
+    with Smoke Bomb counts as won). States outside combat, and states in a
+    fight still going when the trajectory stops (a timeout), get
+    (COMBAT_UNLABELED, COMBAT_UNLABELED) and are left out of the combat losses.
+    """
+    labels = []
+    end_hp = None  # HP at the next out-of-combat state, walking backwards
+    for fighting, hp in zip(reversed(in_combat), reversed(hps)):
+        if not fighting:
+            end_hp = hp
+            labels.append((COMBAT_UNLABELED, COMBAT_UNLABELED))
+        elif end_hp is None:
+            labels.append((COMBAT_UNLABELED, COMBAT_UNLABELED))
+        else:
+            labels.append((1.0 if end_hp > 0 else 0.0, end_hp))
+    return labels[::-1]
 
 
 def compute_targets(
@@ -41,6 +64,9 @@ def compute_targets(
         hp_frac = r["hp"] / r["max_hp"] if r["max_hp"] > 0 else 0.0
         legacy_value = r["floor"] + hp_frac
 
+        game_states = states[start:end + 1]
+        combat_labels = combat_end_labels([s.in_combat for s in game_states], [s.hp for s in game_states])
+
         # Walk the game backwards to find HP at the end of each floor.
         game_targets = []
         cur_floor = None
@@ -49,8 +75,10 @@ def compute_targets(
             if states[i].floor != cur_floor:
                 cur_floor = states[i].floor
                 floor_end_hp = states[i].hp
-            game_targets.append(
-                Target(cls, min(floor_end_hp, HP_CLASSES - 1), fight_progress, legacy_value))
+            combat_won, combat_end_hp = combat_labels[i - start]
+            game_targets.append(Target(
+                cls, min(floor_end_hp, HP_CLASSES - 1), fight_progress, legacy_value,
+                combat_won, min(combat_end_hp, HP_CLASSES - 1)))
         targets.extend(reversed(game_targets))
 
         start = end + 1
@@ -116,6 +144,7 @@ def evaluate_losses(
     batch_size: int,
     hp_loss_weight: float,
     fight_progress_loss_weight: float,
+    combat_loss_weight: float,
     device: torch.device,
 ) -> dict[str, float]:
     """Mean losses over every state in `buffer` (no gradient)."""
@@ -125,7 +154,8 @@ def evaluate_losses(
         batch_states = buffer.states[start:start + batch_size]
         batch_targets = buffer.targets[start:start + batch_size]
         losses = compute_losses(
-            model(batch_states), batch_targets, hp_loss_weight, fight_progress_loss_weight, device)
+            model(batch_states), batch_targets, hp_loss_weight, fight_progress_loss_weight,
+            combat_loss_weight, device)
         for k, v in losses.items():
             totals[k] = totals.get(k, 0.0) + v.item() * len(batch_states)
     return {k: v / n for k, v in totals.items()}
@@ -133,10 +163,9 @@ def evaluate_losses(
 
 def self_play_epoch(
     worker: MctsWorker,
-    model: StateEncoder,
+    evaluator: LeafEvaluator,
     num_iterations_per_step: int,
     num_games: int,
-    progress_weight: float,
 ) -> tuple[list, list, list]:
     """Run all games to completion using NN leaf evaluation."""
     step = 0
@@ -146,10 +175,7 @@ def self_play_epoch(
         for _ in range(num_iterations_per_step):
             leaf_states = worker.select_leaves()
             if leaf_states:
-                with torch.no_grad():
-                    out = model(leaf_states)
-                    values = out.value(progress_weight).cpu().tolist()
-                worker.backprop(values)
+                worker.backprop(evaluator(leaf_states).cpu().tolist())
         worker.step_games()
         step += 1
         active = worker.active_game_count()
@@ -186,6 +212,7 @@ def compute_losses(
     targets: list[Target],
     hp_loss_weight: float,
     fight_progress_loss_weight: float,
+    combat_loss_weight: float,
     device: torch.device,
 ) -> dict[str, torch.Tensor]:
     """Losses for whichever value head produced `out`. The "loss" key is the total."""
@@ -199,13 +226,33 @@ def compute_losses(
     outcome_loss = F.cross_entropy(out.outcome_logits, outcome_target)
     hp_loss = F.cross_entropy(out.hp_logits, hp_target)
     d_loss = fight_progress_loss(out.fight_progress_logits, outcome_target, d_target)
+    combat_win_loss, combat_hp_loss = combat_losses(out, targets, device)
     return {
-        "loss": outcome_loss + hp_loss_weight * hp_loss + fight_progress_loss_weight * d_loss,
+        "loss": (outcome_loss + hp_loss_weight * hp_loss + fight_progress_loss_weight * d_loss
+                 + combat_loss_weight * (combat_win_loss + combat_hp_loss)),
         "outcome_loss": outcome_loss,
         "hp_loss": hp_loss,
         "fight_progress_loss": d_loss,
+        "combat_win_loss": combat_win_loss,
+        "combat_hp_loss": combat_hp_loss,
         "mean_pred_win_prob": out.p_win().mean(),
     }
+
+
+def combat_losses(
+    out: ModelOutput, targets: list[Target], device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """(BCE on combat won, CE on HP when the fight ended), over the states that
+    are in a fight; states outside one contribute nothing."""
+    won = torch.tensor([t.combat_won for t in targets], dtype=torch.float32, device=device)
+    end_hp = torch.tensor([t.combat_end_hp for t in targets], dtype=torch.long, device=device)
+    fighting = won != COMBAT_UNLABELED
+    if not fighting.any():
+        zero = out.combat_win_logits.sum() * 0.0 + out.combat_hp_logits.sum() * 0.0
+        return zero, zero
+    win_loss = F.binary_cross_entropy_with_logits(out.combat_win_logits[fighting], won[fighting])
+    hp_loss = F.cross_entropy(out.combat_hp_logits[fighting], end_hp[fighting])
+    return win_loss, hp_loss
 
 
 def main():
@@ -236,6 +283,11 @@ def main():
                         help="Outcome head only: weight of the auxiliary HP-at-floor-end loss")
     parser.add_argument("--fight-progress-loss-weight", type=float, default=1.0,
                         help="Outcome head only: weight of the per-floor E[d] (enemy HP removed) loss")
+    parser.add_argument("--combat-loss-weight", type=float, default=1.0,
+                        help="Outcome head only: weight of the combat readout's won + end-HP losses")
+    parser.add_argument("--combine-combat-value", action=argparse.BooleanOptionalAction, default=True,
+                        help="Outcome head only: value in-combat leaves by the combat readout's end-HP "
+                             "distribution over post-combat run values (see search_value.LeafEvaluator)")
     parser.add_argument("--normalize-q", action=argparse.BooleanOptionalAction, default=True,
                         help="Rescale Q to each search tree's observed value range during selection")
     parser.add_argument("--val-fraction", type=float, default=0.1,
@@ -304,8 +356,10 @@ def main():
         boss_hp_scale = curriculum.scale
 
         model.eval()
+        # New evaluator each epoch: its post-combat cache is only valid for these weights.
+        evaluator = LeafEvaluator(model, args.progress_weight, combine_combat=args.combine_combat_value)
         states, actions, game_results = self_play_epoch(
-            worker, model, args.iterations_per_step, args.num_games, args.progress_weight)
+            worker, evaluator, args.iterations_per_step, args.num_games)
 
         # Compute training targets from raw game results
         targets = compute_targets(states, actions, game_results)
@@ -375,7 +429,8 @@ def main():
 
             out = model(batch_states)
             losses = compute_losses(
-                out, batch_targets, args.hp_loss_weight, args.fight_progress_loss_weight, device)
+                out, batch_targets, args.hp_loss_weight, args.fight_progress_loss_weight,
+                args.combat_loss_weight, device)
 
             optimizer.zero_grad()
             losses["loss"].backward()
@@ -404,12 +459,12 @@ def main():
             model.eval()
             val_losses = evaluate_losses(
                 model, val_buffer, args.batch_size, args.hp_loss_weight,
-                args.fight_progress_loss_weight, device)
+                args.fight_progress_loss_weight, args.combat_loss_weight, device)
             train_sample = ReplayBuffer(capacity=len(val_buffer))
             train_sample.add_batch(*replay_buffer.sample(len(val_buffer)))
             train_eval_losses = evaluate_losses(
                 model, train_sample, args.batch_size, args.hp_loss_weight,
-                args.fight_progress_loss_weight, device)
+                args.fight_progress_loss_weight, args.combat_loss_weight, device)
             for k, v in val_losses.items():
                 writer.add_scalar(f"val/{k}", v, epoch)
             for k, v in train_eval_losses.items():

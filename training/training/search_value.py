@@ -1,0 +1,87 @@
+"""Leaf values for MCTS: the run utility, combined with the combat readout in fights."""
+
+import torch
+
+from .model import MAX_FLOOR, StateEncoder
+
+# Max states per forward pass when evaluating post-combat states.
+_BATCH = 1024
+
+
+class LeafEvaluator:
+    """Values for search leaves, on the run-utility scale.
+
+    Out of combat, or with `combine_combat=False`: the run utility.
+    In a fight:
+
+        U = P(end HP 0) * U_death + sum_{h>=1} P(end HP h) * V_run(post-combat state with HP h)
+
+    P(end HP h) is the combat readout's end-HP distribution, renormalized over
+    0..max_hp. The post-combat state is the current state with the fight
+    removed and HP set to h; rewards are ignored, since they don't depend on
+    how the fight is played. A death is terminal, so U_death is the loss
+    utility on this floor, progress_weight * (floor + d) / (MAX_FLOOR + 1),
+    with d from the run readout's per-floor d head.
+
+    V_run for a fight's post-combat states only depends on fields that rarely
+    change mid-fight (deck, relics, potions, gold, max HP, floor), so it is
+    cached by `GameState.post_combat_key()`. The cache holds the current
+    model's values: make a new evaluator whenever the weights change.
+    """
+
+    def __init__(self, model: StateEncoder, progress_weight: float, combine_combat: bool = True):
+        self.model = model
+        self.progress_weight = progress_weight
+        self.combine_combat = combine_combat
+        self._post_combat_values: dict[int, torch.Tensor] = {}  # key -> V_run for h = 1..max_hp
+
+    @torch.no_grad()
+    def __call__(self, states: list) -> torch.Tensor:
+        """(batch,) leaf values."""
+        out = self.model(states)
+        values = out.value(self.progress_weight)
+        if not self.combine_combat or out.combat_hp_logits is None:
+            return values
+
+        fighting = [i for i, s in enumerate(states) if s.in_combat]
+        if not fighting:
+            return values
+        keys = {i: states[i].post_combat_key() for i in fighting}
+        self._fill_cache({keys[i]: states[i] for i in fighting})
+
+        values = values.clone()
+        num_hp_classes = out.combat_hp_logits.shape[1]
+        for i in fighting:
+            s = states[i]
+            max_hp = min(s.max_hp, num_hp_classes - 1)
+            p = out.combat_hp_logits[i, :max_hp + 1].softmax(dim=0)
+            floor = min(s.floor, MAX_FLOOR)
+            d = out.fight_progress_logits[i, floor].sigmoid()
+            death = self.progress_weight * (floor + d) / (MAX_FLOOR + 1)
+            survive = self._post_combat_values[keys[i]][:max_hp]
+            values[i] = p[0] * death + (p[1:] * survive).sum()
+        return values
+
+    def _fill_cache(self, fights: dict) -> None:
+        """Compute V_run(post-combat state, HP h) for h = 1..max_hp for each
+        uncached key; `fights` maps key -> any state of that fight."""
+        missing = {k: s for k, s in fights.items() if k not in self._post_combat_values}
+        if not missing:
+            return
+        post_states, spans = [], {}
+        for key, s in missing.items():
+            spans[key] = (len(post_states), len(post_states) + s.max_hp)
+            post_states.extend(s.post_combat(h) for h in range(1, s.max_hp + 1))
+
+        # A won final fight leaves nothing to play: the post-combat state is a
+        # win, worth exactly 1 like the Rust terminal value (outcome_utility).
+        values = torch.ones(len(post_states), device=self.model.device)
+        live = [j for j, ps in enumerate(post_states) if ps.victory is None]
+        for start in range(0, len(live), _BATCH):
+            chunk = live[start:start + _BATCH]
+            out = self.model([post_states[j] for j in chunk])
+            values[chunk] = out.value(self.progress_weight).to(values.dtype)
+
+        for key, (lo, hi) in spans.items():
+            self._post_combat_values[key] = values[lo:hi]
+

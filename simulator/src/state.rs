@@ -12,12 +12,22 @@ use crate::reward_deck::{self, Character, RewardDeck};
 use crate::screen::{EventOption, HandCard, Screen, ShopCard, ShopPotion, ShopRelic, TargetReason};
 use crate::types::{Card, Monster, MonsterState, Potion, Relic};
 
+/// Accepts a single screen (CommunicationMod style, and the default
+/// serialization) or a whole stack, bottom first (`GameState::to_json_with_stack`).
 fn deserialize_screen_stack<'de, D>(deserializer: D) -> Result<Vec<Screen>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let screen = Screen::deserialize(deserializer)?;
-    Ok(vec![screen])
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrStack {
+        Stack(Vec<Screen>),
+        One(Screen),
+    }
+    Ok(match OneOrStack::deserialize(deserializer)? {
+        OneOrStack::Stack(stack) => stack,
+        OneOrStack::One(screen) => vec![screen],
+    })
 }
 
 fn serialize_screen_stack<S>(stack: &Vec<Screen>, serializer: S) -> Result<S::Ok, S::Error>
@@ -498,6 +508,73 @@ impl GameState {
     /// boss fight, 1 elsewhere.
     pub fn hp_scale_for(&self, encounter: &str) -> f32 {
         if encounter_db::is_boss(encounter) { self.boss_hp_scale } else { 1.0 }
+    }
+
+    /// The fight in progress, if any: the topmost Combat screen, including when
+    /// a sub-screen (target/hand/choice select, ...) sits on top of it. None
+    /// once the game is over, even if the player died with Combat underneath.
+    pub fn active_combat(&self) -> Option<&Screen> {
+        if matches!(self.current_screen(), Screen::GameOver { .. }) {
+            return None;
+        }
+        self.screen.iter().rev().find(|s| matches!(s, Screen::Combat { .. }))
+    }
+
+    /// This state with any sub-screens above the fight in progress (target,
+    /// hand, X-cost select, ...) removed. The network reads the same thing from
+    /// both, and the result always serializes (X-cost select can't).
+    pub fn without_combat_subscreens(&self) -> GameState {
+        let mut out = self.clone();
+        if self.active_combat().is_some() {
+            if let Some(idx) = out.screen.iter().rposition(|s| matches!(s, Screen::Combat { .. })) {
+                out.screen.truncate(idx + 1);
+            }
+        }
+        out
+    }
+
+    /// JSON with the whole screen stack, bottom first, instead of only the top
+    /// screen; `from_json` reads either. Fails on screens that don't serialize
+    /// (X-cost select), so use `without_combat_subscreens` first.
+    pub fn to_json_with_stack(&self) -> serde_json::Result<String> {
+        let mut value = serde_json::to_value(self)?;
+        value["screen"] = serde_json::to_value(&self.screen)?;
+        serde_json::to_string(&value)
+    }
+
+    /// This state as if the fight in progress had just ended with `hp` HP and
+    /// nothing else changed: the fight and every screen above it are removed,
+    /// and rewards are ignored. If nothing is left to play (the act's last
+    /// fight, or a combat-only game), the result is `GameOver { victory: true }`,
+    /// as when a won fight pops back to an empty map. None outside a fight.
+    pub fn post_combat_state(&self, hp: u16) -> Option<GameState> {
+        self.active_combat()?;
+        let idx = self.screen.iter().rposition(|s| matches!(s, Screen::Combat { .. }))?;
+        let mut out = self.clone();
+        out.screen.truncate(idx);
+        out.effect_queue.clear();
+        out.hp = hp.min(out.max_hp);
+        let act_over = match out.screen.last() {
+            None | Some(Screen::Complete) => true,
+            Some(Screen::Map { available_nodes, .. }) => available_nodes.is_empty(),
+            _ => false,
+        };
+        if act_over {
+            out.set_screen(Screen::GameOver { victory: true });
+        }
+        Some(out)
+    }
+
+    /// Hash of everything a fight's post-combat states share apart from HP:
+    /// the out-of-combat player fields, deck, relics and potions. Equal keys
+    /// mean `post_combat_state(h)` encodes the same for every `h`, so search
+    /// can cache their values per fight.
+    pub fn post_combat_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.max_hp, self.gold, self.floor, self.act, self.boss_hp_scale.to_bits()).hash(&mut h);
+        (&self.deck, &self.relics, &self.potions).hash(&mut h);
+        h.finish()
     }
 
     pub fn current_screen_mut(&mut self) -> &mut Screen {
