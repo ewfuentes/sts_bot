@@ -195,20 +195,28 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
         return None;
     }
 
-    // Aggregate visit counts across all roots
-    let mut aggregated: HashMap<String, (u32, Action)> = HashMap::new();
+    // Aggregate visit counts and total values across all roots
+    let mut aggregated: HashMap<String, (u32, f64, Action)> = HashMap::new();
     for tree in &session.roots {
-        for (action, visits) in tree.root_action_visits() {
+        let root = &tree.nodes[tree.root()];
+        for &child in &root.children {
+            let node = &tree.nodes[child];
+            let Some(action) = &node.action else { continue };
             let key = format!("{:?}", action);
-            let entry = aggregated.entry(key).or_insert((0, action.clone()));
-            entry.0 += visits;
+            let entry = aggregated.entry(key).or_insert((0, 0.0, action.clone()));
+            entry.0 += node.visits;
+            entry.1 += node.total_value;
         }
     }
 
-    // Pick best action by total visits
-    let (_, (visits, best_action)) = aggregated
+    // Pick best action by total visits, breaking ties by mean value (with one
+    // visit per action, as after `expand_roots`, this is greedy on the leaf values).
+    let mean = |v: u32, total: f64| if v > 0 { total / v as f64 } else { f64::NEG_INFINITY };
+    let (_, (visits, _, best_action)) = aggregated
         .iter()
-        .max_by_key(|(_, (v, _))| *v)
+        .max_by(|(_, (v1, t1, _)), (_, (v2, t2, _))| {
+            v1.cmp(v2).then(mean(*v1, *t1).total_cmp(&mean(*v2, *t2)))
+        })
         .unwrap_or_else(|| {
             let screen = session.base_state.inner.current_screen();
             let actions = session.base_state.inner.available_actions();
@@ -459,6 +467,37 @@ impl MctsWorker {
         for (pending, inner) in per_game.into_iter().flatten() {
             self.pending_leaves.push(pending);
             leaf_states.push(PyGameState { inner });
+        }
+        leaf_states
+    }
+
+    /// Expand every not-yet-expanded root action of every tree, for all active
+    /// games. Terminal children are backpropped immediately in Rust; the others
+    /// are returned (1:1 with internal pending_leaves) for `backprop`. Followed by
+    /// `step_games`, this plays greedily on the leaf values (no search).
+    fn expand_roots(&mut self) -> Vec<PyGameState> {
+        self.pending_leaves.clear();
+        let terminal = self.terminal;
+        let mut leaf_states = Vec::new();
+        for (game_idx, session) in self.sessions.iter_mut().enumerate() {
+            if session.result.is_some() {
+                continue;
+            }
+            for (root_idx, tree) in session.roots.iter_mut().enumerate() {
+                let root = tree.root();
+                let actions = tree.nodes[root].unexpanded_actions.clone();
+                for action in actions {
+                    let leaf_idx = tree.add_child(root, action);
+                    let leaf_node = &tree.nodes[leaf_idx];
+                    if leaf_node.state.is_terminal() {
+                        let val = terminal.of(&leaf_node.state.inner);
+                        tree.backprop(leaf_idx, val);
+                    } else {
+                        self.pending_leaves.push(PendingLeaf { game_idx, root_idx, leaf_node_idx: leaf_idx });
+                        leaf_states.push(PyGameState { inner: leaf_node.state.inner.clone() });
+                    }
+                }
+            }
         }
         leaf_states
     }
