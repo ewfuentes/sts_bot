@@ -8,11 +8,17 @@ import random
 from typing import NamedTuple
 
 
+# Combat label for states outside a fight, or in one cut off by a timeout.
+COMBAT_UNLABELED = -1
+
+
 class Target(NamedTuple):
     outcome_class: int  # see model.outcome_class
     hp_at_floor_end: int  # HP when the state's floor ended (0 if the run died on it)
     fight_progress: float  # d: fraction of enemy HP removed in the fight the run died in (0 on a win)
     legacy_value: float  # final floor + hp/max_hp, for the "gaussian" value head
+    combat_won: float  # 1/0: the fight in progress was won/lost; COMBAT_UNLABELED outside a fight
+    combat_end_hp: int  # HP when the fight in progress ended (0 if lost); COMBAT_UNLABELED outside a fight
 
 
 class ReplayBuffer:

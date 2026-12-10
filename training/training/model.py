@@ -76,6 +76,10 @@ NUM_OUTCOMES = MAX_FLOOR + 2
 # Auxiliary HP head: classification over HP at the end of the current floor.
 HP_CLASSES = 32
 
+# Readout tokens: the run heads read RUN_READOUT, the combat heads COMBAT_READOUT.
+RUN_READOUT, COMBAT_READOUT = 0, 1
+NUM_READOUTS = 2
+
 
 def outcome_class(victory: bool, floor: int) -> int:
     """Map a game result to its outcome class. Timeouts count as losses."""
@@ -116,6 +120,8 @@ class ModelOutput(NamedTuple):
     outcome_logits: torch.Tensor | None = None  # (batch, NUM_OUTCOMES)
     fight_progress_logits: torch.Tensor | None = None  # (batch, WIN_CLASS); see utility()
     hp_logits: torch.Tensor | None = None  # (batch, HP_CLASSES)
+    combat_win_logits: torch.Tensor | None = None  # (batch,); meaningful only in combat
+    combat_hp_logits: torch.Tensor | None = None  # (batch, HP_CLASSES); HP when the fight ends
     # Set when value_head == "gaussian".
     mean: torch.Tensor | None = None  # (batch,)
     log_var: torch.Tensor | None = None  # (batch,)
@@ -163,6 +169,15 @@ class StateEncoder(nn.Module):
             self.fight_progress_head = mlp_head(WIN_CLASS)
             # Auxiliary head: trained for representation learning, not used by search.
             self.hp_head = mlp_head(HP_CLASSES)
+            # Combat readout heads (trained, not yet used by search): whether the
+            # fight in progress is won, and HP when it ends (0 if lost).
+            self.combat_win_head = mlp_head(1)
+            self.combat_hp_head = mlp_head(HP_CLASSES)
+
+        # Learned readout tokens prepended to every sequence; the heads read
+        # their encoder outputs instead of a mean over all tokens. Index 0 feeds
+        # the run heads, index 1 the combat heads.
+        self.readout_tokens = nn.Parameter(torch.randn(NUM_READOUTS, config.model_dim) * 0.02)
 
         COMBAT_SCALAR_FIELDS = ["block", "energy", "die_roll", "turn"]
         self.combat_scalar_fields = COMBAT_SCALAR_FIELDS
@@ -458,18 +473,23 @@ class StateEncoder(nn.Module):
     def forward(self, states: list[sts.GameState]) -> ModelOutput:
         """Returns the head outputs for this model's value_head type (see ModelOutput)."""
         features, mask = self.featurize_game_state(states)
+        batch = features.shape[0]
+
+        readouts = self.readout_tokens.unsqueeze(0).expand(batch, -1, -1)
+        features = torch.cat([readouts, features], dim=1)
+        mask = torch.cat([torch.zeros(batch, NUM_READOUTS, dtype=torch.bool, device=mask.device), mask], dim=1)
 
         encoded = self.encoder(features, src_key_padding_mask=mask, is_causal=False)
-
-        # Mean pool over non-masked tokens
-        valid = (~mask).unsqueeze(-1).float()  # (batch, seq_len, 1)
-        pooled = (encoded * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1)
+        run = encoded[:, RUN_READOUT]
+        combat = encoded[:, COMBAT_READOUT]
 
         if self.value_head_type == "gaussian":
-            out = self.value_head(pooled)  # (batch, 2)
+            out = self.value_head(run)  # (batch, 2)
             return ModelOutput(mean=out[:, 0], log_var=out[:, 1])
         return ModelOutput(
-            outcome_logits=self.outcome_head(pooled),
-            fight_progress_logits=self.fight_progress_head(pooled),
-            hp_logits=self.hp_head(pooled),
+            outcome_logits=self.outcome_head(run),
+            fight_progress_logits=self.fight_progress_head(run),
+            hp_logits=self.hp_head(run),
+            combat_win_logits=self.combat_win_head(combat).squeeze(-1),
+            combat_hp_logits=self.combat_hp_head(combat),
         )

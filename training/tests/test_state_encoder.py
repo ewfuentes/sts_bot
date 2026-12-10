@@ -8,6 +8,7 @@ from training.model import (
     HP_CLASSES, MAX_FLOOR, NUM_OUTCOMES, WIN_CLASS,
     StateEncoder, StateEncoderConfig, outcome_class, utility,
 )
+from training.replay_buffer import COMBAT_UNLABELED
 from training.train import compute_targets
 
 
@@ -66,6 +67,8 @@ def _check_output(out):
     assert out.outcome_logits.shape == (2, NUM_OUTCOMES)
     assert out.hp_logits.shape == (2, HP_CLASSES)
     assert out.fight_progress_logits.shape == (2, WIN_CLASS)
+    assert out.combat_win_logits.shape == (2,)
+    assert out.combat_hp_logits.shape == (2, HP_CLASSES)
     u = out.value(0.5)
     assert u.shape == (2,)
     assert ((u >= 0) & (u <= 1)).all()
@@ -176,6 +179,79 @@ def test_compute_targets_hp_at_floor_end():
     assert [t.fight_progress for t in targets] == [0.4] * 4 + [0.0] * 2
     assert [t.hp_at_floor_end for t in targets] == [6, 6, 0, 0, 7, 4]
     assert [t.legacy_value for t in targets] == [2.0] * 4 + [13.5] * 2
+
+
+def test_combat_end_labels():
+    from training.train import combat_end_labels
+    from training.replay_buffer import COMBAT_UNLABELED as U
+    # map, fight (8 -> 5 HP, won), rewards, fight (died), game over.
+    in_combat = [False, True, True, False, True, True, False]
+    hps = [8, 8, 6, 5, 5, 2, 0]
+    assert combat_end_labels(in_combat, hps) == [
+        (U, U), (1.0, 5), (1.0, 5), (U, U), (0.0, 0), (0.0, 0), (U, U)]
+    # A fight cut off by a timeout has no end, so it stays unlabeled.
+    assert combat_end_labels([False, True, True], [8, 7, 6]) == [(U, U)] * 3
+
+
+def _random_combat_games(encounter: str, num_games: int = 16):
+    import random
+    from sts_simulator import MctsWorker
+    worker = MctsWorker(num_games=num_games, num_roots=1, exploration_constant=1.41, seed=3,
+                        combat_only=True, encounter=encounter, value_head="outcome")
+    rng = random.Random(0)
+    while worker.active_game_count() > 0:
+        for _ in range(5):
+            leaves = worker.select_leaves()
+            if leaves:
+                worker.backprop([rng.random() for _ in leaves])
+        worker.step_games()
+    return worker.get_training_data()
+
+
+def test_combat_targets_match_fight_result():
+    states, actions, results = _random_combat_games("BoardGame:2 Louse")
+    targets = compute_targets(states, actions, results)
+    game = 0
+    for state, action, target in zip(states, actions, targets):
+        if state.in_combat:
+            assert target.combat_won == (1.0 if results[game]["victory"] else 0.0)
+            assert target.combat_end_hp == results[game]["hp"]
+        else:
+            assert target.combat_won == COMBAT_UNLABELED
+        if action is None:
+            game += 1
+
+
+def test_encoder_sees_combat_under_sub_screens():
+    # Playing Whirlwind opens an X-cost select on top of the combat screen; the
+    # encoder must still see the fight (it used to see only the top screen).
+    import sts_simulator as sts
+    states, _, _ = _random_combat_games("BoardGame:2 Louse", num_games=1)
+    d = json.loads(states[1].to_json())
+    d["screen"]["hand"] = [{"id": "BGWhirlwind", "name": "Whirlwind", "cost": -1, "type": "ATTACK", "upgraded": False}]
+    d["screen"]["player_energy"] = 3
+    state = GameState.from_json(json.dumps(d))
+    play = next(a for a in json.loads(state.available_actions_json()) if a["type"] == "play_card")
+    state.apply(json.dumps(play))
+    assert json.loads(state.summary())["screen"]["type"] == "x_cost_select"
+    assert state.in_combat
+    td = sts.extract_token_data(
+        [state], sts.all_card_ids(), sts.all_monster_ids(), sts.all_power_ids(),
+        sts.all_potion_ids(), sts.all_relic_ids())
+    assert td.in_combat == [True]
+    assert td.monster_counts == [2]
+
+
+def test_readout_heads_read_different_tokens():
+    # The run and combat readouts are separate tokens, so their heads get
+    # different inputs even for the same state.
+    from training.model import COMBAT_READOUT, RUN_READOUT
+    model = _outcome_model()
+    with torch.no_grad():
+        model.readout_tokens[COMBAT_READOUT] = model.readout_tokens[RUN_READOUT] + 1.0
+        model.combat_hp_head.load_state_dict(model.hp_head.state_dict())
+        out = model([make_combat_state(), make_map_state()])
+    assert not torch.allclose(out.hp_logits, out.combat_hp_logits)
 
 
 def test_split_by_game_keeps_games_whole():
