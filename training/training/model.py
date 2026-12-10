@@ -240,14 +240,26 @@ class StateEncoder(nn.Module):
     def device(self) -> torch.device:
         return self.token_type_embedding.weight.device
 
+    def _type_embed(self, *names: str) -> torch.Tensor:
+        """(len(names), model_dim) token-type embeddings. The index tensor is
+        cached on the device: building it per call costs a host-to-device copy."""
+        cache = self.__dict__.setdefault("_type_idx_cache", {})
+        idx = cache.get(names)
+        if idx is None or idx.device != self.device:
+            idx = torch.tensor([self.idx_from_token_type[n] for n in names], device=self.device)
+            cache[names] = idx
+        return self.token_type_embedding(idx)
+
+    def _monster_pos_embed(self) -> torch.Tensor:
+        """(max_monsters, model_dim): the monster_{p} position embeddings."""
+        return self._type_embed(*(f"monster_{p}" for p in range(self.max_monsters)))
+
     def _featurize_player_scalars(self, td: sts.TokenData, batch: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Player scalar fields -> (batch, len(PLAYER_FIELDS), model_dim) tokens, all unmasked."""
         num_freqs = self.model_dim // 2
         dev = self.device
-        player_vals = torch.tensor(td.player_scalars)
-        player_encoded = fourier_encode(player_vals, num_freqs).to(dev)
-        player_type_indices = torch.tensor([self.idx_from_token_type[f] for f in PLAYER_FIELDS])
-        tokens = player_encoded + _embed(self.token_type_embedding, player_type_indices).unsqueeze(0)
+        player_vals = torch.tensor(td.player_scalars, device=dev)
+        tokens = fourier_encode(player_vals, num_freqs) + self._type_embed(*PLAYER_FIELDS).unsqueeze(0)
         mask = torch.zeros(batch, len(PLAYER_FIELDS), dtype=torch.bool, device=dev)
         return tokens, mask
 
@@ -260,9 +272,7 @@ class StateEncoder(nn.Module):
         indices = torch.tensor(ids, dtype=torch.long)
         if indices.ndim < 2 or indices.shape[1] == 0:
             return None
-        tokens = (_embed(self.id_embeddings[token_type], indices)
-                  + _embed(self.token_type_embedding,
-                           torch.tensor(self.idx_from_token_type[token_type])).unsqueeze(0).unsqueeze(0))
+        tokens = _embed(self.id_embeddings[token_type], indices) + self._type_embed(token_type)
         mask = _padding_mask(lengths, indices.shape[1], dev)
         return tokens, mask
 
@@ -272,9 +282,7 @@ class StateEncoder(nn.Module):
         deck_indices = torch.tensor(td.deck_card_indices, dtype=torch.long)
         if deck_indices.shape[1] == 0:
             return None
-        tokens = (_embed(self.card_id_embedding, deck_indices)
-                  + _embed(self.token_type_embedding,
-                           torch.tensor(self.idx_from_token_type["deck"])).unsqueeze(0).unsqueeze(0))
+        tokens = _embed(self.card_id_embedding, deck_indices) + self._type_embed("deck")
         mask = _padding_mask(td.deck_lengths, deck_indices.shape[1], dev)
         return tokens, mask
 
@@ -283,11 +291,11 @@ class StateEncoder(nn.Module):
         Masked for non-combat states."""
         num_freqs = self.model_dim // 2
         dev = self.device
-        combat_vals = torch.tensor(td.combat_scalars)
-        combat_encoded = fourier_encode(combat_vals, num_freqs).to(dev)
-        combat_type_indices = torch.tensor([self.idx_from_token_type[f] for f in self.combat_scalar_fields])
-        tokens = combat_encoded + _embed(self.token_type_embedding, combat_type_indices).unsqueeze(0)
-        mask = torch.tensor([[not ic] * 4 for ic in td.in_combat], dtype=torch.bool, device=dev)
+        combat_vals = torch.tensor(td.combat_scalars, device=dev)
+        tokens = (fourier_encode(combat_vals, num_freqs)
+                  + self._type_embed(*self.combat_scalar_fields).unsqueeze(0))
+        not_in_combat = ~torch.tensor(td.in_combat, dtype=torch.bool, device=dev)
+        mask = not_in_combat.unsqueeze(1).expand(-1, len(self.combat_scalar_fields))
         return tokens, mask
 
     def _featurize_card_piles(self, td: sts.TokenData, batch: int) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -296,15 +304,9 @@ class StateEncoder(nn.Module):
         pile_card_idx = torch.tensor(td.pile_card_indices, dtype=torch.long)
         if pile_card_idx.shape[1] == 0:
             return None
-        pile_type_map = torch.tensor([
-            self.idx_from_token_type["hand"],
-            self.idx_from_token_type["draw"],
-            self.idx_from_token_type["discard"],
-            self.idx_from_token_type["exhaust"],
-        ], dtype=torch.long)
-        pile_type_idx = pile_type_map[torch.tensor(td.pile_type_indices, dtype=torch.long)]
+        pile_type = torch.tensor(td.pile_type_indices, dtype=torch.long, device=dev)
         tokens = (_embed(self.card_id_embedding, pile_card_idx)
-                  + _embed(self.token_type_embedding, pile_type_idx))
+                  + self._type_embed("hand", "draw", "discard", "exhaust")[pile_type])
         mask = _padding_mask(td.pile_lengths, pile_card_idx.shape[1], dev)
         return tokens, mask
 
@@ -320,32 +322,19 @@ class StateEncoder(nn.Module):
         tokens_per_m = 1 + num_scalars
         max_monster_tokens = int(max_m) * tokens_per_m
 
-        monster_pos_type_indices = [self.idx_from_token_type[f"monster_{p}"] for p in range(self.max_monsters)]
-        monster_id_type_idx = self.idx_from_token_type["monster_id"]
-        scalar_type_indices = [self.idx_from_token_type[f] for f in self.monster_scalar_fields]
+        max_m = int(max_m)
+        m_id_idx = torch.tensor(td.monster_id_indices, dtype=torch.long, device=dev)[:, :max_m]
+        m_pos_idx = torch.tensor(td.monster_position_indices, dtype=torch.long, device=dev)[:, :max_m]
+        m_scalars = torch.tensor(td.monster_scalars, device=dev)[:, :max_m]  # (batch, max_m, num_scalars)
 
-        m_id_idx = torch.tensor(td.monster_id_indices, dtype=torch.long)
-        m_pos_idx = torch.tensor(td.monster_position_indices, dtype=torch.long)
-        m_scalars = torch.tensor(td.monster_scalars)
-
-        id_embeds = _embed(self.monster_id_embedding, m_id_idx)
-        id_type_embed = _embed(self.token_type_embedding, torch.tensor(monster_id_type_idx))
-        pos_type_lut = torch.tensor(monster_pos_type_indices, dtype=torch.long)
-        pos_embeds = _embed(self.token_type_embedding, pos_type_lut[m_pos_idx])
-
-        scalar_type_embeds = _embed(self.token_type_embedding,
-                                    torch.tensor(scalar_type_indices, dtype=torch.long))
-        scalar_encoded = fourier_encode(m_scalars, num_freqs).to(dev)
-
-        m_tokens = torch.zeros(batch, max_monster_tokens, self.model_dim, device=dev)
-
-        for j in range(int(max_m)):
-            offset = j * tokens_per_m
-            m_tokens[:, offset] = id_embeds[:, j] + id_type_embed + pos_embeds[:, j]
-            for k in range(num_scalars):
-                m_tokens[:, offset + 1 + k] = (scalar_encoded[:, j, k]
-                                                + scalar_type_embeds[k]
-                                                + pos_embeds[:, j])
+        pos_embeds = self._monster_pos_embed()[m_pos_idx]  # (batch, max_m, dim)
+        # Per monster: its ID token, then one token per scalar; each gets the
+        # monster's position embedding.
+        id_tokens = _embed(self.monster_id_embedding, m_id_idx) + self._type_embed("monster_id")
+        scalar_tokens = (fourier_encode(m_scalars, num_freqs)
+                         + self._type_embed(*self.monster_scalar_fields))
+        m_tokens = torch.cat([id_tokens.unsqueeze(2), scalar_tokens], dim=2) + pos_embeds.unsqueeze(2)
+        m_tokens = m_tokens.reshape(batch, max_monster_tokens, self.model_dim)
 
         m_mask = _padding_mask([int(n) * tokens_per_m for n in td.monster_counts],
                                max_monster_tokens, dev)
@@ -358,17 +347,12 @@ class StateEncoder(nn.Module):
         if max_m == 0:
             return None
 
-        intent_idx = torch.tensor(td.monster_intent_indices, dtype=torch.long)  # (batch, max_m)
-        m_pos_idx = torch.tensor(td.monster_position_indices, dtype=torch.long)
-        pos_type_lut = torch.tensor(
-            [self.idx_from_token_type[f"monster_{p}"] for p in range(self.max_monsters)],
-            dtype=torch.long)
-        intent_type_embed = _embed(self.token_type_embedding,
-                                   torch.tensor(self.idx_from_token_type["monster_intent"]))
+        intent_idx = torch.tensor(td.monster_intent_indices, dtype=torch.long, device=dev)  # (batch, max_m)
+        m_pos_idx = torch.tensor(td.monster_position_indices, dtype=torch.long, device=dev)
 
         tokens = (_embed(self.intent_embedding, intent_idx)
-                  + intent_type_embed
-                  + _embed(self.token_type_embedding, pos_type_lut[m_pos_idx]))
+                  + self._type_embed("monster_intent")
+                  + self._monster_pos_embed()[m_pos_idx])
         mask = _padding_mask(td.monster_counts, int(max_m), dev)
         return tokens, mask
 
@@ -380,14 +364,12 @@ class StateEncoder(nn.Module):
         if max_pp == 0:
             return None
 
-        power_idx = torch.tensor(td.player_power_indices, dtype=torch.long)  # (batch, max_pp)
-        amounts = torch.tensor(td.player_power_amounts)  # (batch, max_pp)
-        encoded = fourier_encode(amounts, num_freqs).to(dev)  # (batch, max_pp, dim)
+        power_idx = torch.tensor(td.player_power_indices, dtype=torch.long, device=dev)  # (batch, max_pp)
+        amounts = torch.tensor(td.player_power_amounts, device=dev)  # (batch, max_pp)
 
-        tokens = (encoded
+        tokens = (fourier_encode(amounts, num_freqs)
                   + _embed(self.power_id_embedding, power_idx)
-                  + _embed(self.token_type_embedding,
-                           torch.tensor(self.idx_from_token_type["player_power"])))
+                  + self._type_embed("player_power"))
         mask = _padding_mask(td.player_power_counts, int(max_pp), dev)
         return tokens, mask
 
@@ -399,20 +381,14 @@ class StateEncoder(nn.Module):
         if max_mp == 0:
             return None
 
-        power_idx = torch.tensor(td.monster_power_indices, dtype=torch.long)  # (batch, max_mp)
-        amounts = torch.tensor(td.monster_power_amounts)  # (batch, max_mp)
-        pos_idx = torch.tensor(td.monster_power_positions, dtype=torch.long)  # (batch, max_mp)
-        encoded = fourier_encode(amounts, num_freqs).to(dev)  # (batch, max_mp, dim)
+        power_idx = torch.tensor(td.monster_power_indices, dtype=torch.long, device=dev)  # (batch, max_mp)
+        amounts = torch.tensor(td.monster_power_amounts, device=dev)  # (batch, max_mp)
+        pos_idx = torch.tensor(td.monster_power_positions, dtype=torch.long, device=dev)  # (batch, max_mp)
 
-        pos_type_lut = torch.tensor(
-            [self.idx_from_token_type[f"monster_{p}"] for p in range(self.max_monsters)],
-            dtype=torch.long)
-
-        tokens = (encoded
+        tokens = (fourier_encode(amounts, num_freqs)
                   + _embed(self.power_id_embedding, power_idx)
-                  + _embed(self.token_type_embedding, pos_type_lut[pos_idx])
-                  + _embed(self.token_type_embedding,
-                           torch.tensor(self.idx_from_token_type["monster_power"])))
+                  + self._monster_pos_embed()[pos_idx]
+                  + self._type_embed("monster_power"))
         mask = _padding_mask(td.monster_power_counts, int(max_mp), dev)
         return tokens, mask
 
