@@ -35,6 +35,9 @@ pub enum Effect {
     DamageToPlayer { base: i16, monster_index: u8 },
     /// Damage not affected by strength (thorns, Combust, orbs, etc.)
     DamageFixed(i16),
+    /// THORNS damage to the player regardless of the resolved target (e.g. a
+    /// monster's Sharp Hide or Anger). Reduces player block first, then HP.
+    ThornsToPlayer(i16),
     DamageAll(i16),
     /// Deal damage to a single target equal to a value derived from game state.
     DamageBasedOn(DamageSource),
