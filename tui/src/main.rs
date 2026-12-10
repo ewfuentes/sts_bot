@@ -20,11 +20,20 @@ struct App {
     /// Which screen in the stack to display (0 = bottom, len-1 = top)
     view_screen: usize,
     evaluator: Option<model_eval::ModelEvaluator>,
-    action_values: Vec<(f64, f64)>,
+    /// The network's value of each action's resulting state (one step, no search).
+    action_values: Vec<model_eval::Evaluation>,
+    search_config: model_eval::SearchConfig,
+    /// The search's stats per action (None: the search never tried it, or no search).
+    search_stats: Vec<Option<model_eval::SearchStat>>,
+    /// Searches run so far; seeds each search's determinizations.
+    num_searches: u64,
 }
 
 impl App {
-    fn new(model_path: Option<&str>, seed: u64, boss_hp_scale: f32) -> Self {
+    fn new(
+        model_path: Option<&str>, seed: u64, boss_hp_scale: f32,
+        search_config: model_eval::SearchConfig,
+    ) -> Self {
         let mut state = make_initial_state(seed);
         state.boss_hp_scale = boss_hp_scale;
         let actions = state.available_actions();
@@ -43,6 +52,9 @@ impl App {
             view_screen,
             evaluator,
             action_values: vec![],
+            search_config,
+            search_stats: vec![],
+            num_searches: 0,
         };
         app.update_action_values();
         app
@@ -64,6 +76,63 @@ impl App {
         } else {
             vec![]
         };
+        self.search_stats = self.run_search();
+        self.sort_actions_by_value();
+    }
+
+    /// The self-play search from the current state, matched to `self.actions`.
+    /// Empty if there's no search (no model, gaussian head, 0 iterations, or
+    /// nothing to decide).
+    fn run_search(&mut self) -> Vec<Option<model_eval::SearchStat>> {
+        let Some(eval) = &self.evaluator else { return vec![] };
+        if self.actions.len() < 2 {
+            return vec![];
+        }
+        self.num_searches += 1;
+        let Some(stats) = eval.search(&self.state, self.search_config, self.num_searches) else {
+            return vec![];
+        };
+        self.actions
+            .iter()
+            .map(|a| stats.iter().find(|(sa, _)| sa == a).map(|(_, s)| *s))
+            .collect()
+    }
+
+    /// Best action first. With a search, by visits (how self-play picks its
+    /// move), ties broken by the network's value; otherwise by the network's
+    /// value: utility for the outcome head, predicted mean for the gaussian
+    /// head. The cursor starts on the best action.
+    fn sort_actions_by_value(&mut self) {
+        if self.action_values.len() != self.actions.len() {
+            return;
+        }
+        // No search: stats stay empty (the labels then show the network alone).
+        let searched = self.search_stats.len() == self.actions.len();
+        let stats: Vec<Option<model_eval::SearchStat>> = if searched {
+            self.search_stats.drain(..).collect()
+        } else {
+            vec![None; self.actions.len()]
+        };
+        let mut rows: Vec<(Action, model_eval::Evaluation, Option<model_eval::SearchStat>)> = self
+            .actions
+            .drain(..)
+            .zip(self.action_values.drain(..))
+            .zip(stats)
+            .map(|((a, e), s)| (a, e, s))
+            .collect();
+        rows.sort_by(|a, b| {
+            let visits = |s: &Option<model_eval::SearchStat>| s.map_or(0, |s| s.visits);
+            visits(&b.2).cmp(&visits(&a.2)).then(b.1.value.total_cmp(&a.1.value))
+        });
+        self.search_stats.clear();
+        for (a, e, s) in rows {
+            self.actions.push(a);
+            self.action_values.push(e);
+            if searched {
+                self.search_stats.push(s);
+            }
+        }
+        self.selected = 0;
     }
 
     fn select_action(&mut self) {
@@ -159,16 +228,41 @@ fn main() -> io::Result<()> {
         },
     };
 
+    // The self-play search (outcome-head models). Defaults match training's
+    // --iterations-per-step and --exploration-constant; --search-iterations 0
+    // shows the network alone.
+    let arg_or = |flag: &str, default: &str| -> String {
+        parse_arg(&args, flag).unwrap_or_else(|| default.to_string())
+    };
+    let search_config = model_eval::SearchConfig {
+        iterations: arg_or("--search-iterations", "100").parse().unwrap_or_else(|_| {
+            eprintln!("--search-iterations must be a non-negative integer");
+            std::process::exit(2);
+        }),
+        num_roots: match arg_or("--search-roots", "1").parse() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                eprintln!("--search-roots must be a positive integer");
+                std::process::exit(2);
+            }
+        },
+        exploration_constant: arg_or("--exploration-constant", "1.41").parse().unwrap_or_else(|_| {
+            eprintln!("--exploration-constant must be a number");
+            std::process::exit(2);
+        }),
+    };
+
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal, model_path.as_deref(), seed, boss_hp_scale);
+    let result = run(&mut terminal, model_path.as_deref(), seed, boss_hp_scale, search_config);
     ratatui::restore();
     result
 }
 
 fn run(
     terminal: &mut DefaultTerminal, model_path: Option<&str>, seed: u64, boss_hp_scale: f32,
+    search_config: model_eval::SearchConfig,
 ) -> io::Result<()> {
-    let mut app = App::new(model_path, seed, boss_hp_scale);
+    let mut app = App::new(model_path, seed, boss_hp_scale, search_config);
 
     loop {
         terminal.draw(|frame| draw(frame, &app))?;
@@ -219,12 +313,20 @@ fn draw(frame: &mut Frame, app: &App) {
     let top = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(outer[0]);
 
-    // Left panel: game state
+    // Left column: game state above, cards (deck, or piles in combat) below
+    let left = Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)])
+        .split(top[0]);
     let status = build_status(&app.state, app.view_screen);
     let status_block = Paragraph::new(status)
         .wrap(ratatui::widgets::Wrap { trim: false })
         .block(Block::default().borders(Borders::ALL).title("Game State (Tab to switch)"));
-    frame.render_widget(status_block, top[0]);
+    frame.render_widget(status_block, left[0]);
+
+    let (cards_title, cards) = build_cards(&app.state);
+    let cards_block = Paragraph::new(cards)
+        .wrap(ratatui::widgets::Wrap { trim: false })
+        .block(Block::default().borders(Borders::ALL).title(cards_title));
+    frame.render_widget(cards_block, left[1]);
 
     // Right panel: actions
     let items: Vec<ListItem> = app
@@ -243,14 +345,28 @@ fn draw(frame: &mut Frame, app: &App) {
             let action_str = format_action(action, &app.state);
 
             let value_head = app.evaluator.as_ref().map(|e| e.value_head.as_str());
-            let label = if let Some(&(a, b)) = app.action_values.get(i) {
+            let label = if let Some(e) = app.action_values.get(i) {
                 if value_head == Some("outcome") {
-                    // (utility, p_win)
-                    format!("{}{} [U {:.2} | win {:.0}%]", prefix, action_str, a, b * 100.0)
+                    // Fixed-width columns before the action, so long action
+                    // names don't push the numbers off screen (header in the title).
+                    let search = if app.search_stats.is_empty() {
+                        String::new()
+                    } else {
+                        match app.search_stats[i] {
+                            Some(s) => format!("{:>5} {:.2} │ ", s.visits, s.value),
+                            None => format!("{:>5} {:>4} │ ", 0, "-"),
+                        }
+                    };
+                    let fight = match e.fight {
+                        Some((win, hp)) => format!("{:>3.0}% {:>4.1}", win * 100.0, hp),
+                        None => format!("{:>4} {:>4}", "", ""),
+                    };
+                    format!("{}{}{:.2} {:>3.0}% │ {} │ {}",
+                            prefix, search, e.value, e.aux * 100.0, fight, action_str)
                 } else {
                     // (mean, log_var)
-                    let std = (b / 2.0).exp();
-                    format!("{}{} [{:.2} ± {:.2}]", prefix, action_str, a, std)
+                    let std = (e.aux / 2.0).exp();
+                    format!("{}{} [{:.2} ± {:.2}]", prefix, action_str, e.value, std)
                 }
             } else {
                 format!("{}{}", prefix, action_str)
@@ -260,8 +376,17 @@ fn draw(frame: &mut Frame, app: &App) {
         })
         .collect();
 
+    // Column header for the outcome-head labels.
+    let outcome = app.evaluator.as_ref().is_some_and(|e| e.value_head == "outcome");
+    let title = match (outcome, app.search_stats.is_empty()) {
+        (false, _) => "Actions".to_string(),
+        (true, true) => "Actions: net U, run win │ fight win, end HP".to_string(),
+        (true, false) => format!(
+            "Actions: search visits, U ({}×{}) │ net U, run win │ fight win, end HP",
+            app.search_config.iterations, app.search_config.num_roots),
+    };
     let actions_list =
-        List::new(items).block(Block::default().borders(Borders::ALL).title("Actions"));
+        List::new(items).block(Block::default().borders(Borders::ALL).title(title));
     frame.render_widget(actions_list, top[1]);
 
     // Bottom panel: log
@@ -442,19 +567,7 @@ fn build_status(state: &GameState, view_screen: usize) -> Vec<Line<'static>> {
             )));
         }
     } else {
-        // Non-combat: show deck/relics/potions
-        let deck: Vec<String> = state
-            .deck
-            .iter()
-            .map(|c| {
-                if c.upgraded {
-                    format!("{}+", c.id)
-                } else {
-                    c.id.clone()
-                }
-            })
-            .collect();
-
+        // Non-combat: show relics/potions (the deck is in the Cards pane)
         let relics: Vec<&str> = state.relics.iter().map(|r| r.id.as_str()).collect();
 
         let potions: Vec<String> = state
@@ -466,16 +579,52 @@ fn build_status(state: &GameState, view_screen: usize) -> Vec<Line<'static>> {
             })
             .collect();
 
-        lines.push(Line::from(format!(
-            "Deck ({}): {}",
-            deck.len(),
-            deck.join(", ")
-        )));
         lines.push(Line::from(format!("Relics: {}", relics.join(", "))));
         lines.push(Line::from(format!("Potions: [{}]", potions.join(", "))));
     }
 
     lines
+}
+
+/// The Cards pane: the deck, or the combat piles when a fight is on the stack.
+/// Piles are grouped and sorted, so the draw pile doesn't reveal its order.
+fn build_cards(state: &GameState) -> (String, Vec<Line<'static>>) {
+    let header = |name: &str, n: usize| {
+        Line::from(Span::styled(
+            format!("{} ({})", name, n),
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ))
+    };
+    if let Some(Screen::Combat { draw_pile, discard_pile, exhaust_pile, .. }) = find_combat(&state.screen) {
+        let mut lines = Vec::new();
+        for (name, pile) in [("Draw", draw_pile), ("Discard", discard_pile), ("Exhaust", exhaust_pile)] {
+            lines.push(header(name, pile.len()));
+            lines.push(Line::from(format_card_counts(pile)));
+        }
+        lines.push(header("Deck", state.deck.len()));
+        lines.push(Line::from(format_card_counts(&state.deck)));
+        ("Cards: piles (Draw sorted, not in order)".to_string(), lines)
+    } else {
+        let lines = vec![Line::from(format_card_counts(&state.deck))];
+        (format!("Cards: deck ({})", state.deck.len()), lines)
+    }
+}
+
+/// Cards grouped by name and upgrade, sorted: "3× BGStrike_R, BGBash+".
+fn format_card_counts(cards: &[sts_simulator::Card]) -> String {
+    if cards.is_empty() {
+        return "-".to_string();
+    }
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for c in cards {
+        let label = if c.upgraded { format!("{}+", c.name) } else { c.name.clone() };
+        *counts.entry(label).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(label, n)| if n > 1 { format!("{}× {}", n, label) } else { label })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn find_combat(stack: &[Screen]) -> Option<&Screen> {

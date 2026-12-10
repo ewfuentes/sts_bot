@@ -686,6 +686,7 @@ name = "sts_tui"
 version = "0.1.0"
 dependencies = [
  "crossterm",
+ "mcts",
  "pyo3",
  "pyo3-build-config",
  "ratatui",
