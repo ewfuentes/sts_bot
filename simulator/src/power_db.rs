@@ -47,6 +47,10 @@ pub struct PowerInfo {
     pub modifiers: &'static [PowerModifier],
 }
 
+/// In a triggered `ApplyPower`, an amount replaced by minus the triggering
+/// power's amount (as 0 is replaced by its amount; `i16::MIN` removes the power).
+const NEGATED_AMOUNT: i16 = i16::MIN + 1;
+
 static POWERS: &[PowerInfo] = &[
     PowerInfo {
         id: "FeelNoPain",
@@ -182,6 +186,21 @@ static POWERS: &[PowerInfo] = &[
         }],
         modifiers: &[],
     },
+    // Temporary Strength (Flex): at the end of the player's turn, lose the
+    // Strength gained, then remove this power (the base game's LoseStrengthPower,
+    // which the mod's GainTemporaryStrengthIfNotCappedAction applies).
+    PowerInfo {
+        id: "LoseStrength",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::PlayerEndOfTurn,
+            effects: &[
+                Effect::ApplyPower { target: crate::effects::EffectTarget::_Self, power_id: "Strength", amount: NEGATED_AMOUNT },
+                Effect::ApplyPower { target: crate::effects::EffectTarget::_Self, power_id: "LoseStrength", amount: i16::MIN },
+            ],
+            front_effects: &[],
+        }],
+        modifiers: &[],
+    },
     PowerInfo {
         id: "NoDrawPower",
         triggers: &[TriggeredEffect {
@@ -225,7 +244,7 @@ static POWERS: &[PowerInfo] = &[
         id: "BGSharpHide",
         triggers: &[TriggeredEffect {
             trigger: Trigger::PlayerOnPlay { card_type: crate::card_db::CardType::Attack },
-            effects: &[Effect::DamageFixed(0)],
+            effects: &[Effect::ThornsToPlayer(0)],
             front_effects: &[],
         }],
         modifiers: &[],
@@ -234,7 +253,7 @@ static POWERS: &[PowerInfo] = &[
         id: "BGAnger",
         triggers: &[TriggeredEffect {
             trigger: Trigger::PlayerOnPlay { card_type: crate::card_db::CardType::Skill },
-            effects: &[Effect::DamageFixed(0)],
+            effects: &[Effect::ThornsToPlayer(0)],
             front_effects: &[],
         }],
         modifiers: &[],
@@ -387,6 +406,7 @@ fn substitute_amount(effect: &Effect, power: &crate::types::Power) -> Effect {
         Effect::MonsterBlock(0) => Effect::MonsterBlock(amt as u16),
         Effect::Draw(0) => Effect::Draw(amt as u8),
         Effect::DamageFixedAll(0) => Effect::DamageFixedAll(amt as i16),
+        Effect::ThornsToPlayer(0) => Effect::ThornsToPlayer(amt as i16),
         Effect::DamageFixedTargetSelect { amount: 0, reason: crate::screen::TargetReason::Pending } => {
             Effect::DamageFixedTargetSelect {
                 amount: amt as i16,
@@ -395,6 +415,9 @@ fn substitute_amount(effect: &Effect, power: &crate::types::Power) -> Effect {
         }
         Effect::ApplyPower { target, power_id, amount: 0 } => Effect::ApplyPower {
             target: *target, power_id, amount: amt as i16,
+        },
+        Effect::ApplyPower { target, power_id, amount: NEGATED_AMOUNT } => Effect::ApplyPower {
+            target: *target, power_id, amount: -(amt as i16),
         },
         other => other.clone(),
     }
