@@ -55,6 +55,11 @@ pub struct GameState {
     /// be used both inside and outside combat.
     #[serde(skip)]
     pub effect_queue: std::collections::VecDeque<(Effect, ResolvedTarget)>,
+    /// `fight_progress()` of the fight the player died in, recorded at death
+    /// (the GameOver screen replaces the combat screen). 0 if the run ended
+    /// outside combat or hasn't ended.
+    #[serde(default)]
+    pub death_fight_progress: f32,
 }
 
 /// All the draw-from-top pools used in the Board Game mod.
@@ -315,6 +320,7 @@ impl GameState {
             actions: vec![],
             reward_pools: None,
             effect_queue: std::collections::VecDeque::new(),
+            death_fight_progress: 0.0,
         };
 
         state.reward_pools = Some(RewardPools::new(
@@ -441,6 +447,35 @@ impl GameState {
     pub fn current_screen(&self) -> &Screen {
         static COMPLETE: Screen = Screen::Complete;
         self.screen.last().unwrap_or(&COMPLETE)
+    }
+
+    /// Fraction of the current fight's enemy HP removed, in [0, 1]:
+    /// 1 − (enemy HP remaining) / (max HP of every monster in the fight).
+    /// - Killed and mid-fight summoned monsters count toward the total, so a
+    ///   split or summon lowers the fraction.
+    /// - Escaped monsters keep their HP as remaining: running away isn't damage.
+    /// - A monster waiting to split counts its pending summons as both total
+    ///   and remaining, so the value doesn't jump to 1 and back around a split.
+    /// 0 outside combat.
+    pub fn fight_progress(&self) -> f32 {
+        let Some(Screen::Combat { monsters, .. }) =
+            self.screen.iter().rev().find(|s| matches!(s, Screen::Combat { .. }))
+        else {
+            return 0.0;
+        };
+        let pending: u32 = monsters
+            .iter()
+            .filter(|m| m.state == MonsterState::DeadPendingSummon)
+            .map(|m| pending_summon_hp(&m.powers))
+            .sum();
+        let total: u32 = monsters.iter().map(|m| m.max_hp as u32).sum::<u32>() + pending;
+        if total == 0 {
+            return 0.0;
+        }
+        // Killed monsters are at 0 HP; escaped ones keep theirs.
+        let remaining: u32 =
+            monsters.iter().map(|m| m.hp.min(m.max_hp) as u32).sum::<u32>() + pending;
+        1.0 - remaining as f32 / total as f32
     }
 
     pub fn current_screen_mut(&mut self) -> &mut Screen {
@@ -1572,6 +1607,10 @@ impl GameState {
                 self.potions[slot] = None;
                 self.hp = 2;
             } else {
+                // execute_effect stops the drain as soon as the player hits 0 HP
+                // (clearing any queued CombatOver), so the combat screen is still
+                // here if the player died in combat.
+                self.death_fight_progress = self.fight_progress();
                 self.set_screen(Screen::GameOver { victory: false });
             }
         }
@@ -3242,6 +3281,21 @@ fn has_summon_on_death(powers: &[crate::types::Power]) -> bool {
             }))
             .unwrap_or(false)
     })
+}
+
+/// Total HP of the monsters these powers summon on death (e.g. BGSplit).
+fn pending_summon_hp(powers: &[crate::types::Power]) -> u32 {
+    powers
+        .iter()
+        .filter_map(|p| power_db::lookup(&p.id))
+        .flat_map(|info| info.triggers.iter())
+        .filter(|te| te.trigger == power_db::Trigger::MonsterOnDeath)
+        .flat_map(|te| te.effects.iter().chain(te.front_effects.iter()))
+        .map(|e| match e {
+            Effect::SpawnMonster { hp, .. } => *hp as u32,
+            _ => 0,
+        })
+        .sum()
 }
 
 fn apply_damage_to_monster(monster: &mut crate::types::Monster, damage: u16) -> DamageResult {
