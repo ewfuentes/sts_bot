@@ -60,6 +60,20 @@ pub struct GameState {
     /// outside combat or hasn't ended.
     #[serde(default)]
     pub death_fight_progress: f32,
+    /// Multiplier on the HP of boss-fight monsters, including ones summoned
+    /// mid-fight (Slime Boss's split). 1.0 is the real game; lower values make
+    /// the boss easier for curriculum training.
+    #[serde(default = "default_boss_hp_scale")]
+    pub boss_hp_scale: f32,
+}
+
+fn default_boss_hp_scale() -> f32 {
+    1.0
+}
+
+/// `hp` scaled by `scale`, rounded, and at least 1.
+pub fn scale_hp(hp: u16, scale: f32) -> u16 {
+    ((hp as f32 * scale).round() as u16).max(1)
 }
 
 /// All the draw-from-top pools used in the Board Game mod.
@@ -321,6 +335,7 @@ impl GameState {
             reward_pools: None,
             effect_queue: std::collections::VecDeque::new(),
             death_fight_progress: 0.0,
+            boss_hp_scale: 1.0,
         };
 
         state.reward_pools = Some(RewardPools::new(
@@ -458,15 +473,16 @@ impl GameState {
     ///   and remaining, so the value doesn't jump to 1 and back around a split.
     /// 0 outside combat.
     pub fn fight_progress(&self) -> f32 {
-        let Some(Screen::Combat { monsters, .. }) =
+        let Some(Screen::Combat { monsters, encounter, .. }) =
             self.screen.iter().rev().find(|s| matches!(s, Screen::Combat { .. }))
         else {
             return 0.0;
         };
+        let scale = self.hp_scale_for(encounter);
         let pending: u32 = monsters
             .iter()
             .filter(|m| m.state == MonsterState::DeadPendingSummon)
-            .map(|m| pending_summon_hp(&m.powers))
+            .map(|m| pending_summon_hp(&m.powers, scale))
             .sum();
         let total: u32 = monsters.iter().map(|m| m.max_hp as u32).sum::<u32>() + pending;
         if total == 0 {
@@ -476,6 +492,12 @@ impl GameState {
         let remaining: u32 =
             monsters.iter().map(|m| m.hp.min(m.max_hp) as u32).sum::<u32>() + pending;
         1.0 - remaining as f32 / total as f32
+    }
+
+    /// HP multiplier for monsters in the given encounter: `boss_hp_scale` in a
+    /// boss fight, 1 elsewhere.
+    pub fn hp_scale_for(&self, encounter: &str) -> f32 {
+        if encounter_db::is_boss(encounter) { self.boss_hp_scale } else { 1.0 }
     }
 
     pub fn current_screen_mut(&mut self) -> &mut Screen {
@@ -1071,6 +1093,7 @@ impl GameState {
                             )
                         });
                         let mut combat = Screen::new_combat(enc_id, node_seed);
+                        let hp_scale = self.hp_scale_for(enc_id);
                         // Populate monsters from encounter_db
                         if let Some(enc) = encounter_db::lookup(enc_id) {
                             if let Screen::Combat { monsters, rng, .. } = &mut combat {
@@ -1081,11 +1104,12 @@ impl GameState {
                                     } else {
                                         monster_db::MovePattern::default()
                                     };
+                                    let hp = scale_hp(em.hp, hp_scale);
                                     monsters.push(crate::types::Monster {
                                         id: em.id.to_string(),
                                         name: em.id.to_string(),
-                                        hp: em.hp,
-                                        max_hp: em.hp,
+                                        hp,
+                                        max_hp: hp,
                                         block: 0,
                                         intent: "UNKNOWN".to_string(),
                                         damage: None,
@@ -2404,6 +2428,10 @@ impl GameState {
                 // The spawned monster gets its per-instance pattern like an encounter monster.
                 let mut pattern = monster_db::MovePattern::default();
                 let mut roll = 1;
+                let hp = match self.screen.iter().rev().find(|s| matches!(s, Screen::Combat { .. })) {
+                    Some(Screen::Combat { encounter, .. }) => scale_hp(*hp, self.hp_scale_for(encounter)),
+                    _ => *hp,
+                };
                 if let Some(Screen::Combat { monsters, rng, die_roll, .. }) = find_combat_in(&mut self.screen) {
                     let alive = monsters.iter()
                         .filter(|m| m.id == *id && m.state == MonsterState::Alive)
@@ -2419,8 +2447,8 @@ impl GameState {
                 let mut monster = Monster {
                     id: id.to_string(),
                     name: id.to_string(),
-                    hp: *hp,
-                    max_hp: *hp,
+                    hp,
+                    max_hp: hp,
                     block: 0,
                     intent: "UNKNOWN".to_string(),
                     damage: None,
@@ -3283,8 +3311,9 @@ fn has_summon_on_death(powers: &[crate::types::Power]) -> bool {
     })
 }
 
-/// Total HP of the monsters these powers summon on death (e.g. BGSplit).
-fn pending_summon_hp(powers: &[crate::types::Power]) -> u32 {
+/// Total HP of the monsters these powers summon on death (e.g. BGSplit), each
+/// scaled by `scale` as `Effect::SpawnMonster` will scale it.
+fn pending_summon_hp(powers: &[crate::types::Power], scale: f32) -> u32 {
     powers
         .iter()
         .filter_map(|p| power_db::lookup(&p.id))
@@ -3292,7 +3321,7 @@ fn pending_summon_hp(powers: &[crate::types::Power]) -> u32 {
         .filter(|te| te.trigger == power_db::Trigger::MonsterOnDeath)
         .flat_map(|te| te.effects.iter().chain(te.front_effects.iter()))
         .map(|e| match e {
-            Effect::SpawnMonster { hp, .. } => *hp as u32,
+            Effect::SpawnMonster { hp, .. } => scale_hp(*hp, scale) as u32,
             _ => 0,
         })
         .sum()

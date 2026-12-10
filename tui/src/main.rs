@@ -24,8 +24,9 @@ struct App {
 }
 
 impl App {
-    fn new(model_path: Option<&str>, seed: u64) -> Self {
-        let state = make_initial_state(seed);
+    fn new(model_path: Option<&str>, seed: u64, boss_hp_scale: f32) -> Self {
+        let mut state = make_initial_state(seed);
+        state.boss_hp_scale = boss_hp_scale;
         let actions = state.available_actions();
         let view_screen = state.screen.len().saturating_sub(1);
 
@@ -38,7 +39,7 @@ impl App {
             state,
             actions,
             selected: 0,
-            log: vec![format!("Run started. Seed {}.", seed)],
+            log: vec![format!("Run started. Seed {}. Boss HP scale {}.", seed, boss_hp_scale)],
             view_screen,
             evaluator,
             action_values: vec![],
@@ -146,15 +147,28 @@ fn main() -> io::Result<()> {
     let seed: u64 = parse_arg(&args, "--seed")
         .and_then(|s| s.parse().ok())
         .unwrap_or(42);
+    // Multiplier on boss-fight monster HP, as in curriculum training (1.0 = real game).
+    let boss_hp_scale: f32 = match parse_arg(&args, "--boss-hp-scale") {
+        None => 1.0,
+        Some(s) => match s.parse() {
+            Ok(v) if v > 0.0 => v,
+            _ => {
+                eprintln!("--boss-hp-scale must be a positive number, got {s:?}");
+                std::process::exit(2);
+            }
+        },
+    };
 
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal, model_path.as_deref(), seed);
+    let result = run(&mut terminal, model_path.as_deref(), seed, boss_hp_scale);
     ratatui::restore();
     result
 }
 
-fn run(terminal: &mut DefaultTerminal, model_path: Option<&str>, seed: u64) -> io::Result<()> {
-    let mut app = App::new(model_path, seed);
+fn run(
+    terminal: &mut DefaultTerminal, model_path: Option<&str>, seed: u64, boss_hp_scale: f32,
+) -> io::Result<()> {
+    let mut app = App::new(model_path, seed, boss_hp_scale);
 
     loop {
         terminal.draw(|frame| draw(frame, &app))?;

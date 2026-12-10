@@ -150,6 +150,10 @@ static ACT1_BOSS: &[EncounterInfo] = &[
     },
 ];
 
+pub fn is_boss(id: &str) -> bool {
+    ACT1_BOSS.iter().any(|e| e.id == id)
+}
+
 pub fn lookup(id: &str) -> Option<&'static EncounterInfo> {
     ACT1_WEAK.iter()
         .chain(ACT1_STRONG.iter())

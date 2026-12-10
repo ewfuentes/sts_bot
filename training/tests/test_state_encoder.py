@@ -195,3 +195,72 @@ def test_split_by_game_keeps_games_whole():
     assert 0 < len(val_games) < 50
     # Targets stay aligned with their states.
     assert [states.index(s) for s in val_s] == val_t
+
+
+def test_subsample_keeps_states_aligned_with_targets():
+    import random
+    from training.train import subsample
+    states = list(range(1000))
+    targets = [s * 10 for s in states]
+    kept_s, kept_t = subsample(states, targets, 0.25, random.Random(0))
+    assert 150 < len(kept_s) < 350
+    assert kept_t == [s * 10 for s in kept_s]
+    assert subsample(states, targets, 1.0, random.Random(0)) == (states, targets)
+
+
+def test_boss_curriculum_steps_up_on_win_rate_and_caps_at_one():
+    from training.train import BossCurriculum
+    c = BossCurriculum(start=0.8, step=0.1, win_rate_threshold=0.3)
+    assert not c.update(0.29)
+    assert c.scale == 0.8
+    assert c.update(0.3)
+    assert c.scale == pytest.approx(0.9)
+    assert c.update(0.5)
+    assert c.scale == 1.0
+    assert not c.update(1.0)
+    assert c.scale == 1.0
+
+
+def test_boss_hp_scale_is_a_network_input():
+    # Two states that differ only in the curriculum's boss HP scale.
+    torch.manual_seed(0)
+    model = StateEncoder(StateEncoderConfig(
+        model_dim=32, num_heads=2, num_layers=1, value_head="outcome"))
+    model.eval()
+    with torch.no_grad():
+        out = model([make_combat_state(), make_combat_state(boss_hp_scale=0.2)])
+    assert not torch.allclose(out.outcome_logits[0], out.outcome_logits[1])
+
+
+def test_fourier_encoding_keeps_nearby_values_similar():
+    from training.model import fourier_encode
+    # Similarity to 10 falls off with distance (the old 1..1000 frequencies made
+    # 10 and 11 nearly orthogonal).
+    e = fourier_encode(torch.tensor([10.0, 11.0, 50.0, 300.0]), 32)
+    sims = [torch.nn.functional.cosine_similarity(e[0], e[i], dim=0).item() for i in range(1, 4)]
+    assert sims == sorted(sims, reverse=True)
+    assert sims[0] > 0.3
+
+
+@pytest.mark.parametrize("overrides", [
+    {"potions": [{"id": "BoardGame:BGFire Potion", "name": "Fire Potion"}, None]},
+    {"relics": [
+        {"id": "BoardGame:BurningBlood", "name": "Burning Blood", "counter": -1},
+        {"id": "BGAnchor", "name": "Anchor", "counter": -1},
+    ]},
+])
+def test_potions_and_relics_are_network_inputs(overrides):
+    torch.manual_seed(0)
+    model = StateEncoder(StateEncoderConfig(
+        model_dim=32, num_heads=2, num_layers=1, value_head="outcome"))
+    model.eval()
+    with torch.no_grad():
+        out = model([make_combat_state(), make_combat_state(**overrides)])
+    assert not torch.allclose(out.outcome_logits[0], out.outcome_logits[1])
+
+
+def test_every_pool_potion_and_relic_has_an_embedding():
+    import sts_simulator as sts
+    potions, relics = set(sts.all_potion_ids()), set(sts.all_relic_ids())
+    assert "BoardGame:BGFire Potion" in potions
+    assert {"BoardGame:BurningBlood", "BGAnchor", "BGBlood Vial", "BGBloodVial"} <= relics
