@@ -1571,6 +1571,20 @@ impl GameState {
         }
     }
 
+    /// Damage to the player that ignores Strength/Weak/Vulnerable (thorns):
+    /// reduces block first, then HP. No-op outside combat.
+    fn apply_fixed_damage_to_player(&mut self, dmg: u16) {
+        if let Some(Screen::Combat { player_block, .. }) = find_combat_in(&mut self.screen) {
+            if dmg <= *player_block {
+                *player_block -= dmg;
+            } else {
+                let remaining = dmg - *player_block;
+                *player_block = 0;
+                self.hp = self.hp.saturating_sub(remaining);
+            }
+        }
+    }
+
     /// Drain the effect queue.
     /// Executes effects until the queue is empty or one needs a sub-decision.
     fn drain_effect_queue(&mut self) {
@@ -1655,19 +1669,12 @@ impl GameState {
                         self.queue_monster_reactive_triggers(idx as u8, &result, DamageKind::NonAttack);
                     }
                     ResolvedTarget::Player | ResolvedTarget::NoTarget => {
-                        // Blockable damage to the player (e.g. BGAngerPower thorns)
-                        let dmg = *amount as u16;
-                        if let Some(Screen::Combat { player_block, .. }) = find_combat_in(&mut self.screen) {
-                            if dmg <= *player_block {
-                                *player_block -= dmg;
-                            } else {
-                                let remaining = dmg - *player_block;
-                                *player_block = 0;
-                                self.hp = self.hp.saturating_sub(remaining);
-                            }
-                        }
+                        self.apply_fixed_damage_to_player(*amount as u16);
                     }
                 }
+            }
+            Effect::ThornsToPlayer(amount) => {
+                self.apply_fixed_damage_to_player(*amount as u16);
             }
             Effect::DamageAll(amount) => {
                 let mut triggers: Vec<(u8, DamageResult)> = Vec::new();
