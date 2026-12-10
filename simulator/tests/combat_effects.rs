@@ -1245,6 +1245,28 @@ fn flex_gains_temporary_strength_and_exhausts() {
 }
 
 #[test]
+fn flex_strength_wears_off_at_end_of_turn() {
+    // Strength from elsewhere (2) stays; only Flex's +1 is lost.
+    let hand = vec![make_hand_card("BGFlex", 0, "SKILL")];
+    let monsters = vec![make_monster("BGJawWorm", "Jaw Worm", 8, 0, vec![])];
+    let powers = vec![Power { id: "Strength".to_string(), amount: 2 }];
+    let mut state = combat_state_with_monsters(hand, monsters, 3, 0, powers);
+
+    state.apply(&play_action("BGFlex", 0, "SKILL", 0, None));
+    state.apply(&Action::EndTurn);
+
+    if let Screen::Combat { player_powers, turn, .. } = state.current_screen() {
+        assert_eq!(*turn, 2, "should be the next player turn");
+        let strength = player_powers.iter().find(|p| p.id == "Strength").unwrap();
+        assert_eq!(strength.amount, 2);
+        assert!(player_powers.iter().all(|p| p.id != "LoseStrength"),
+            "LoseStrength should be removed once it fires");
+    } else {
+        panic!("Expected Combat screen");
+    }
+}
+
+#[test]
 fn flex_capped_at_max_strength() {
     let hand = vec![make_hand_card("BGFlex", 0, "SKILL")];
     let monsters = vec![make_monster("BGJawWorm", "Jaw Worm", 8, 0, vec![])];
@@ -5093,4 +5115,42 @@ fn death_stops_the_drain_before_a_queued_killing_blow() {
     assert!(matches!(state.current_screen(), Screen::GameOver { victory: false }),
         "screen: {:?}", state.current_screen());
     assert_eq!(loss_fight_progress(&state), 0.0);
+}
+
+#[test]
+fn sharp_hide_damages_player_on_attack() {
+    // BGTheGuardian: SharpHidePower(thornsDamage = 1) — 1 THORNS damage to the
+    // player for each Attack played.
+    let hand = vec![make_hand_card("BGStrike_R", 1, "ATTACK")];
+    let monsters = vec![make_monster("BGTheGuardian", "The Guardian", 40, 0,
+        vec![Power { id: "BGSharpHide".to_string(), amount: 1 }])];
+    let mut state = combat_state_with_monsters(hand, monsters, 3, 0, vec![]);
+
+    state.apply(&play_action("BGStrike_R", 1, "ATTACK", 0, Some(0)));
+
+    assert_eq!(state.hp, 9, "Sharp Hide should deal 1 damage to the player");
+    if let Screen::Combat { monsters, .. } = state.current_screen() {
+        assert_eq!(monsters[0].hp, 39, "Strike should deal 1 damage to the Guardian");
+    } else {
+        panic!("Expected Combat screen");
+    }
+}
+
+#[test]
+fn gremlin_nob_anger_damages_player_on_skill() {
+    // BGAngerPower: 1 THORNS damage to the player after each Skill is played.
+    let hand = vec![make_hand_card("BGDefend_R", 1, "SKILL")];
+    let monsters = vec![make_monster("BGGremlinNob", "Gremlin Nob", 14, 0,
+        vec![Power { id: "BGAnger".to_string(), amount: 1 }])];
+    let mut state = combat_state_with_monsters(hand, monsters, 3, 0, vec![]);
+
+    state.apply(&play_action("BGDefend_R", 1, "SKILL", 0, None));
+
+    // Defend's 1 block absorbs Anger's 1 thorns damage.
+    assert_eq!(state.hp, 10);
+    if let Screen::Combat { player_block, .. } = state.current_screen() {
+        assert_eq!(*player_block, 0, "Anger's thorns should consume Defend's block");
+    } else {
+        panic!("Expected Combat screen");
+    }
 }
