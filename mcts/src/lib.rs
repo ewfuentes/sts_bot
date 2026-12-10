@@ -68,9 +68,32 @@ pub struct MctsNode<S: GameState> {
     pub total_value: f64,
     /// Actions not yet expanded from this node.
     pub unexpanded_actions: Vec<S::Action>,
+    /// All legal actions, in `available_actions()` order.
+    pub actions: Vec<S::Action>,
+    /// Child index of each of `actions`, once expanded.
+    pub action_children: Vec<Option<usize>>,
+    /// Prior over `actions` (see `MctsTree::set_priors`). None until the node is
+    /// evaluated, or always when the tree doesn't use priors.
+    pub priors: Option<Vec<f64>>,
 }
 
 impl<S: GameState> MctsNode<S> {
+    fn new(state: S, action: Option<S::Action>, parent: Option<usize>) -> Self {
+        let actions = state.available_actions();
+        MctsNode {
+            state,
+            action,
+            parent,
+            children: Vec::new(),
+            visits: 0,
+            total_value: 0.0,
+            unexpanded_actions: actions.clone(),
+            action_children: vec![None; actions.len()],
+            actions,
+            priors: None,
+        }
+    }
+
     /// Mean backed-up value. Only meaningful when visits > 0.
     pub fn q(&self) -> f64 {
         self.total_value / (self.visits as f64)
@@ -117,22 +140,47 @@ pub struct MctsTree<S: GameState> {
     pub q_bounds: QBounds,
     /// Rescale Q with `q_bounds` during selection. On by default.
     pub normalize_q: bool,
+    /// Select with PUCT over each node's priors instead of UCB (see `with_priors`).
+    pub use_priors: bool,
+    /// PUCT: an unvisited action's Q is its parent's Q minus this (in normalized units).
+    pub fpu_reduction: f64,
 }
 
 impl<S: GameState> MctsTree<S> {
     /// Create a new tree with a root node for the given state.
     pub fn new(state: S) -> Self {
-        let available_actions = state.available_actions();
-        let root = MctsNode {
-            state,
-            action: None,
-            parent: None,
-            children: Vec::new(),
-            visits: 0,
-            total_value: 0.0,
-            unexpanded_actions: available_actions,
-        };
-        MctsTree { nodes: vec![root], q_bounds: QBounds::default(), normalize_q: true }
+        let root = MctsNode::new(state, None, None);
+        MctsTree {
+            nodes: vec![root],
+            q_bounds: QBounds::default(),
+            normalize_q: true,
+            use_priors: false,
+            fpu_reduction: 0.0,
+        }
+    }
+
+    /// Select with PUCT over priors (builder style). A node is a leaf until its
+    /// priors are set: the caller evaluates it, backprops the value, and calls
+    /// `set_priors`. Selection then scores every legal action, expanded or not,
+    ///
+    /// ```text
+    /// Q(a) + c · P(a) · √N / (1 + n(a))
+    /// ```
+    ///
+    /// with Q normalized as in UCB mode and an unvisited action's Q taken to be
+    /// its parent's Q minus `fpu_reduction`; a child is created only when its
+    /// action is selected.
+    pub fn with_priors(mut self, use_priors: bool, fpu_reduction: f64) -> Self {
+        self.use_priors = use_priors;
+        self.fpu_reduction = fpu_reduction;
+        self
+    }
+
+    /// Set a node's prior over its `actions` (same order and length).
+    pub fn set_priors(&mut self, node: usize, priors: Vec<f64>) {
+        assert_eq!(priors.len(), self.nodes[node].actions.len(),
+                   "priors must match the node's legal actions");
+        self.nodes[node].priors = Some(priors);
     }
 
     /// Turn Q normalization on or off (builder style).
@@ -163,21 +211,15 @@ impl<S: GameState> MctsTree<S> {
     pub fn add_child(&mut self, parent: usize, action: S::Action) -> usize {
         let mut child_state = self.nodes[parent].state.clone();
         child_state.apply(&action);
-        let available_actions = child_state.available_actions();
         // Remove from parent's unexpanded actions
         if let Some(pos) = self.nodes[parent].unexpanded_actions.iter().position(|a| a == &action) {
             self.nodes[parent].unexpanded_actions.remove(pos);
         }
         let child_idx = self.nodes.len();
-        self.nodes.push(MctsNode {
-            state: child_state,
-            action: Some(action),
-            parent: Some(parent),
-            children: Vec::new(),
-            visits: 0,
-            total_value: 0.0,
-            unexpanded_actions: available_actions,
-        });
+        if let Some(pos) = self.nodes[parent].actions.iter().position(|a| a == &action) {
+            self.nodes[parent].action_children[pos] = Some(child_idx);
+        }
+        self.nodes.push(MctsNode::new(child_state, Some(action), Some(parent)));
         self.nodes[parent].children.push(child_idx);
         child_idx
     }
@@ -230,8 +272,11 @@ impl<S: GameState> MctsTree<S> {
         }
     }
 
-    /// UCB tree descent. Returns (node_index, action_to_expand_or_None).
+    /// Tree descent. Returns (node_index, action_to_expand_or_None).
     fn select_leaf(&self, exploration_constant: f64) -> (usize, Option<S::Action>) {
+        if self.use_priors {
+            return self.select_leaf_puct(exploration_constant);
+        }
         let mut curr_idx = self.root();
         let mut curr_node = &self.nodes[curr_idx];
         while curr_node.unexpanded_actions.is_empty() && !curr_node.state.is_terminal() {
@@ -256,6 +301,41 @@ impl<S: GameState> MctsTree<S> {
             if curr_node.state.is_terminal() { None } else { curr_node.unexpanded_actions.first().cloned() })
     }
 
+    /// PUCT descent (see `with_priors`): stops at a terminal node, a node not yet
+    /// evaluated (no priors), or an unexpanded action.
+    fn select_leaf_puct(&self, exploration_constant: f64) -> (usize, Option<S::Action>) {
+        let mut curr_idx = self.root();
+        loop {
+            let node = &self.nodes[curr_idx];
+            let Some(priors) = &node.priors else { return (curr_idx, None) };
+            if node.state.is_terminal() {
+                return (curr_idx, None);
+            }
+            assert!(!node.actions.is_empty(),
+                    "select_leaf: non-terminal node has no actions. node_idx={curr_idx}, state={:?}", node.state);
+            let normalize = |q: f64| if self.normalize_q { self.q_bounds.normalize(q) } else { q };
+            let fpu = normalize(node.q()) - self.fpu_reduction;
+            let sqrt_n = (node.visits as f64).sqrt();
+            let mut best = 0;
+            let mut best_score = f64::NEG_INFINITY;
+            for (i, prior) in priors.iter().enumerate() {
+                let (q, n) = match node.action_children[i] {
+                    Some(c) if self.nodes[c].visits > 0 => (normalize(self.nodes[c].q()), self.nodes[c].visits),
+                    _ => (fpu, 0),
+                };
+                let score = q + exploration_constant * prior * sqrt_n / (1.0 + n as f64);
+                if score > best_score {
+                    best = i;
+                    best_score = score;
+                }
+            }
+            match node.action_children[best] {
+                Some(c) => curr_idx = c,
+                None => return (curr_idx, Some(node.actions[best].clone())),
+            }
+        }
+    }
+
     /// Advance the tree to the child matching the given action.
     /// Returns a new tree rooted at that child, preserving the subtree below it.
     /// Returns None if no child matches the action.
@@ -272,13 +352,11 @@ impl<S: GameState> MctsTree<S> {
         // Copy the new root (no parent)
         let old_root = &self.nodes[*child_idx];
         new_nodes.push(MctsNode {
-            state: old_root.state.clone(),
             action: None, // root has no action
             parent: None,
             children: Vec::new(),
-            visits: old_root.visits,
-            total_value: old_root.total_value,
-            unexpanded_actions: old_root.unexpanded_actions.clone(),
+            action_children: vec![None; old_root.actions.len()],
+            ..old_root.clone()
         });
 
         // Queue old children with new parent = 0
@@ -290,15 +368,16 @@ impl<S: GameState> MctsTree<S> {
             let old_node = &self.nodes[old_idx];
             let new_idx = new_nodes.len();
             new_nodes.push(MctsNode {
-                state: old_node.state.clone(),
-                action: old_node.action.clone(),
                 parent: Some(new_parent),
                 children: Vec::new(),
-                visits: old_node.visits,
-                total_value: old_node.total_value,
-                unexpanded_actions: old_node.unexpanded_actions.clone(),
+                action_children: vec![None; old_node.actions.len()],
+                ..old_node.clone()
             });
             new_nodes[new_parent].children.push(new_idx);
+            let parent_node = &mut new_nodes[new_parent];
+            if let Some(pos) = parent_node.actions.iter().position(|a| Some(a) == old_node.action.as_ref()) {
+                parent_node.action_children[pos] = Some(new_idx);
+            }
 
             for &old_child in &old_node.children {
                 queue.push_back((old_child, new_idx));
@@ -310,7 +389,13 @@ impl<S: GameState> MctsTree<S> {
         for node in new_nodes.iter().filter(|n| n.visits > 0) {
             q_bounds.update(node.q());
         }
-        Some(MctsTree { nodes: new_nodes, q_bounds, normalize_q: self.normalize_q })
+        Some(MctsTree {
+            nodes: new_nodes,
+            q_bounds,
+            normalize_q: self.normalize_q,
+            use_priors: self.use_priors,
+            fpu_reduction: self.fpu_reduction,
+        })
     }
 }
 
@@ -404,6 +489,105 @@ mod tests {
         let small = visits(&[0.460, 0.463, 0.467], true, 100);
         let large = visits(&[0.0, 3.0 / 7.0, 1.0], true, 100);
         assert_eq!(small, large);
+    }
+
+    /// Runs PUCT search: non-terminal leaves get value `leaf_value` and priors
+    /// from `prior_of(number of actions)`.
+    fn puct_search<S: GameState>(
+        state: S, iterations: u32, leaf_value: f64, prior_of: impl Fn(usize) -> Vec<f64>,
+    ) -> MctsTree<S> {
+        let mut tree = MctsTree::new(state).with_priors(true, 0.0);
+        for _ in 0..iterations {
+            let leaf = tree.select_and_expand(1.41);
+            if tree.nodes[leaf].state.is_terminal() {
+                let value = tree.nodes[leaf].state.terminal_value();
+                tree.backprop(leaf, value);
+            } else {
+                tree.backprop(leaf, leaf_value);
+                let priors = prior_of(tree.nodes[leaf].actions.len());
+                tree.set_priors(leaf, priors);
+            }
+        }
+        tree
+    }
+
+    fn sorted_visits(tree: &MctsTree<Bandit>) -> Vec<u32> {
+        let mut v = tree.root_action_visits();
+        v.sort();
+        let mut out = vec![0; tree.nodes[0].actions.len()];
+        for (a, n) in v {
+            out[a] = n;
+        }
+        out
+    }
+
+    #[test]
+    fn puct_follows_the_prior_when_values_tie() {
+        let bandit = Bandit { values: vec![0.5; 4], chosen: None };
+        let tree = puct_search(bandit, 50, 0.5, |n| {
+            let mut p = vec![0.1 / (n - 1) as f64; n];
+            p[2] = 0.9;
+            p
+        });
+        let v = sorted_visits(&tree);
+        assert!(v[2] > 40, "{v:?}");
+        // The root is evaluated by the first iteration; the rest go to children.
+        assert_eq!(v.iter().sum::<u32>(), 49);
+    }
+
+    #[test]
+    fn puct_values_overrule_a_wrong_prior() {
+        let bandit = Bandit { values: vec![0.0, 0.0, 1.0], chosen: None };
+        let tree = puct_search(bandit, 200, 0.5, |_| vec![0.8, 0.1, 0.1]);
+        let v = sorted_visits(&tree);
+        assert!(v[2] > v[0] + v[1], "{v:?}");
+    }
+
+    /// A game of `depth` moves with `branching` choices each, ending at 0.5.
+    #[derive(Clone, Debug)]
+    struct Path {
+        moves: Vec<usize>,
+        branching: usize,
+        depth: usize,
+    }
+
+    impl GameState for Path {
+        type Action = usize;
+        fn available_actions(&self) -> Vec<usize> {
+            if self.moves.len() < self.depth { (0..self.branching).collect() } else { vec![] }
+        }
+        fn apply(&mut self, action: &usize) {
+            self.moves.push(*action);
+        }
+        fn is_terminal(&self) -> bool {
+            self.moves.len() == self.depth
+        }
+        fn terminal_value(&self) -> f64 {
+            0.5
+        }
+    }
+
+    #[test]
+    fn puct_expands_lazily_so_a_confident_prior_searches_deep() {
+        let path = Path { moves: vec![], branching: 8, depth: 6 };
+        let max_depth = |tree: &MctsTree<Path>| tree.nodes.iter().map(|n| n.state.moves.len()).max().unwrap();
+
+        // UCB expands all 8 moves of a node before going below it.
+        let mut ucb = MctsTree::new(path.clone());
+        for _ in 0..60 {
+            let leaf = ucb.select_and_expand(1.41);
+            ucb.backprop(leaf, 0.5);
+        }
+        assert!(max_depth(&ucb) <= 2, "UCB depth {}", max_depth(&ucb));
+
+        // A prior that strongly prefers move 0 follows it to the end.
+        let puct = puct_search(path, 60, 0.5, |n| {
+            let mut p = vec![0.02 / (n - 1) as f64; n];
+            p[0] = 0.98;
+            p
+        });
+        assert_eq!(max_depth(&puct), 6);
+        assert!(puct.nodes.len() < 60);
     }
 
     #[test]

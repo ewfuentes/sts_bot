@@ -41,6 +41,9 @@ class StateEncoderConfig(msgspec.Struct):
     # "outcome": classification over outcome classes plus an auxiliary HP head.
     # Defaults to "gaussian" so checkpoints saved before this field existed still load.
     value_head: str = "gaussian"
+    # Policy head over legal actions (prior for the search). Defaults to False
+    # so checkpoints saved before this field existed still load.
+    policy_head: bool = False
 
 
 VALUE_HEADS = ("gaussian", "outcome")
@@ -75,6 +78,9 @@ NUM_OUTCOMES = MAX_FLOOR + 2
 
 # Auxiliary HP head: classification over HP at the end of the current floor.
 HP_CLASSES = 32
+
+# Action object types in TokenData.action_features (ACTION_OBJ_* in py.rs).
+ACTION_OBJ_CARD, ACTION_OBJ_POTION, ACTION_OBJ_RELIC, ACTION_OBJ_MAP, ACTION_OBJ_LABEL = 1, 2, 3, 4, 5
 
 # Readout tokens: the run heads read RUN_READOUT, the combat heads COMBAT_READOUT.
 RUN_READOUT, COMBAT_READOUT = 0, 1
@@ -125,6 +131,9 @@ class ModelOutput(NamedTuple):
     # Set when value_head == "gaussian".
     mean: torch.Tensor | None = None  # (batch,)
     log_var: torch.Tensor | None = None  # (batch,)
+    # Set when policy_head: one logit per legal action, in available_actions()
+    # order, -inf at padding. (batch, max_actions)
+    policy_logits: torch.Tensor | None = None
 
     def value(self, progress_weight: float) -> torch.Tensor:
         """Scalar value used by the search, on the same scale as the Rust terminal values."""
@@ -214,6 +223,18 @@ class StateEncoder(nn.Module):
 
         # 4 intent types: UNKNOWN=0, ATTACK=1, ATTACK_BUFF=2, BUFF=3
         self.intent_embedding = nn.Embedding(4, self.model_dim)
+
+        # Policy head (see _policy_logits). Actions on a screen of options (rewards,
+        # map, events, sub-screen picks, End Turn) are tokens in the sequence;
+        # playing a card or using/discarding a potion points at that card's or
+        # potion's token instead.
+        self.has_policy_head = config.policy_head
+        if config.policy_head:
+            num_kinds, num_labels, num_map_kinds = sts.action_vocab_sizes()
+            self.action_kind_embedding = nn.Embedding(num_kinds, self.model_dim)
+            self.action_label_embedding = nn.Embedding(num_labels, self.model_dim)
+            self.action_map_embedding = nn.Embedding(num_map_kinds, self.model_dim)
+            self.policy_head = mlp_head(1)
 
     @property
     def device(self) -> torch.device:
@@ -395,84 +416,119 @@ class StateEncoder(nn.Module):
         mask = _padding_mask(td.monster_power_counts, int(max_mp), dev)
         return tokens, mask
 
-    def featurize_game_state(self, states: list[sts.GameState]) -> tuple[torch.Tensor, torch.Tensor]:
+    def featurize_game_state(
+        self, states: list[sts.GameState],
+    ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None, dict[str, int]]:
         """Extract token features from a batch of game states.
 
-        Returns (tokens, mask) where tokens is (batch, seq_len, model_dim)
-        and mask is (batch, seq_len) with True for padding positions.
+        Returns (tokens, mask, actions, offsets): tokens is (batch, seq_len,
+        model_dim), mask is (batch, seq_len) with True for padding positions,
+        actions is (features, padding) from _action_tensors (None without a
+        policy head), and offsets maps segment names ("potion", "piles",
+        "monsters", "actions") to where that segment starts in the sequence, for
+        segments present.
         """
         td = sts.extract_token_data(states, list(self.idx_from_card_id.keys()),
                                     list(self.idx_from_monster_id.keys()),
                                     list(self.idx_from_power_id.keys()),
                                     list(self.idx_from_potion_id.keys()),
-                                    list(self.idx_from_relic_id.keys()))
+                                    list(self.idx_from_relic_id.keys()),
+                                    with_actions=self.has_policy_head)
         batch = len(states)
         all_tokens = []
         all_masks = []
+        offsets = {}
+        seq_len = 0
 
-        # Player scalars
-        tokens, mask = self._featurize_player_scalars(td, batch)
-        all_tokens.append(tokens)
-        all_masks.append(mask)
-
-        # Deck cards
-        result = self._featurize_deck(td, batch)
-        if result is not None:
+        def add(name: str, result) -> None:
+            nonlocal seq_len
+            if result is None:
+                return
+            offsets[name] = seq_len
+            seq_len += result[0].shape[1]
             all_tokens.append(result[0])
             all_masks.append(result[1])
 
-        # Potions and relics
-        for ids, lengths, token_type in [
-            (td.potion_indices, td.potion_lengths, "potion"),
-            (td.relic_indices, td.relic_lengths, "relic"),
-        ]:
-            result = self._featurize_id_set(ids, lengths, token_type)
-            if result is not None:
-                all_tokens.append(result[0])
-                all_masks.append(result[1])
-
-        # Combat scalars
-        tokens, mask = self._featurize_combat_scalars(td, batch)
-        all_tokens.append(tokens)
-        all_masks.append(mask)
-
-        # Card piles
-        result = self._featurize_card_piles(td, batch)
-        if result is not None:
-            all_tokens.append(result[0])
-            all_masks.append(result[1])
-
-        # Monsters (ID + scalars)
-        result = self._featurize_monsters(td, batch)
-        if result is not None:
-            all_tokens.append(result[0])
-            all_masks.append(result[1])
-
-        # Monster intents
-        result = self._featurize_monster_intents(td, batch)
-        if result is not None:
-            all_tokens.append(result[0])
-            all_masks.append(result[1])
-
-        # Player powers
-        result = self._featurize_player_powers(td, batch)
-        if result is not None:
-            all_tokens.append(result[0])
-            all_masks.append(result[1])
-
-        # Monster powers
-        result = self._featurize_monster_powers(td, batch)
-        if result is not None:
-            all_tokens.append(result[0])
-            all_masks.append(result[1])
+        add("player", self._featurize_player_scalars(td, batch))
+        add("deck", self._featurize_deck(td, batch))
+        add("potion", self._featurize_id_set(td.potion_indices, td.potion_lengths, "potion"))
+        add("relic", self._featurize_id_set(td.relic_indices, td.relic_lengths, "relic"))
+        add("combat", self._featurize_combat_scalars(td, batch))
+        add("piles", self._featurize_card_piles(td, batch))  # hand cards first
+        add("monsters", self._featurize_monsters(td, batch))
+        add("intents", self._featurize_monster_intents(td, batch))
+        add("player_powers", self._featurize_player_powers(td, batch))
+        add("monster_powers", self._featurize_monster_powers(td, batch))
+        actions = None
+        if self.has_policy_head:
+            actions = self._action_tensors(td)
+            add("actions", self._featurize_actions(*actions))
 
         tokens = torch.cat(all_tokens, dim=1)
         mask = torch.cat(all_masks, dim=1)
-        return tokens, mask
+        return tokens, mask, actions, offsets
+
+    def _action_tensors(self, td: sts.TokenData) -> tuple[torch.Tensor, torch.Tensor]:
+        """(features (batch, max_actions, 6) long, padding mask (batch, max_actions))."""
+        dev = self.device
+        max_a = max(td.action_counts) if td.action_counts else 0
+        feats = torch.tensor(td.action_features, dtype=torch.long).reshape(
+            len(td.action_counts), max_a, 6).to(dev)
+        return feats, _padding_mask(td.action_counts, max_a, dev)
+
+    def _featurize_actions(
+        self, feats: torch.Tensor, padding: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """One token per legal action, or None if no state has one. Actions that
+        point at a hand card or potion are masked out: their token already exists."""
+        if feats.shape[1] == 0:
+            return None
+        kind, obj_type, obj_idx, hand_ptr, potion_ptr = feats.unbind(-1)[:5]
+        tokens = _embed(self.action_kind_embedding, kind)
+        for obj, table in [
+            (ACTION_OBJ_CARD, self.card_id_embedding),
+            (ACTION_OBJ_POTION, self.id_embeddings["potion"]),
+            (ACTION_OBJ_RELIC, self.id_embeddings["relic"]),
+            (ACTION_OBJ_MAP, self.action_map_embedding),
+            (ACTION_OBJ_LABEL, self.action_label_embedding),
+        ]:
+            is_obj = (obj_type == obj).unsqueeze(-1)
+            idx = torch.where(obj_type == obj, obj_idx, 0)
+            tokens = tokens + is_obj * _embed(table, idx)
+        is_pointer = (hand_ptr > 0) | (potion_ptr > 0)
+        return tokens, padding | is_pointer
+
+    def _policy_logits(
+        self, encoded: torch.Tensor, actions: tuple[torch.Tensor, torch.Tensor], offsets: dict[str, int],
+    ) -> torch.Tensor:
+        """(batch, max_actions) logits, -inf at padding. An option action is read
+        from its own token's output; a pointer action from its action-kind
+        embedding plus the combat readout. Either way, the outputs of the hand
+        card, potion, and target monster it refers to are added."""
+        feats, padding = actions
+        if feats.shape[1] == 0:
+            return torch.zeros(feats.shape[:2], device=encoded.device)
+        kind, _, _, hand_ptr, potion_ptr, target_ptr = feats.unbind(-1)
+        is_pointer = (hand_ptr > 0) | (potion_ptr > 0)
+
+        def gather(ptr: torch.Tensor, segment: str, stride: int) -> torch.Tensor | int:
+            if segment not in offsets:
+                return 0
+            pos = NUM_READOUTS + offsets[segment] + (ptr - 1).clamp(min=0) * stride
+            out = encoded.gather(1, pos.unsqueeze(-1).expand(-1, -1, encoded.shape[-1]))
+            return out * (ptr > 0).unsqueeze(-1)
+
+        own = gather(torch.ones_like(kind).cumsum(1), "actions", 1)
+        pointer_base = (_embed(self.action_kind_embedding, kind)
+                        + encoded[:, COMBAT_READOUT].unsqueeze(1))
+        h = torch.where(is_pointer.unsqueeze(-1), pointer_base, own)
+        h = (h + gather(hand_ptr, "piles", 1) + gather(potion_ptr, "potion", 1)
+             + gather(target_ptr, "monsters", 1 + len(self.monster_scalar_fields)))
+        return self.policy_head(h).squeeze(-1).masked_fill(padding, float("-inf"))
 
     def forward(self, states: list[sts.GameState]) -> ModelOutput:
         """Returns the head outputs for this model's value_head type (see ModelOutput)."""
-        features, mask = self.featurize_game_state(states)
+        features, mask, actions, offsets = self.featurize_game_state(states)
         batch = features.shape[0]
 
         readouts = self.readout_tokens.unsqueeze(0).expand(batch, -1, -1)
@@ -482,14 +538,16 @@ class StateEncoder(nn.Module):
         encoded = self.encoder(features, src_key_padding_mask=mask, is_causal=False)
         run = encoded[:, RUN_READOUT]
         combat = encoded[:, COMBAT_READOUT]
+        policy_logits = self._policy_logits(encoded, actions, offsets) if self.has_policy_head else None
 
         if self.value_head_type == "gaussian":
             out = self.value_head(run)  # (batch, 2)
-            return ModelOutput(mean=out[:, 0], log_var=out[:, 1])
+            return ModelOutput(mean=out[:, 0], log_var=out[:, 1], policy_logits=policy_logits)
         return ModelOutput(
             outcome_logits=self.outcome_head(run),
             fight_progress_logits=self.fight_progress_head(run),
             hp_logits=self.hp_head(run),
             combat_win_logits=self.combat_win_head(combat).squeeze(-1),
             combat_hp_logits=self.combat_hp_head(combat),
+            policy_logits=policy_logits,
         )

@@ -38,10 +38,18 @@ class LeafEvaluator:
     @torch.no_grad()
     def __call__(self, states: list) -> torch.Tensor:
         """(batch,) leaf values."""
+        return self.evaluate(states)[0]
+
+    @torch.no_grad()
+    def evaluate(self, states: list) -> tuple[torch.Tensor, list[list[float]] | None]:
+        """(batch,) leaf values, and each state's prior over its legal actions (in
+        available_actions() order) if the model has a policy head, from one forward pass."""
         out = self.model(states)
+        priors = policy_priors(out.policy_logits) if out.policy_logits is not None else None
         if not self.combine_combat or out.combat_hp_logits is None:
-            return out.value(self.progress_weight)
-        return combined_values(out, states, self.post_combat_values(states), self.progress_weight)
+            return out.value(self.progress_weight), priors
+        values = combined_values(out, states, self.post_combat_values(states), self.progress_weight)
+        return values, priors
 
     @torch.no_grad()
     def post_combat_values(self, states: list) -> dict[int, torch.Tensor]:
@@ -73,6 +81,14 @@ class LeafEvaluator:
 
         for key, (lo, hi) in spans.items():
             self._post_combat_values[key] = values[lo:hi]
+
+
+def policy_priors(policy_logits: torch.Tensor) -> list[list[float]]:
+    """Softmax over each row's legal actions (its finite logits), as lists of
+    the legal actions' probabilities."""
+    counts = torch.isfinite(policy_logits).sum(-1).tolist()
+    probs = policy_logits.softmax(-1).cpu().tolist() if policy_logits.shape[1] else [[]] * len(counts)
+    return [row[:n] for row, n in zip(probs, counts)]
 
 
 def combined_values(
