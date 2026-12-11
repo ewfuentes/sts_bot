@@ -60,3 +60,52 @@ fn tempt_fate_transforms_two_chosen_cards_then_adds_a_curse() {
     assert_eq!(curses(&state), curses_before + 1);
     assert!(!matches!(state.current_screen(), Screen::Grid { .. } | Screen::ChoiceSelect { .. }));
 }
+
+/// Wheel of Change: spin with the given roll seed, starting from 4 HP.
+fn spin_wheel(seed: u64) -> (GameState, GameState) {
+    let mut state = GameState::new_ironclad_game(1);
+    state.hp = 4;
+    let info = sts_simulator::event_db::lookup("BGWheel of Change").unwrap();
+    let choices = info
+        .options
+        .iter()
+        .map(|o| {
+            let effects = o.effects.iter().map(|e| match e {
+                sts_simulator::effects::Effect::EventDieRoll { outcomes, .. } =>
+                    sts_simulator::effects::Effect::EventDieRoll { seed, outcomes },
+                other => other.clone(),
+            }).collect();
+            (o.label.to_string(), effects)
+        })
+        .collect();
+    state.push_screen(Screen::ChoiceSelect { choices, target_index: None });
+    let before = state.clone();
+    pick(&mut state, "Spin the Wheel");
+    (before, state)
+}
+
+#[test]
+fn wheel_of_change_gives_each_of_its_six_prizes() {
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in 0..200 {
+        let (before, after) = spin_wheel(seed);
+        let curses = |s: &GameState| s.deck.iter().filter(|c| c.card_type == "CURSE").count();
+        let prize = if after.gold == before.gold + 4 {
+            "gold"
+        } else if after.relics.len() == before.relics.len() + 1 {
+            "relic"
+        } else if after.hp == after.max_hp {
+            "full heal"
+        } else if curses(&after) == curses(&before) + 1 {
+            "curse"
+        } else if matches!(after.current_screen(), Screen::Grid { purpose, .. } if purpose == "purge") {
+            "remove a card"
+        } else if after.hp == before.hp - 2 {
+            "lose 2 HP"
+        } else {
+            panic!("seed {seed}: no prize; screen {:?}", after.current_screen());
+        };
+        seen.insert(prize);
+    }
+    assert_eq!(seen.len(), 6, "prizes seen: {seen:?}");
+}

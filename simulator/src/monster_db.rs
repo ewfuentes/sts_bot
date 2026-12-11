@@ -704,8 +704,11 @@ pub fn next_move(pattern: MovePattern, die_roll: u8, turn: u16, current_state: u
             indices[((turn - 1) as usize) % indices.len()]
         }
         MovePattern::StateMachine { states, .. } => {
-            // Return the next state after the current one
-            if let Some(state) = states.get(current_state as usize) {
+            // Turn 1 opens in the starting state (the Guardian's Whirlwind,
+            // Lagavulin's Sleep); later turns advance to the next state.
+            if turn == 1 {
+                current_state
+            } else if let Some(state) = states.get(current_state as usize) {
                 state.next_state
             } else {
                 0

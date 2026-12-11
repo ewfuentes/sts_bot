@@ -5194,3 +5194,98 @@ fn gremlin_nob_anger_damages_player_on_skill() {
         panic!("Expected Combat screen");
     }
 }
+
+/// The Guardian's full cycle with its real move pattern: Whirlwind (2 damage,
+/// 5 block) → Fierce Bash, unless its block is broken first, which swaps the
+/// Fierce Bash for Close Up (Sharp Hide) → Roll Attack → Twin Slam (+1
+/// Strength, Sharp Hide removed) → Whirlwind again.
+#[test]
+fn guardian_cycles_through_both_modes() {
+    let info = sts_simulator::monster_db::lookup("BGTheGuardian").unwrap();
+    let mut guardian = make_monster("BGTheGuardian", "The Guardian", 40, 0, vec![]);
+    guardian.pattern = info.pattern;
+    let mut state = combat_state_with_monsters(vec![], vec![guardian], 3, 0, vec![make_power("Strength", 5)]);
+    state.hp = 100;
+    state.max_hp = 100;
+
+    let guardian = |s: &GameState| match s.current_screen() {
+        Screen::Combat { monsters, .. } => monsters[0].clone(),
+        other => panic!("expected combat, got {other:?}"),
+    };
+    let has_power = |s: &GameState, id: &str| guardian(s).powers.iter().any(|p| p.id == id);
+    let strike = |s: &mut GameState| {
+        if let Screen::Combat { hand, player_energy, .. } = s.current_screen_mut() {
+            *hand = vec![HandCard { card: make_card("BGStrike_R", 1, "ATTACK"), cost_override: None }];
+            *player_energy = 3;
+        }
+        s.apply(&play_action("BGStrike_R", 1, "ATTACK", 0, Some(0)));
+    };
+    let end_turn = |s: &mut GameState| {
+        if let Screen::Combat { hand, .. } = s.current_screen_mut() {
+            hand.clear();
+        }
+        s.apply(&Action::EndTurn);
+    };
+
+    // Whirlwind: 2 damage and 5 block; Fierce Bash is next.
+    assert_eq!(guardian(&state).move_index, 0);
+    end_turn(&mut state);
+    assert_eq!(state.hp, 98);
+    assert_eq!(guardian(&state).block, 5);
+    assert_eq!(guardian(&state).move_index, 1);
+
+    // Breaking the block (Strike + 5 Strength = 6) swaps Fierce Bash for Close Up.
+    strike(&mut state);
+    assert_eq!(guardian(&state).block, 0);
+    assert_eq!(guardian(&state).move_index, 2);
+    assert_eq!(guardian(&state).intent, "BUFF");
+
+    // Close Up: Sharp Hide; attacking now costs 1 HP.
+    end_turn(&mut state);
+    assert!(has_power(&state, "BGSharpHide"));
+    let hp = state.hp;
+    strike(&mut state);
+    assert_eq!(state.hp, hp - 1, "Sharp Hide should hit back for 1");
+
+    // Roll Attack: 2 damage.
+    let hp = state.hp;
+    end_turn(&mut state);
+    assert_eq!(state.hp, hp - 2);
+    assert_eq!(guardian(&state).move_index, 4);
+
+    // Twin Slam: 4 damage, +1 Strength, Sharp Hide removed, back to Whirlwind.
+    let hp = state.hp;
+    end_turn(&mut state);
+    assert_eq!(state.hp, hp - 4);
+    assert!(!has_power(&state, "BGSharpHide"));
+    assert!(guardian(&state).powers.iter().any(|p| p.id == "Strength" && p.amount == 1));
+    assert_eq!(guardian(&state).move_index, 0);
+
+    // Whirlwind (2 + 1 Strength), then, with the block left alone, Fierce Bash (6 + 1).
+    let hp = state.hp;
+    end_turn(&mut state);
+    assert_eq!(state.hp, hp - 3);
+    assert_eq!(guardian(&state).move_index, 1);
+    let hp = state.hp;
+    end_turn(&mut state);
+    assert_eq!(state.hp, hp - 7);
+    assert_eq!(guardian(&state).move_index, 0);
+}
+
+/// The name of the move a fight's first monster will make next.
+fn opening_move(encounter: &str) -> &'static str {
+    let state = sts_simulator::mcts_adapter::make_combat_state(1, encounter);
+    let Screen::Combat { monsters, .. } = state.current_screen() else { panic!("expected combat") };
+    let m = &monsters[0];
+    let info = sts_simulator::monster_db::lookup(&m.id).unwrap();
+    let idx = sts_simulator::monster_db::resolve_move_index(m.pattern, m.move_index);
+    info.moves[idx as usize].name
+}
+
+#[test]
+fn state_machine_monsters_open_with_their_first_move() {
+    // The Guardian opens with Whirlwind (2 damage, 5 block), not Fierce Bash.
+    assert_eq!(opening_move("BoardGame:TheGuardian"), "Whirlwind");
+    // Lagavulin starts asleep (Ascension 0).
+    assert_eq!(opening_move("BoardGame:Lagavulin"), "Sleep");
+}
