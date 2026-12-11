@@ -44,9 +44,24 @@ class StateEncoderConfig(msgspec.Struct):
     # Policy head over legal actions (prior for the search). Defaults to False
     # so checkpoints saved before this field existed still load.
     policy_head: bool = False
+    # Card vocabulary: card_id_embedding's row order. None means LEGACY_CARD_IDS,
+    # the vocabulary of checkpoints saved before it was recorded: they unpickle
+    # with this default, so it can't be the current vocabulary. New models
+    # should pass card_ids=sts.all_card_ids(), or new cards read as stand-ins.
+    card_ids: list[str] | None = None
 
 
 VALUE_HEADS = ("gaussian", "outcome")
+
+# Cards added to the simulator after a model's vocabulary was fixed, and the
+# card each reads as for a model that doesn't know it.
+CARD_STAND_INS = {
+    curse: "AscendersBane"
+    for curse in ["BGInjury", "BGClumsy", "BGParasite", "BGRegret", "BGWrithe",
+                  "BGDoubt", "BGPain", "BGShame", "BGDecay"]
+}
+# The card vocabulary before it was recorded in checkpoints.
+LEGACY_CARD_IDS = sorted(set(sts.all_card_ids()) - set(CARD_STAND_INS))
 
 
 def _device(embedding: nn.Embedding) -> torch.device:
@@ -202,8 +217,12 @@ class StateEncoder(nn.Module):
         self.idx_from_token_type = {x: i for i, x in enumerate(TOKEN_TYPES)}
         self.token_type_embedding = nn.Embedding(len(TOKEN_TYPES), self.model_dim)
 
-        self.idx_from_card_id = {x: i for i, x in enumerate(sts.all_card_ids())}
+        card_ids = config.card_ids if config.card_ids is not None else LEGACY_CARD_IDS
+        self.idx_from_card_id = {x: i for i, x in enumerate(card_ids)}
         self.card_id_embedding = nn.Embedding(len(self.idx_from_card_id), self.model_dim)
+        # Simulator cards this vocabulary lacks, read as a stand-in it has.
+        self.card_aliases = {card: stand_in for card, stand_in in CARD_STAND_INS.items()
+                             if card not in self.idx_from_card_id and stand_in in self.idx_from_card_id}
 
         self.idx_from_monster_id = {x: i for i, x in enumerate(sts.all_monster_ids())}
         self.monster_id_embedding = nn.Embedding(len(self.idx_from_monster_id), self.model_dim)
@@ -406,7 +425,8 @@ class StateEncoder(nn.Module):
                                     list(self.idx_from_power_id.keys()),
                                     list(self.idx_from_potion_id.keys()),
                                     list(self.idx_from_relic_id.keys()),
-                                    with_actions=self.has_policy_head)
+                                    with_actions=self.has_policy_head,
+                                    card_aliases=self.card_aliases)
         batch = len(states)
         all_tokens = []
         all_masks = []

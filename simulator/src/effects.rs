@@ -44,6 +44,8 @@ pub enum Effect {
     /// If the target monster is dead, gain Strength (capped).
     StrengthIfTargetDead(i16),
     Block(i16),
+    /// Player loses this much Block (Shame).
+    LoseBlock(u16),
     ApplyPower {
         target: EffectTarget,
         power_id: &'static str,

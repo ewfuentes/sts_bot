@@ -71,6 +71,14 @@ pub struct CardInfo {
     pub on_exhaust: Option<&'static [Effect]>,
     /// Effects triggered at end of turn while this card is in hand (e.g. Burn).
     pub on_end_of_turn_in_hand: Option<&'static [Effect]>,
+    /// Only trigger `on_end_of_turn_in_hand` if the hand (this card included)
+    /// holds at most this many cards at end of turn (Pain).
+    pub end_of_turn_max_hand: Option<u8>,
+    /// Stays in hand at end of turn instead of being discarded (Regret).
+    pub retain: bool,
+    /// Effects when this card is removed from the deck by
+    /// Effect::RemoveCardFromDeck (purge, transform, Bonfire): Parasite.
+    pub on_remove_from_deck: Option<&'static [Effect]>,
     // Upgrade overrides (None = same as base)
     pub upgraded_cost: Option<i8>,
     pub upgraded_effects: Option<&'static [Effect]>,
@@ -101,6 +109,9 @@ impl CardInfo {
             play_condition: None,
             on_exhaust: None,
             on_end_of_turn_in_hand: None,
+            end_of_turn_max_hand: None,
+            retain: false,
+            on_remove_from_deck: None,
             upgraded_cost: None,
             upgraded_effects: None,
             upgraded_exhaust: None,
@@ -136,6 +147,21 @@ impl CardInfo {
 
     const fn on_end_of_turn_in_hand(mut self, effects: &'static [Effect]) -> Self {
         self.on_end_of_turn_in_hand = Some(effects);
+        self
+    }
+
+    const fn end_of_turn_max_hand(mut self, max: u8) -> Self {
+        self.end_of_turn_max_hand = Some(max);
+        self
+    }
+
+    const fn retain(mut self) -> Self {
+        self.retain = true;
+        self
+    }
+
+    const fn on_remove_from_deck(mut self, effects: &'static [Effect]) -> Self {
+        self.on_remove_from_deck = Some(effects);
         self
     }
 
@@ -502,6 +528,31 @@ static CARD_DB: LazyLock<HashMap<&'static str, CardInfo>> = LazyLock::new(|| {
             .exhaust(),
         CardInfo::new("AscendersBane", -2, CardType::Curse, CardTarget::None, &[])
             .ethereal(),
+        // Board game curses (BGCurse/*.java). Cost -2 = unplayable.
+        CardInfo::new("BGInjury", -2, CardType::Curse, CardTarget::None, &[]),
+        CardInfo::new("BGClumsy", -2, CardType::Curse, CardTarget::None, &[])
+            .ethereal(),
+        CardInfo::new("BGRegret", -2, CardType::Curse, CardTarget::None, &[])
+            .retain(),
+        // Writhe: playable for 1, exhausts.
+        CardInfo::new("BGWrithe", 1, CardType::Curse, CardTarget::None, &[])
+            .exhaust(),
+        // End of turn in hand: take 1 damage (blockable).
+        CardInfo::new("BGDecay", -2, CardType::Curse, CardTarget::None, &[])
+            .on_end_of_turn_in_hand(&[DamageFixed(1)]),
+        // End of turn in hand: gain 1 Weak.
+        CardInfo::new("BGDoubt", -2, CardType::Curse, CardTarget::None, &[])
+            .on_end_of_turn_in_hand(&[ApplyPower { target: Player, power_id: "BGWeakened", amount: 1 }]),
+        // End of turn in hand: lose 1 Block.
+        CardInfo::new("BGShame", -2, CardType::Curse, CardTarget::None, &[])
+            .on_end_of_turn_in_hand(&[LoseBlock(1)]),
+        // End of turn: if 2 or fewer cards are in hand (Pain included), lose 1 HP.
+        CardInfo::new("BGPain", -2, CardType::Curse, CardTarget::None, &[])
+            .on_end_of_turn_in_hand(&[LoseHP(1)])
+            .end_of_turn_max_hand(2),
+        // Removing it from the deck costs 2 HP.
+        CardInfo::new("BGParasite", -2, CardType::Curse, CardTarget::None, &[])
+            .on_remove_from_deck(&[LoseHP(2)]),
     ];
 
     cards.into_iter().map(|c| (c.id, c)).collect()

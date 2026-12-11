@@ -1294,14 +1294,26 @@ impl GameState {
                 }) = self.screen.last_mut()
                 {
                     let hand_cards: Vec<HandCard> = hand.drain(..).collect();
+                    let hand_size = hand_cards.len();
+                    let mut retained = Vec::new();
                     for hc in hand_cards {
                         let info = card_db::lookup(&hc.card.id);
 
-                        // End-of-turn-in-hand effects (e.g. Burn deals damage)
+                        // End-of-turn-in-hand effects (e.g. Burn deals damage;
+                        // Pain only with a small hand)
                         if let Some(effects) = info.and_then(|i| i.on_end_of_turn_in_hand) {
-                            for effect in effects {
-                                self.effect_queue.push_back((effect.clone(), ResolvedTarget::Player));
+                            let max_hand = info.and_then(|i| i.end_of_turn_max_hand);
+                            if max_hand.is_none_or(|m| hand_size <= m as usize) {
+                                for effect in effects {
+                                    self.effect_queue.push_back((effect.clone(), ResolvedTarget::Player));
+                                }
                             }
+                        }
+
+                        if info.is_some_and(|i| i.retain) {
+                            // A cost set for this turn (Liquid Memories) ends with it.
+                            retained.push(HandCard { cost_override: None, ..hc });
+                            continue;
                         }
 
                         let is_ethereal = info
@@ -1313,6 +1325,8 @@ impl GameState {
                             discard_pile.push(hc.card);
                         }
                     }
+                    // Retained cards (Regret) stay in hand for the next turn.
+                    hand.extend(retained);
                 }
 
                 // Drain end-of-turn + exhaust effects (Metallicize, BGCombust,
@@ -1789,6 +1803,11 @@ impl GameState {
                     }
                 }
             }
+            Effect::LoseBlock(amount) => {
+                if let Some(Screen::Combat { player_block, .. }) = find_combat_in(&mut self.screen) {
+                    *player_block = player_block.saturating_sub(*amount);
+                }
+            }
             Effect::MonsterBlock(amount) => {
                 if let ResolvedTarget::Monster(idx) = target {
                     let idx = idx as usize;
@@ -1937,10 +1956,11 @@ impl GameState {
             Effect::GainRandomCurse => {
                 if let Some(pools) = &mut self.reward_pools {
                     if let Some(id) = pools.curse_deck.draw() {
+                        let cost = card_db::lookup(&id).map_or(-2, |info| info.cost);
                         let curse = Card {
                             id: id.clone(),
                             name: id,
-                            cost: -2,
+                            cost,
                             card_type: "CURSE".to_string(),
                             upgraded: false,
                         };
@@ -1966,6 +1986,11 @@ impl GameState {
             Effect::RemoveCardFromDeck(card) => {
                 if let Some(idx) = self.deck.iter().position(|c| c == card) {
                     self.deck.remove(idx);
+                    // The card's own reaction to leaving the deck (Parasite's HP loss)
+                    let on_remove = card_db::lookup(&card.id).and_then(|info| info.on_remove_from_deck);
+                    for effect in on_remove.unwrap_or(&[]).iter().rev() {
+                        self.effect_queue.push_front((effect.clone(), ResolvedTarget::Player));
+                    }
                 }
             }
             Effect::UpgradeDeckCard(card) => {

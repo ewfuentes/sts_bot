@@ -2,6 +2,7 @@
 
 import json
 import pytest
+import sts_simulator as sts
 import torch
 from sts_simulator import GameState
 from training.model import (
@@ -75,7 +76,8 @@ def _check_output(out):
 
 
 def _outcome_model() -> StateEncoder:
-    return StateEncoder(StateEncoderConfig(model_dim=32, num_heads=4, num_layers=2, value_head="outcome"))
+    return StateEncoder(StateEncoderConfig(model_dim=32, num_heads=4, num_layers=2, value_head="outcome",
+                                           card_ids=sts.all_card_ids()))
 
 
 def test_forward_combat():
@@ -328,7 +330,7 @@ def test_boss_hp_scale_is_a_network_input():
     # Two states that differ only in the curriculum's boss HP scale.
     torch.manual_seed(0)
     model = StateEncoder(StateEncoderConfig(
-        model_dim=32, num_heads=2, num_layers=1, value_head="outcome"))
+        model_dim=32, num_heads=2, num_layers=1, value_head="outcome", card_ids=sts.all_card_ids()))
     model.eval()
     with torch.no_grad():
         out = model([make_combat_state(), make_combat_state(boss_hp_scale=0.2)])
@@ -355,7 +357,7 @@ def test_fourier_encoding_keeps_nearby_values_similar():
 def test_potions_and_relics_are_network_inputs(overrides):
     torch.manual_seed(0)
     model = StateEncoder(StateEncoderConfig(
-        model_dim=32, num_heads=2, num_layers=1, value_head="outcome"))
+        model_dim=32, num_heads=2, num_layers=1, value_head="outcome", card_ids=sts.all_card_ids()))
     model.eval()
     with torch.no_grad():
         out = model([make_combat_state(), make_combat_state(**overrides)])
