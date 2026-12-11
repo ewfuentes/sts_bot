@@ -85,6 +85,10 @@ def main():
                         help="Search with PUCT over the policy head's priors (default: on if the "
                              "checkpoint has a policy head). No Dirichlet noise.")
     parser.add_argument("--fpu-reduction", type=float, default=0.1)
+    parser.add_argument("--dirichlet-epsilon", type=float, default=0.0,
+                        help="Root prior noise weight (self-play uses 0.25)")
+    parser.add_argument("--search-discount", type=float, default=1.0,
+                        help="Per-End-Turn discount on backed-up values (1: none)")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -111,6 +115,8 @@ def main():
             boss_hp_scale=args.boss_hp_scale,
             use_priors=use_priors,
             fpu_reduction=args.fpu_reduction,
+            dirichlet_epsilon=args.dirichlet_epsilon,
+            discount=args.search_discount,
         )
         t0 = time.time()
         results = play(worker, evaluator, iterations, args.num_games)

@@ -190,6 +190,8 @@ struct SearchOptions {
     /// Root priors are mixed with Dirichlet(alpha) noise: (1 - epsilon) P + epsilon noise.
     dirichlet_alpha: f64,
     dirichlet_epsilon: f64,
+    /// Per-turn discount on backed-up values (see mcts::MctsTree::with_discount).
+    discount: f64,
 }
 
 /// Tracks a pending leaf awaiting a neural network value.
@@ -214,6 +216,7 @@ impl GameSession {
                 MctsTree::new(det_state)
                     .with_q_normalization(search.normalize_q)
                     .with_priors(search.use_priors, search.fpu_reduction)
+                    .with_discount(search.discount)
             })
             .collect()
     }
@@ -265,17 +268,18 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
         return None;
     }
 
-    // Aggregate visit counts and total values across all roots
-    let mut aggregated: HashMap<String, (u32, f64, Action)> = HashMap::new();
+    // Aggregate visit counts and total values (discounted, undiscounted) across all roots
+    let mut aggregated: HashMap<String, (u32, f64, f64, Action)> = HashMap::new();
     for tree in &session.roots {
         let root = &tree.nodes[tree.root()];
         for &child in &root.children {
             let node = &tree.nodes[child];
             let Some(action) = &node.action else { continue };
             let key = format!("{:?}", action);
-            let entry = aggregated.entry(key).or_insert((0, 0.0, action.clone()));
+            let entry = aggregated.entry(key).or_insert((0, 0.0, 0.0, action.clone()));
             entry.0 += node.visits;
             entry.1 += node.total_value;
+            entry.2 += node.total_value_undiscounted;
         }
     }
 
@@ -285,10 +289,10 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
     // (HashMap iteration order isn't).
     let legal = session.base_state.inner.available_actions();
     let mean = |v: u32, total: f64| if v > 0 { total / v as f64 } else { f64::NEG_INFINITY };
-    let (visits, total_value, best_action) = legal
+    let (visits, _, total_value_undiscounted, best_action) = legal
         .iter()
         .filter_map(|a| aggregated.get(&format!("{:?}", a)))
-        .fold(None, |best: Option<&(u32, f64, Action)>, e| match best {
+        .fold(None, |best: Option<&(u32, f64, f64, Action)>, e| match best {
             Some(b) if e.0.cmp(&b.0).then(mean(e.0, e.1).total_cmp(&mean(b.0, b.1))).is_le() => Some(b),
             _ => Some(e),
         })
@@ -311,8 +315,9 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
         });
     let best_action = best_action.clone();
     let best_visits = *visits;
-    // With no visits (no search ran) there is no value to record.
-    let search_value = (best_visits > 0).then(|| total_value / best_visits as f64);
+    // With no visits (no search ran) there is no value to record. The target is
+    // undiscounted, like the network's other value targets.
+    let search_value = (best_visits > 0).then(|| total_value_undiscounted / best_visits as f64);
 
     // Root visits in available_actions order: the policy target.
     let visits: Vec<u32> = legal
@@ -458,8 +463,11 @@ impl MctsWorker {
     /// `fpu_reduction`; root priors get Dirichlet(`dirichlet_alpha`) noise with weight
     /// `dirichlet_epsilon` (0 for none, e.g. in evaluation).
     /// `boss_hp_scale` multiplies boss-fight monster HP (curriculum).
+    /// `discount` multiplies backed-up values once per End Turn between a node
+    /// and the leaf (1.0 = none), so the search prefers faster lines to equal
+    /// slower ones; recorded search values stay undiscounted.
     #[new]
-    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, boss_hp_scale=1.0, use_priors=false, fpu_reduction=0.1, dirichlet_alpha=0.3, dirichlet_epsilon=0.0))]
+    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, boss_hp_scale=1.0, use_priors=false, fpu_reduction=0.1, dirichlet_alpha=0.3, dirichlet_epsilon=0.0, discount=1.0))]
     fn new(
         num_games: usize,
         num_roots: usize,
@@ -476,6 +484,7 @@ impl MctsWorker {
         fpu_reduction: f64,
         dirichlet_alpha: f64,
         dirichlet_epsilon: f64,
+        discount: f64,
     ) -> PyResult<Self> {
         let initial_states = (0..num_games)
             .map(|i| {
@@ -493,7 +502,7 @@ impl MctsWorker {
         Self::from_initial_states(
             initial_states, num_roots, exploration_constant, seed, max_steps, value_head,
             progress_weight,
-            SearchOptions { normalize_q, use_priors, fpu_reduction, dirichlet_alpha, dirichlet_epsilon },
+            SearchOptions { normalize_q, use_priors, fpu_reduction, dirichlet_alpha, dirichlet_epsilon, discount },
         )
     }
 
@@ -502,7 +511,7 @@ impl MctsWorker {
     /// Game i uses seed `seed + i`, as in the regular constructor: pass a different base
     /// seed than the run the states came from, or the searches reuse its determinizations.
     #[staticmethod]
-    #[pyo3(signature = (states, num_roots, exploration_constant, seed, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, use_priors=false, fpu_reduction=0.1, dirichlet_alpha=0.3, dirichlet_epsilon=0.0))]
+    #[pyo3(signature = (states, num_roots, exploration_constant, seed, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, use_priors=false, fpu_reduction=0.1, dirichlet_alpha=0.3, dirichlet_epsilon=0.0, discount=1.0))]
     fn from_states(
         states: Vec<PyGameState>,
         num_roots: usize,
@@ -516,6 +525,7 @@ impl MctsWorker {
         fpu_reduction: f64,
         dirichlet_alpha: f64,
         dirichlet_epsilon: f64,
+        discount: f64,
     ) -> PyResult<Self> {
         if let Some(i) = states.iter().position(|s| StsState::new(s.inner.clone()).is_terminal()) {
             return Err(PyValueError::new_err(format!(
@@ -526,7 +536,7 @@ impl MctsWorker {
         Self::from_initial_states(
             initial_states, num_roots, exploration_constant, seed, max_steps, value_head,
             progress_weight,
-            SearchOptions { normalize_q, use_priors, fpu_reduction, dirichlet_alpha, dirichlet_epsilon },
+            SearchOptions { normalize_q, use_priors, fpu_reduction, dirichlet_alpha, dirichlet_epsilon, discount },
         )
     }
 
@@ -867,6 +877,41 @@ impl MctsWorker {
             dict.set_item("pv_leaves_combat", root_combat && !end_combat)?;
             dict.set_item("in_combat", root_combat)?;
             dict.set_item("floor", session.base_state.inner.floor)?;
+            out.push(dict);
+        }
+        Ok(out)
+    }
+
+    /// Diagnostic: each in-progress game's root search, from its first tree, in
+    /// game order. Call after the search for a move, before `step_games`. Returns
+    /// dicts with `game` (index), `state` (the root state) and `actions`: one dict
+    /// per legal action in `available_actions()` order, with `action` (JSON),
+    /// `prior` (None without priors), `visits`, `q` and `q_undiscounted` (mean
+    /// backed-up values, None if unvisited) and `ends_fight` (the action's child
+    /// is out of the root's fight; None if unexpanded).
+    fn root_stats<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let mut out = Vec::new();
+        for (game, session) in self.sessions.iter().enumerate().filter(|(_, s)| s.result.is_none()) {
+            let tree = &session.roots[0];
+            let root = &tree.nodes[tree.root()];
+            let mut actions = Vec::new();
+            for (i, action) in root.actions.iter().enumerate() {
+                let child = root.action_children[i].map(|c| &tree.nodes[c]);
+                let visited = child.filter(|c| c.visits > 0);
+                let d = PyDict::new(py);
+                d.set_item("action", serde_json::to_string(action)
+                    .map_err(|e| PyValueError::new_err(format!("Serialization error: {e}")))?)?;
+                d.set_item("prior", root.priors.as_ref().map(|p| p[i]))?;
+                d.set_item("visits", child.map_or(0, |c| c.visits))?;
+                d.set_item("q", visited.map(|c| c.q()))?;
+                d.set_item("q_undiscounted", visited.map(|c| c.total_value_undiscounted / c.visits as f64))?;
+                d.set_item("ends_fight", child.map(|c| c.state.inner.active_combat().is_none()))?;
+                actions.push(d);
+            }
+            let dict = PyDict::new(py);
+            dict.set_item("game", game)?;
+            dict.set_item("state", PyGameState { inner: root.state.inner.clone() })?;
+            dict.set_item("actions", actions)?;
             out.push(dict);
         }
         Ok(out)

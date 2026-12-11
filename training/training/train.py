@@ -427,6 +427,10 @@ def main():
                         help="PUCT: Dirichlet noise concentration for root priors in self-play")
     parser.add_argument("--dirichlet-epsilon", type=float, default=0.25,
                         help="PUCT: weight of the Dirichlet noise in root priors (0: none)")
+    parser.add_argument("--search-discount", type=float, default=1.0,
+                        help="Search: multiply backed-up values by this per End Turn, so equal "
+                             "outcomes reached sooner score higher (1: none). Training targets "
+                             "stay undiscounted")
     parser.add_argument("--combat-loss-weight", type=float, default=1.0,
                         help="Outcome head only: weight of the combat readout's won + end-HP losses")
     parser.add_argument("--combine-combat-value", action=argparse.BooleanOptionalAction, default=True,
@@ -506,6 +510,7 @@ def main():
             fpu_reduction=args.fpu_reduction,
             dirichlet_alpha=args.dirichlet_alpha,
             dirichlet_epsilon=args.dirichlet_epsilon,
+            discount=args.search_discount,
         )
         boss_hp_scale = curriculum.scale
 

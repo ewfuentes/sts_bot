@@ -94,6 +94,10 @@ impl mcts::GameState for StsState {
     fn terminal_value(&self) -> f64 {
         TerminalValue::Progress.of(&self.inner)
     }
+
+    fn ends_turn(action: &Action) -> bool {
+        matches!(action, Action::EndTurn)
+    }
 }
 
 /// How terminal (and rollout-truncated) states are scored by the search.
