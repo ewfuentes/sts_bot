@@ -2987,7 +2987,7 @@ impl GameState {
     }
 
     pub fn available_actions(&self) -> Vec<Action> {
-        let mut actions = match self.current_screen() {
+        let actions = match self.current_screen() {
             Screen::Neow { options } => neow_actions(options),
             Screen::Event { options, .. } => event_actions(options),
             Screen::Map { available_nodes, .. } => map_actions(available_nodes),
@@ -3054,6 +3054,7 @@ impl GameState {
             Screen::Treasure => vec![Action::OpenChest { choice_index: 0 }],
             _ => vec![],
         };
+        let mut actions = self.dedup_identical_cards(actions);
 
         // Potion use available during combat
         if matches!(self.current_screen(), Screen::Combat { .. }) {
@@ -3076,6 +3077,47 @@ impl GameState {
         }
 
         actions
+    }
+
+    /// Drops card actions that differ from an earlier one only in which copy of
+    /// an identical card they use: two Strikes in hand against two monsters give
+    /// two plays, not four. Identical means the same card (id, upgrade, cost)
+    /// and, for cards in hand, the same cost override; plays must also share a
+    /// target. Keeps the first copy. The only difference this ignores is the
+    /// order of the remaining cards in the hand, deck or pile.
+    fn dedup_identical_cards(&self, actions: Vec<Action>) -> Vec<Action> {
+        let hand: &[HandCard] = self.screen.iter().rev()
+            .find_map(|s| match s {
+                Screen::Combat { hand, .. } => Some(hand.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[]);
+        let hand_cost = |i: u8| hand.get(i as usize).and_then(|hc| hc.cost_override);
+        let hand_select: &[(u8, Card)] = match self.current_screen() {
+            Screen::HandSelect { cards, .. } => cards,
+            _ => &[],
+        };
+
+        let mut seen = std::collections::HashSet::new();
+        actions.into_iter().filter(|a| {
+            // (action kind, card, cost override, target)
+            let key = match a {
+                Action::PlayCard { card, hand_index, target_index, .. } =>
+                    (0, card.clone(), hand_cost(*hand_index), *target_index),
+                Action::PickHandCard { card, choice_index } => {
+                    let cost = hand_select.get(*choice_index as usize)
+                        .and_then(|(hand_idx, _)| hand_cost(*hand_idx));
+                    (1, card.clone(), cost, None)
+                }
+                Action::PickDiscard { card, .. } => (2, card.clone(), None, None),
+                Action::PickExhaust { card, .. } => (3, card.clone(), None, None),
+                Action::PickGridCard { card, .. } => (4, card.clone(), None, None),
+                Action::PickAutoPlay { card, .. } => (5, card.clone(), None, None),
+                Action::TakeCard { card, .. } => (6, card.clone(), None, None),
+                _ => return true,
+            };
+            seen.insert(key)
+        }).collect()
     }
 }
 
