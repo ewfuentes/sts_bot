@@ -47,7 +47,9 @@ pub fn make_combat_state(seed: u64, encounter_id: &str) -> StsGameState {
                     powers: vec![],
                     state: MonsterState::Alive,
                     move_index: em.move_index,
-                    pattern: crate::monster_db::MovePattern::default(),
+                    // The encounter's own move order; the default is filled in from
+                    // monster_db when the combat starts.
+                    pattern: em.pattern.unwrap_or_default(),
                 });
             }
         }

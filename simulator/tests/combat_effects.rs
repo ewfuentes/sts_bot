@@ -5289,3 +5289,93 @@ fn state_machine_monsters_open_with_their_first_move() {
     // Lagavulin starts asleep (Ascension 0).
     assert_eq!(opening_move("BoardGame:Lagavulin"), "Sleep");
 }
+
+/// (move name, damage, block) of each monster's intended move, and the turn's roll.
+fn die_roll_intents(state: &GameState) -> (u8, Vec<(&'static str, i16, i16)>) {
+    use sts_simulator::effects::Effect;
+    let Screen::Combat { monsters, die_roll, .. } = state.current_screen() else { panic!("expected combat") };
+    let intents = monsters.iter().map(|m| {
+        let info = sts_simulator::monster_db::lookup(&m.id).unwrap();
+        let mv = &info.moves[sts_simulator::monster_db::resolve_move_index(m.pattern, m.move_index) as usize];
+        let damage = mv.effects.iter().map(|e| if let Effect::Damage(d) = e { *d } else { 0 }).sum();
+        let block = mv.effects.iter().map(|e| if let Effect::MonsterBlock(b) = e { *b as i16 } else { 0 }).sum();
+        (mv.name, damage, block)
+    }).collect();
+    (die_roll.unwrap(), intents)
+}
+
+/// Check every monster's intent against `expected(roll)` on the first three turns of many
+/// fights, so each roll is seen both at the start of combat and after an End Turn.
+fn check_die_roll_intents(encounter: &str, expected: &[&[(&str, i16, i16); 6]], hp: &[u16]) {
+    let mut seen = [false; 6];
+    for seed in 0..300 {
+        let mut state = sts_simulator::mcts_adapter::make_combat_state(seed, encounter);
+        let Screen::Combat { monsters, .. } = state.current_screen() else { panic!() };
+        assert_eq!(monsters.iter().map(|m| m.max_hp).collect::<Vec<_>>(), hp, "{encounter} HP");
+        for _turn in 0..3 {
+            if !matches!(state.current_screen(), Screen::Combat { .. }) { break; }
+            let (roll, intents) = die_roll_intents(&state);
+            seen[roll as usize - 1] = true;
+            for (i, intent) in intents.iter().enumerate() {
+                let (name, damage, block) = expected[i][roll as usize - 1];
+                assert_eq!(*intent, (name, damage, block), "{encounter} monster {i}, roll {roll}");
+            }
+            state.hp = 99;
+            state.apply(&Action::EndTurn);
+        }
+    }
+    assert!(seen.iter().all(|&s| s), "{encounter}: not every roll came up");
+}
+
+#[test]
+fn die_roll_monsters_use_their_encounter_order() {
+    // Rolls 1-2, 3-4, 5-6 pick the behavior string's 1st, 2nd, 3rd letter (BoardGame.java).
+    let bellow = ("Bellow", 0, 2);
+    let (thrash, chomp) = (("Thrash", 2, 1), ("Chomp", 3, 0));
+    let (thrash_m, chomp_m) = (("Thrash", 3, 1), ("Chomp", 4, 0));
+    let by3 = |a, b, c| [a, a, b, b, c, c];
+    // Easy Jaw Worm "sda" (8 HP); Medium "DAs" (10 HP, Chomp 4, Thrash 3).
+    check_die_roll_intents("BoardGame:Jaw Worm (Easy)", &[&by3(bellow, thrash, chomp)], &[8]);
+    check_die_roll_intents("BoardGame:Jaw Worm (Medium)", &[&by3(thrash_m, chomp_m, bellow)], &[10]);
+
+    let (strengthen, bite, chomp_l) = (("Strengthen", 0, 0), ("Bite", 1, 0), ("Chomp", 2, 0));
+    // Red Louse "S21"; Hard: "S22" (4 HP) and "21S".
+    let two_louse = check_first_monster("BoardGame:2 Louse");
+    assert_eq!(two_louse.as_slice(), &by3(strengthen, chomp_l, bite)[..]);
+    let hard = intents_by_roll("BoardGame:3 Louse (Hard)");
+    assert_eq!(hard[0].as_slice(), &by3(strengthen, chomp_l, chomp_l)[..]);
+    assert_eq!(hard[2].as_slice(), &by3(chomp_l, bite, strengthen)[..]);
+
+    // Fungi Beasts "21S" and "2S1": Bite 2, Grow 1 (+1 Strength), Strengthen (+2).
+    let (fbite, grow, fstr) = (("Bite", 2, 0), ("Grow", 1, 0), ("Strengthen", 0, 0));
+    check_die_roll_intents("BoardGame:Fungi Beasts",
+        &[&by3(fbite, grow, fstr), &by3(fbite, fstr, grow)], &[5, 5]);
+
+    // Blue Slaver "W3D"; Red Slaver "DV3".
+    check_die_roll_intents("BoardGame:Blue Slaver",
+        &[&by3(("Rake", 2, 0), ("Sweep", 3, 0), ("Stab", 3, 0))], &[10]);
+    check_die_roll_intents("BoardGame:Red Slaver",
+        &[&by3(("Entangle", 2, 0), ("Scrape", 2, 0), ("Stab", 3, 0))], &[10]);
+
+    // Sentries "3D" (8 HP), "D3" and "2D" (7 HP): rolls 1-3 the 1st letter, 4-6 the 2nd.
+    let (daze, beam2, beam3) = (("Daze", 0, 0), ("Beam", 2, 0), ("Beam", 3, 0));
+    let by2 = |a, b| [a, a, a, b, b, b];
+    check_die_roll_intents("BoardGame:3 Sentries",
+        &[&by2(beam3, daze), &by2(daze, beam3), &by2(beam2, daze)], &[8, 7, 7]);
+}
+
+/// Each monster's intent for each roll (1-6), from the first turn of many fights.
+fn intents_by_roll(encounter: &str) -> Vec<Vec<(&'static str, i16, i16)>> {
+    let mut by_roll: Vec<Option<Vec<(&'static str, i16, i16)>>> = vec![None; 6];
+    for seed in 0..300 {
+        let state = sts_simulator::mcts_adapter::make_combat_state(seed, encounter);
+        let (roll, intents) = die_roll_intents(&state);
+        by_roll[roll as usize - 1] = Some(intents);
+    }
+    let by_roll: Vec<_> = by_roll.into_iter().map(|r| r.expect("every roll comes up")).collect();
+    (0..by_roll[0].len()).map(|i| by_roll.iter().map(|r| r[i]).collect()).collect()
+}
+
+fn check_first_monster(encounter: &str) -> Vec<(&'static str, i16, i16)> {
+    intents_by_roll(encounter).swap_remove(0)
+}

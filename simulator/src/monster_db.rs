@@ -54,20 +54,11 @@ pub enum MovePattern {
     DieRoll3Pool(&'static [[u8; 3]]),
 }
 
-/// The pattern a new monster instance gets from its monster_db pattern: die-roll move
-/// orders are shuffled per instance, and pool patterns draw one of their orders.
+/// The pattern a new monster instance gets from its monster_db pattern: pool patterns
+/// draw one of their orders. Fixed die-roll orders are kept as is, as in the mod, where
+/// each monster's behavior is set by its encounter (see `EncounterMonster::pattern`).
 pub fn instantiate_pattern(pattern: MovePattern, rng: &mut crate::rng::Rng) -> MovePattern {
-    match pattern {
-        MovePattern::DieRoll2(mut indices) => {
-            rng.shuffle(&mut indices);
-            MovePattern::DieRoll2(indices)
-        }
-        MovePattern::DieRoll3(mut indices) => {
-            rng.shuffle(&mut indices);
-            MovePattern::DieRoll3(indices)
-        }
-        other => draw_from_pool(other, rng),
-    }
+    draw_from_pool(pattern, rng)
 }
 
 /// Resolve a pool pattern to one of its move orders; other patterns are returned as is.
@@ -158,7 +149,7 @@ static MONSTERS: &[MonsterInfo] = &[
                 name: "Thrash",
                 effects: &[
                     Effect::Damage(2),
-                    Effect::MonsterBlock(2),
+                    Effect::MonsterBlock(1),
                 ],
             },
             // Move 2: Bellow (block + Strength)
@@ -169,8 +160,21 @@ static MONSTERS: &[MonsterInfo] = &[
                     Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 },
                 ],
             },
+            // Moves 3-4: the Medium Jaw Worm's stronger Chomp and Thrash
+            MonsterMove {
+                name: "Chomp",
+                effects: &[Effect::Damage(4)],
+            },
+            MonsterMove {
+                name: "Thrash",
+                effects: &[
+                    Effect::Damage(3),
+                    Effect::MonsterBlock(1),
+                ],
+            },
         ],
-        // Behavior "sda": rolls 1-2 → Bellow(2), 3-4 → Thrash(1), 5-6 → Chomp(0)
+        // The Easy Jaw Worm's behavior "sda": rolls 1-2 → Bellow, 3-4 → Thrash, 5-6 → Chomp.
+        // Encounters set each Jaw Worm's own order (encounter_db).
         pattern: MovePattern::DieRoll3([2, 1, 0]),
         starting_effects: &[],
     },
@@ -238,7 +242,8 @@ static MONSTERS: &[MonsterInfo] = &[
                 effects: &[Effect::Damage(2)],
             },
         ],
-        pattern: MovePattern::DieRoll3([0, 1, 2]),
+        // Behavior "S21" (Strengthen, Chomp, Bite); encounters set each Red Louse's order.
+        pattern: MovePattern::DieRoll3([1, 2, 0]),
         starting_effects: &[Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGCurlUp", amount: 2 }],
     },
     MonsterInfo {
@@ -279,6 +284,7 @@ static MONSTERS: &[MonsterInfo] = &[
                 effects: &[Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 2 }],
             },
         ],
+        // Behavior "21S" (Bite, Grow, Strengthen); encounters set each Fungi Beast's order.
         pattern: MovePattern::DieRoll3([0, 1, 2]),
         starting_effects: &[Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGSporeCloud", amount: 1 }],
     },
@@ -300,18 +306,26 @@ static MONSTERS: &[MonsterInfo] = &[
                 ],
             },
             MonsterMove {
-                name: "Stab",
+                name: "Sweep",
                 effects: &[Effect::Damage(3)],
             },
+            MonsterMove {
+                name: "Stab",
+                effects: &[
+                    Effect::Damage(3),
+                    Effect::AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 1 },
+                ],
+            },
         ],
-        pattern: MovePattern::DieRoll3([0, 1, 2]),
+        // Behavior "W3D": Rake, Sweep (3), Stab (3 + Dazed)
+        pattern: MovePattern::DieRoll3([0, 2, 3]),
         starting_effects: &[],
     },
     MonsterInfo {
         id: "BGRedSlaver",
         moves: &[
             MonsterMove {
-                name: "Stab",
+                name: "Entangle",
                 effects: &[
                     Effect::Damage(2),
                     Effect::AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 1 },
@@ -329,6 +343,7 @@ static MONSTERS: &[MonsterInfo] = &[
                 effects: &[Effect::Damage(3)],
             },
         ],
+        // Behavior "DV3": Entangle, Scrape, Stab
         pattern: MovePattern::DieRoll3([0, 1, 2]),
         starting_effects: &[],
     },
@@ -429,8 +444,13 @@ static MONSTERS: &[MonsterInfo] = &[
                 name: "Beam",
                 effects: &[Effect::Damage(2)],
             },
+            MonsterMove {
+                name: "Beam",
+                effects: &[Effect::Damage(3)],
+            },
         ],
-        pattern: MovePattern::DieRoll2([0, 1]),
+        // Each Sentry's order comes from its encounter (behaviors "3D", "D3", "2D").
+        pattern: MovePattern::DieRoll2([2, 0]),
         starting_effects: &[],
     },
     MonsterInfo {

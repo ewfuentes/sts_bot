@@ -1184,8 +1184,11 @@ impl GameState {
                         if let Some(enc) = encounter_db::lookup(enc_id) {
                             if let Screen::Combat { monsters, rng, .. } = &mut combat {
                                 for em in enc.monsters {
-                                    // Per-instance pattern: shuffled die-roll order or a pool draw
-                                    let pattern = if let Some(info) = monster_db::lookup(em.id) {
+                                    // The encounter's own move order, else the monster_db
+                                    // pattern (pools draw one of their orders)
+                                    let pattern = if let Some(pattern) = em.pattern {
+                                        pattern
+                                    } else if let Some(info) = monster_db::lookup(em.id) {
                                         monster_db::instantiate_pattern(info.pattern, rng)
                                     } else {
                                         monster_db::MovePattern::default()
@@ -2564,8 +2567,10 @@ impl GameState {
                 }
             }
             Effect::RollDie => {
-                if let Some(Screen::Combat { die_roll, rng, .. }) = find_combat_in(&mut self.screen) {
-                    *die_roll = Some(rng.roll_die(6));
+                if let Some(Screen::Combat { die_roll, rng, monsters, .. }) = find_combat_in(&mut self.screen) {
+                    let roll = rng.roll_die(6);
+                    *die_roll = Some(roll);
+                    set_die_roll_moves(monsters, roll);
                 }
                 let has_gamblers_brew = self.potions.iter().any(|p| {
                     p.as_ref().map_or(false, |p| p.id == "BoardGame:BGGamblersBrew")
@@ -2596,8 +2601,9 @@ impl GameState {
                 return EffectResult::Paused;
             }
             Effect::SetDieRoll(value) => {
-                if let Some(Screen::Combat { die_roll, .. }) = find_combat_in(&mut self.screen) {
+                if let Some(Screen::Combat { die_roll, monsters, .. }) = find_combat_in(&mut self.screen) {
                     *die_roll = Some(*value);
+                    set_die_roll_moves(monsters, *value);
                 }
                 // Consume the Gambler's Brew
                 if let Some(slot) = self.potions.iter().position(|p| {
@@ -3378,6 +3384,20 @@ fn queue_triggered(
     }
     for entry in triggered.front.into_iter().rev() {
         effect_queue.push_front(entry);
+    }
+}
+
+/// Die-controlled monsters take the move for the turn's roll, as soon as the die is rolled
+/// or changed (the mod's `TheDie.setMonsterMoves`).
+fn set_die_roll_moves(monsters: &mut [crate::types::Monster], roll: u8) {
+    for monster in monsters.iter_mut().filter(|m| m.state == MonsterState::Alive) {
+        if !matches!(monster.pattern, monster_db::MovePattern::DieRoll2(_) | monster_db::MovePattern::DieRoll3(_)) {
+            continue;
+        }
+        if let Some(info) = monster_db::lookup(&monster.id) {
+            monster.move_index = monster_db::next_move(monster.pattern, roll, 0, 0);
+            update_monster_display(monster, info, monster.move_index);
+        }
     }
 }
 
