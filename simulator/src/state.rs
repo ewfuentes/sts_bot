@@ -855,6 +855,9 @@ impl GameState {
                                 self.deck.remove(idx);
                             }
                             self.pop_screen();
+                            // Resume any effects queued behind this pick (e.g. an
+                            // event's second transform).
+                            self.drain_effect_queue();
                         }
                         "transform" => {
                             if let Some(idx) = self.deck.iter().position(|c| c == card) {
@@ -866,12 +869,18 @@ impl GameState {
                                 }
                             }
                             self.pop_screen();
+                            // Resume any effects queued behind this pick (e.g. an
+                            // event's second transform).
+                            self.drain_effect_queue();
                         }
                         "upgrade" => {
                             if let Some(c) = self.deck.iter_mut().find(|c| *c == card) {
                                 c.upgraded = true;
                             }
                             self.pop_screen();
+                            // Resume any effects queued behind this pick (e.g. an
+                            // event's second transform).
+                            self.drain_effect_queue();
                         }
                         "bonfire" => {
                             let card_type = card.card_type.clone();
@@ -1456,11 +1465,11 @@ impl GameState {
                             None => ResolvedTarget::NoTarget,
                         };
                         self.pop_screen();
-                        // Push chosen effects to the front of the queue
-                        if let Some(Screen::Combat { .. }) = find_combat_in(&mut self.screen) {
-                            for effect in effects.into_iter().rev() {
-                                self.effect_queue.push_front((effect, target));
-                            }
+                        // Push chosen effects to the front of the queue. The queue
+                        // lives on GameState, so this works outside combat too
+                        // (event options are ChoiceSelects).
+                        for effect in effects.into_iter().rev() {
+                            self.effect_queue.push_front((effect, target));
                         }
                         self.drain_effect_queue();
                     }
