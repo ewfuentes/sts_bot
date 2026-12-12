@@ -47,7 +47,7 @@ fn make_combat(_seed: u64, encounter_id: &str) -> GameState {
                     powers: vec![],
                     state: sts_simulator::MonsterState::Alive,
                     move_index: em.move_index,
-                    pattern: sts_simulator::monster_db::MovePattern::default(),
+                    pattern: em.pattern.unwrap_or_default(),
                 });
             }
         }

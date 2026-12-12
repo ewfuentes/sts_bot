@@ -5379,3 +5379,35 @@ fn intents_by_roll(encounter: &str) -> Vec<Vec<(&'static str, i16, i16)>> {
 fn check_first_monster(encounter: &str) -> Vec<(&'static str, i16, i16)> {
     intents_by_roll(encounter).swap_remove(0)
 }
+
+#[test]
+fn states_loaded_without_move_orders_get_their_encounters_orders() {
+    // Translator snapshots carry no move_order: each monster should get its own
+    // encounter's order for its slot, not the monster_db default.
+    fn strip_move_orders(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m) => { m.remove("move_order"); m.values_mut().for_each(strip_move_orders); }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(strip_move_orders),
+            _ => {}
+        }
+    }
+    for encounter in ["BoardGame:Jaw Worm (Medium)", "BoardGame:Fungi Beasts", "BoardGame:3 Sentries",
+                      "BoardGame:Blue Slaver", "BoardGame:Red Slaver"] {
+        let state = sts_simulator::mcts_adapter::make_combat_state(1, encounter);
+        let mut json = serde_json::to_value(&state).unwrap();
+        strip_move_orders(&mut json);
+        let loaded = GameState::from_json(&json.to_string()).unwrap();
+        let slots = sts_simulator::encounter_db::lookup(encounter).unwrap().monsters;
+        let (Screen::Combat { monsters: before, .. }, Screen::Combat { monsters: after, .. }) =
+            (state.current_screen(), loaded.current_screen()) else { panic!("expected combat") };
+        let mut checked = 0;
+        for (i, (b, a)) in before.iter().zip(after).enumerate() {
+            if let Some(pattern) = slots[i].pattern {
+                assert_eq!(a.pattern, pattern, "{encounter} monster {i}");
+                assert_eq!(a.pattern, b.pattern, "{encounter} monster {i}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "{encounter}: no monster has an encounter order");
+    }
+}

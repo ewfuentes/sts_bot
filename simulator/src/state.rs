@@ -265,18 +265,12 @@ impl GameState {
         let mut state: Self = serde_json::from_str(json)?;
 
         // Only per-instance die-roll move orders are serialized (`move_order`); other move
-        // patterns are fixed per monster type. Restore those from monster_db so a mid-combat
-        // state keeps its move cycle (move_index is serialized). States without move_order
-        // (e.g. from the translator) get the unshuffled monster_db order, or a draw from
-        // the monster's behavior pool.
-        if let Some(Screen::Combat { monsters, rng, .. }) = find_combat_in(&mut state.screen) {
-            for monster in monsters.iter_mut() {
-                if monster.pattern == monster_db::MovePattern::default() {
-                    if let Some(info) = monster_db::lookup(&monster.id) {
-                        monster.pattern = monster_db::draw_from_pool(info.pattern, rng);
-                    }
-                }
-            }
+        // patterns are fixed per monster type. Restore those so a mid-combat state keeps its
+        // move cycle (move_index is serialized). States without move_order (e.g. from the
+        // translator) get their encounter's order for that slot, else the monster_db order
+        // or a draw from the monster's behavior pool.
+        if let Some(Screen::Combat { encounter, monsters, rng, .. }) = find_combat_in(&mut state.screen) {
+            fill_missing_patterns(encounter, monsters, rng);
         }
 
         // Build unordered reward pools from observed state if possible
@@ -362,7 +356,7 @@ impl GameState {
         let mut shuffled_deck = self.deck.clone();
 
         if let Some(Screen::Combat {
-            draw_pile, player_energy, turn, monsters, die_roll, rng, ..
+            encounter, draw_pile, player_energy, turn, monsters, die_roll, rng, ..
         }) = find_combat_in(&mut self.screen)
         {
             // Shuffle the deck using the combat RNG
@@ -376,12 +370,9 @@ impl GameState {
             *die_roll = Some(roll);
 
             // Resolve patterns and initial monster intents
+            fill_missing_patterns(encounter, monsters, rng);
             for monster in monsters.iter_mut() {
                 if let Some(info) = monster_db::lookup(&monster.id) {
-                    // Initialize pattern from monster_db if not already set (e.g. deserialized)
-                    if monster.pattern == monster_db::MovePattern::default() {
-                        monster.pattern = monster_db::draw_from_pool(info.pattern, rng);
-                    }
                     let move_idx = monster_db::next_move(monster.pattern, roll, 1, monster.move_index);
                     monster.move_index = move_idx;
                     let actual_move = monster_db::resolve_move_index(monster.pattern, move_idx);
@@ -404,13 +395,10 @@ impl GameState {
     }
 
     pub fn apply_monster_starting_effects(&mut self) {
-        if let Some(Screen::Combat { monsters, rng, .. }) = find_combat_in(&mut self.screen) {
-            for (i, monster) in monsters.iter_mut().enumerate() {
+        if let Some(Screen::Combat { encounter, monsters, rng, .. }) = find_combat_in(&mut self.screen) {
+            fill_missing_patterns(encounter, monsters, rng);
+            for (i, monster) in monsters.iter().enumerate() {
                 if let Some(info) = monster_db::lookup(&monster.id) {
-                    // Initialize pattern from monster_db if not already set
-                    if monster.pattern == monster_db::MovePattern::default() {
-                        monster.pattern = monster_db::draw_from_pool(info.pattern, rng);
-                    }
                     for effect in info.starting_effects {
                         self.effect_queue.push_back((effect.clone(), ResolvedTarget::Monster(i as u8)));
                     }
@@ -3397,6 +3385,24 @@ fn set_die_roll_moves(monsters: &mut [crate::types::Monster], roll: u8) {
         if let Some(info) = monster_db::lookup(&monster.id) {
             monster.move_index = monster_db::next_move(monster.pattern, roll, 0, 0);
             update_monster_display(monster, info, monster.move_index);
+        }
+    }
+}
+
+/// Give each monster without a move pattern (unset, or not serialized) its default: the
+/// encounter's own move order for that slot when the encounter lists the same monster
+/// there, else the monster_db pattern (pools draw one of their orders).
+fn fill_missing_patterns(encounter: &str, monsters: &mut [crate::types::Monster], rng: &mut crate::rng::Rng) {
+    let slots = encounter_db::lookup(encounter).map(|e| e.monsters).unwrap_or(&[]);
+    for (i, monster) in monsters.iter_mut().enumerate() {
+        if monster.pattern != monster_db::MovePattern::default() {
+            continue;
+        }
+        let from_encounter = slots.get(i).filter(|em| em.id == monster.id).and_then(|em| em.pattern);
+        if let Some(pattern) = from_encounter {
+            monster.pattern = pattern;
+        } else if let Some(info) = monster_db::lookup(&monster.id) {
+            monster.pattern = monster_db::draw_from_pool(info.pattern, rng);
         }
     }
 }
