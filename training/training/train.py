@@ -81,14 +81,17 @@ def compute_targets(
         combat_labels = combat_end_labels(
             [s.in_combat for s in game_states], [s.hp for s in game_states], r.get("timed_out", False))
 
-        # Walk the game backwards to find HP at the end of each floor.
+        # Walk the game backwards to find HP at the end of each floor. A game cut
+        # off mid-fight counts as dying in that fight, as in its outcome class and
+        # combat labels, so its last floor ends at 0 HP.
+        timed_out_in_fight = r.get("timed_out", False) and states[end].in_combat
         game_targets = []
         cur_floor = None
         floor_end_hp = 0
         for i in range(end, start - 1, -1):
             if states[i].floor != cur_floor:
                 cur_floor = states[i].floor
-                floor_end_hp = states[i].hp
+                floor_end_hp = 0 if i == end and timed_out_in_fight else states[i].hp
             combat_won, combat_end_hp = combat_labels[i - start]
             search_value = search_values[i] if search_values is not None else None
             visits = policy_targets[i] if policy_targets is not None else None
@@ -456,6 +459,8 @@ def main():
     parser.add_argument("--curriculum-win-rate", type=float, default=0.3,
                         help="Curriculum: self-play win rate at which the boss HP multiplier rises")
     args = parser.parse_args()
+    if not 0.0 < args.search_discount <= 1.0:
+        parser.error("--search-discount must be in (0, 1]")
     if args.policy_prior is None:
         args.policy_prior = args.policy_head
     if args.policy_prior and not args.policy_head:

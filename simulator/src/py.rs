@@ -407,6 +407,10 @@ impl MctsWorker {
         progress_weight: f64,
         search: SearchOptions,
     ) -> PyResult<Self> {
+        if !(search.discount > 0.0 && search.discount <= 1.0) {
+            return Err(PyValueError::new_err(format!(
+                "discount must be in (0, 1], got {}", search.discount)));
+        }
         if !(0.0..=1.0).contains(&search.dirichlet_epsilon) {
             return Err(PyValueError::new_err(format!(
                 "dirichlet_epsilon must be in [0, 1], got {}", search.dirichlet_epsilon)));
@@ -888,13 +892,14 @@ impl MctsWorker {
     /// dicts with `game` (index), `state` (the root state) and `actions`: one dict
     /// per legal action in `available_actions()` order, with `action` (JSON),
     /// `prior` (None without priors), `visits`, `q` and `q_undiscounted` (mean
-    /// backed-up values, None if unvisited) and `ends_fight` (the action's child
-    /// is out of the root's fight; None if unexpanded).
+    /// backed-up values, None if unvisited) and `ends_fight` (the root is in a
+    /// fight and the action's child is out of it; None if unexpanded).
     fn root_stats<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         let mut out = Vec::new();
         for (game, session) in self.sessions.iter().enumerate().filter(|(_, s)| s.result.is_none()) {
             let tree = &session.roots[0];
             let root = &tree.nodes[tree.root()];
+            let root_combat = root.state.inner.active_combat().is_some();
             let mut actions = Vec::new();
             for (i, action) in root.actions.iter().enumerate() {
                 let child = root.action_children[i].map(|c| &tree.nodes[c]);
@@ -906,7 +911,7 @@ impl MctsWorker {
                 d.set_item("visits", child.map_or(0, |c| c.visits))?;
                 d.set_item("q", visited.map(|c| c.q()))?;
                 d.set_item("q_undiscounted", visited.map(|c| c.total_value_undiscounted / c.visits as f64))?;
-                d.set_item("ends_fight", child.map(|c| c.state.inner.active_combat().is_none()))?;
+                d.set_item("ends_fight", child.map(|c| root_combat && c.state.inner.active_combat().is_none()))?;
                 actions.push(d);
             }
             let dict = PyDict::new(py);

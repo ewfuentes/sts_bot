@@ -185,6 +185,7 @@ impl<S: GameState> MctsTree<S> {
     /// aren't discounted, so lines expanded through more End Turns are charged more
     /// than equal lines evaluated earlier.
     pub fn with_discount(mut self, discount: f64) -> Self {
+        assert!(discount > 0.0 && discount <= 1.0, "discount must be in (0, 1], got {discount}");
         self.discount = discount;
         self
     }

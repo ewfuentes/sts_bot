@@ -372,3 +372,19 @@ def test_every_pool_potion_and_relic_has_an_embedding():
     potions, relics = set(sts.all_potion_ids()), set(sts.all_relic_ids())
     assert "BoardGame:BGFire Potion" in potions
     assert {"BoardGame:BurningBlood", "BGAnchor", "BGBlood Vial", "BGBloodVial"} <= relics
+
+
+def test_a_game_cut_off_mid_fight_ends_its_last_floor_at_zero_hp():
+    # Floor 1 ends at hp 6; floor 2 is cut off in a fight at hp 5. Its outcome
+    # class and combat labels say it died there, so the floor's HP target is 0.
+    states = [make_map_state(floor=1, hp=8), make_map_state(floor=1, hp=6),
+              make_combat_state(floor=2, hp=5), make_combat_state(floor=2, hp=5)]
+    actions = ["a", "a", "a", None]
+    results = [{"victory": False, "floor": 2, "hp": 5, "max_hp": 8, "fight_progress": 0.3,
+                "timed_out": True}]
+    targets = compute_targets(states, actions, results)
+    assert [t.hp_at_floor_end for t in targets] == [6, 6, 0, 0]
+    # The same game ending outside a fight keeps its HP.
+    states[-1] = make_map_state(floor=2, hp=5)
+    targets = compute_targets(states, actions, results)
+    assert [t.hp_at_floor_end for t in targets][-1] == 5
