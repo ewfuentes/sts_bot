@@ -191,8 +191,11 @@ def test_combat_end_labels():
     hps = [8, 8, 6, 5, 5, 2, 0]
     assert combat_end_labels(in_combat, hps) == [
         (U, U), (1.0, 5), (1.0, 5), (U, U), (0.0, 0), (0.0, 0), (U, U)]
-    # A fight cut off by a timeout has no end, so it stays unlabeled.
+    # A trajectory that stops mid-fight without a timeout leaves the fight unlabeled.
     assert combat_end_labels([False, True, True], [8, 7, 6]) == [(U, U)] * 3
+    # A fight cut off by a timeout is lost; earlier fights keep their real result.
+    assert combat_end_labels([True, False, True, True], [8, 7, 7, 6], timed_out=True) == [
+        (1.0, 7), (U, U), (0.0, 0), (0.0, 0)]
 
 
 def _random_combat_games(encounter: str, num_games: int = 16):
