@@ -261,7 +261,9 @@ def policy_losses(
     the KL (cross-entropy minus the target's entropy, its floor) and how often
     the policy's top action is a most-visited one."""
     rows = [i for i, t in enumerate(targets) if t.policy is not None and len(t.policy) >= 2]
-    zero = policy_logits.sum() * 0.0 if policy_logits.numel() else torch.zeros((), device=device)
+    # A zero still connected to the graph; padded logits are -inf, and -inf * 0 is NaN.
+    finite = policy_logits.masked_fill(~torch.isfinite(policy_logits), 0.0)
+    zero = finite.sum() * 0.0 if policy_logits.numel() else torch.zeros((), device=device)
     if not rows:
         return {"policy_loss": zero, "policy_kl": zero, "policy_top1": zero}
     logits = policy_logits[rows]

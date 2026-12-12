@@ -258,3 +258,56 @@ def test_self_play_with_the_policy_prior_runs_to_completion():
     states, actions, results, _, visits = self_play_epoch(worker, evaluator, 20, 4)
     assert len(results) == 4
     assert all(v is None or sum(v) == 19 for v in visits)
+
+
+def test_policy_loss_is_finite_without_policy_targets():
+    # Padded logits are -inf; with no usable target the losses must be zero, not NaN.
+    from types import SimpleNamespace
+    logits = torch.tensor([[0.3, float("-inf")], [0.1, 0.2]], requires_grad=True)
+    targets = [SimpleNamespace(policy=None), SimpleNamespace(policy=[1.0])]
+    losses = policy_losses(logits, targets, torch.device("cpu"))
+    assert all(v.item() == 0.0 for v in losses.values())
+    losses["policy_loss"].backward()
+    assert torch.isfinite(logits.grad).all()
+
+
+def test_puct_one_iteration_is_an_error_not_a_crash():
+    # The first iteration only evaluates the root, so there is no action to pick.
+    worker = _puct_worker()
+    _search_step(worker, 1, _first_action_prior)
+    with pytest.raises(ValueError, match="at least 2"):
+        worker.step_games()
+
+
+def test_random_rollouts_need_a_worker_without_priors():
+    with pytest.raises(ValueError, match="use_priors"):
+        _puct_worker().run_random_rollouts(10)
+
+
+def test_a_rejected_backprop_leaves_the_trees_unchanged():
+    def value_of(s):
+        return (len(s.to_json()) % 7) / 7
+
+    def uniform(s):
+        n = len(json.loads(s.available_actions_json()))
+        return [1.0 / n] * n
+
+    def play(fail_once: bool):
+        worker = _puct_worker()
+        first_move = True
+        while worker.active_game_count() > 0:
+            for it in range(20):
+                leaves = worker.select_leaves()
+                if not leaves:
+                    continue
+                values, priors = [value_of(s) for s in leaves], [uniform(s) for s in leaves]
+                if fail_once and first_move and it == 5:
+                    # Rejected: the last leaf's prior has the wrong length.
+                    with pytest.raises(ValueError, match="priors"):
+                        worker.backprop([1.0] * len(leaves), priors[:-1] + [priors[-1] + [0.0]])
+                worker.backprop(values, priors)
+            worker.step_games()
+            first_move = False
+        return worker.get_policy_targets()
+
+    assert play(fail_once=True) == play(fail_once=False)

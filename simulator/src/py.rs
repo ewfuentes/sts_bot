@@ -603,8 +603,14 @@ impl MctsWorker {
 
     /// Run random rollouts for all active games, parallelized across trees.
     /// Does num_iterations iterations per tree entirely in Rust.
-    fn run_random_rollouts(&mut self, num_iterations: usize) {
+    fn run_random_rollouts(&mut self, num_iterations: usize) -> PyResult<()> {
         use rayon::prelude::*;
+
+        // Random rollouts never set priors, so PUCT would never expand past the root.
+        if self.sessions.iter().any(|s| s.result.is_none() && s.search.use_priors) {
+            return Err(PyValueError::new_err(
+                "run_random_rollouts needs a worker without use_priors (rollouts don't set priors)"));
+        }
 
         let exploration_constant = self.exploration_constant;
         let terminal = self.terminal;
@@ -640,6 +646,7 @@ impl MctsWorker {
                 tree.backprop(leaf_idx, val);
             }
         });
+        Ok(())
     }
 
     /// Backprop neural network values into pending leaves. With `use_priors`,
@@ -662,24 +669,34 @@ impl MctsWorker {
                     "Expected {} priors, got {}", values.len(), p.len())));
             }
         }
+        // Check every leaf's priors before changing any tree, so an error leaves the
+        // trees and pending leaves as they were and the call can be retried.
+        for (k, pending) in self.pending_leaves.iter().enumerate() {
+            let session = &self.sessions[pending.game_idx];
+            if !session.search.use_priors {
+                continue;
+            }
+            // Without priors a node is never expanded past.
+            let Some(p) = priors.as_ref().map(|p| &p[k]) else {
+                return Err(PyValueError::new_err("this worker uses priors; pass them to backprop"));
+            };
+            let num_actions = session.roots[pending.root_idx].nodes[pending.leaf_node_idx].actions.len();
+            if p.len() != num_actions {
+                return Err(PyValueError::new_err(format!(
+                    "Leaf {k} has {num_actions} legal actions but {} priors", p.len())));
+            }
+        }
         let mut priors = priors.map(|p| p.into_iter());
         for (pending, &value) in self.pending_leaves.iter().zip(values.iter()) {
             let session = &mut self.sessions[pending.game_idx];
             let search = session.search;
             let tree = &mut session.roots[pending.root_idx];
             tree.backprop(pending.leaf_node_idx, value);
+            let p = priors.as_mut().and_then(|it| it.next());
             if !search.use_priors {
                 continue;
             }
-            // Without priors a node is never expanded past.
-            let Some(mut p) = priors.as_mut().and_then(|it| it.next()) else {
-                return Err(PyValueError::new_err("this worker uses priors; pass them to backprop"));
-            };
-            let num_actions = tree.nodes[pending.leaf_node_idx].actions.len();
-            if p.len() != num_actions {
-                return Err(PyValueError::new_err(format!(
-                    "Leaf has {num_actions} legal actions but {} priors", p.len())));
-            }
+            let mut p = p.expect("checked above");
             if pending.leaf_node_idx == tree.root() && search.dirichlet_epsilon > 0.0 {
                 let noise_seed = session.seed
                     .wrapping_mul(0x9E3779B97F4A7C15)
@@ -698,6 +715,18 @@ impl MctsWorker {
     /// Games are stepped in parallel; the returned dicts are in game order.
     fn step_games<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         use rayon::prelude::*;
+
+        // With priors, the first search iteration only evaluates the root; children
+        // are expanded from the second on. A root with no expanded child has nothing
+        // to pick from.
+        if let Some(i) = self.sessions.iter().position(|s| {
+            s.result.is_none() && s.search.use_priors
+                && s.roots.iter().all(|t| t.nodes[t.root()].children.is_empty())
+        }) {
+            return Err(PyValueError::new_err(format!(
+                "game {i} has no expanded root action: with use_priors, run at least 2 search \
+                 iterations per move")));
+        }
 
         let num_roots = self.num_roots;
         let max_steps = self.max_steps;
