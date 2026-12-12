@@ -313,6 +313,8 @@ impl<S: GameState> MctsTree<S> {
             }
             assert!(!node.actions.is_empty(),
                     "select_leaf: non-terminal node has no actions. node_idx={curr_idx}, state={:?}", node.state);
+            // set_priors comes after the node's own backprop, so it has a value.
+            debug_assert!(node.visits > 0, "node {curr_idx} has priors but no visits");
             let normalize = |q: f64| if self.normalize_q { self.q_bounds.normalize(q) } else { q };
             let fpu = normalize(node.q()) - self.fpu_reduction;
             let sqrt_n = (node.visits as f64).sqrt();

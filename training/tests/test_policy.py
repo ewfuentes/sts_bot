@@ -311,3 +311,60 @@ def test_a_rejected_backprop_leaves_the_trees_unchanged():
         return worker.get_policy_targets()
 
     assert play(fail_once=True) == play(fail_once=False)
+
+
+@pytest.mark.parametrize("alpha, epsilon", [(0.0, 0.25), (-1.0, 0.25), (0.3, 1.5), (0.3, -0.1)])
+def test_bad_dirichlet_settings_are_rejected(alpha, epsilon):
+    with pytest.raises(ValueError, match="dirichlet"):
+        _puct_worker(dirichlet_alpha=alpha, dirichlet_epsilon=epsilon)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.5])
+def test_priors_must_be_finite_and_non_negative(bad):
+    worker = _puct_worker()
+    leaves = worker.select_leaves()
+    sizes = [len(json.loads(s.available_actions_json())) for s in leaves]
+    priors = [[1.0 / n] * n for n in sizes]
+    priors[0][0] = bad
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        worker.backprop([0.5] * len(leaves), priors)
+
+
+def test_validation_metrics_average_over_the_states_they_cover():
+    # policy_top1 is a mean over states with a policy target: a batch without
+    # any mustn't pull it toward 0.
+    from types import SimpleNamespace
+    from training.train import evaluate_losses
+    import training.train as train_mod
+
+    def fake_compute_losses(out, targets, *args, **kwargs):
+        with_policy = [t for t in targets if t.policy is not None]
+        top1 = 1.0 if with_policy else 0.0
+        return {"loss": torch.tensor(1.0), "policy_top1": torch.tensor(top1)}
+
+    def target(policy):
+        return SimpleNamespace(policy=policy, combat_won=train_mod.COMBAT_UNLABELED,
+                               search_value=train_mod.SEARCH_VALUE_UNLABELED)
+
+    buffer = _Sized(states=[0, 1, 2, 3],
+                    targets=[target((0.5, 0.5)), target((1.0, 0.0)), target(None), target(None)])
+    original = (train_mod.compute_losses, train_mod.predicted_leaf_values)
+    train_mod.compute_losses = fake_compute_losses
+    train_mod.predicted_leaf_values = lambda *a, **k: None
+    try:
+        metrics = evaluate_losses(lambda states: None, buffer, 2, 0, 0, 0, 0, 0.5, False,
+                                  torch.device("cpu"))
+    finally:
+        train_mod.compute_losses, train_mod.predicted_leaf_values = original
+    assert metrics["policy_top1"] == 1.0
+    assert metrics["loss"] == 1.0
+
+
+class _Sized:
+    """A replay-buffer stand-in: states, targets and a length."""
+
+    def __init__(self, states, targets):
+        self.states, self.targets = states, targets
+
+    def __len__(self):
+        return len(self.states)

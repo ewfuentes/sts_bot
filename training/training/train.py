@@ -82,7 +82,8 @@ def compute_targets(
             combat_won, combat_end_hp = combat_labels[i - start]
             search_value = search_values[i] if search_values is not None else None
             visits = policy_targets[i] if policy_targets is not None else None
-            policy = tuple(v / sum(visits) for v in visits) if visits else None
+            total_visits = sum(visits) if visits else 0
+            policy = tuple(v / total_visits for v in visits) if visits else None
             game_targets.append(Target(
                 cls, min(floor_end_hp, HP_CLASSES - 1), fight_progress, legacy_value,
                 combat_won, min(combat_end_hp, HP_CLASSES - 1),
@@ -159,8 +160,10 @@ def evaluate_losses(
     device: torch.device,
     policy_loss_weight: float = 0.0,
 ) -> dict[str, float]:
-    """Mean losses over every state in `buffer` (no gradient)."""
+    """Mean losses over `buffer` (no gradient). Each metric is averaged over
+    the states it's defined on (see metric_counts), not over every state."""
     totals: dict[str, float] = {}
+    counts: dict[str, int] = {}
     n = len(buffer)
     for start in range(0, n, batch_size):
         batch_states = buffer.states[start:start + batch_size]
@@ -170,9 +173,25 @@ def evaluate_losses(
         losses = compute_losses(
             out, batch_targets, hp_loss_weight, fight_progress_loss_weight,
             combat_loss_weight, search_value_loss_weight, leaf_values, device, policy_loss_weight)
+        batch_counts = metric_counts(batch_targets)
         for k, v in losses.items():
-            totals[k] = totals.get(k, 0.0) + v.item() * len(batch_states)
-    return {k: v / n for k, v in totals.items()}
+            c = batch_counts.get(k, len(batch_states))
+            totals[k] = totals.get(k, 0.0) + v.item() * c
+            counts[k] = counts.get(k, 0) + c
+    return {k: totals[k] / counts[k] for k in totals if counts[k]}
+
+
+def metric_counts(targets: list[Target]) -> dict[str, int]:
+    """How many states in `targets` each subset-averaged metric is a mean over:
+    policy metrics over states with a usable policy target, combat losses over
+    states in a fight, the search value loss over states with a search value.
+    Metrics not listed are means over every state."""
+    policy = sum(t.policy is not None and len(t.policy) >= 2 for t in targets)
+    fighting = sum(t.combat_won != COMBAT_UNLABELED for t in targets)
+    searched = sum(t.search_value != SEARCH_VALUE_UNLABELED for t in targets)
+    return {"policy_loss": policy, "policy_kl": policy, "policy_top1": policy,
+            "combat_win_loss": fighting, "combat_hp_loss": fighting,
+            "search_value_loss": searched}
 
 
 def self_play_epoch(
@@ -395,7 +414,7 @@ def main():
                              "search value of the action played (0: outcome targets only)")
     parser.add_argument("--policy-head", action=argparse.BooleanOptionalAction, default=False,
                         help="Add a policy head over legal actions, trained on the root visit "
-                             "distribution (not yet used by the search)")
+                             "distribution (the search uses it as priors with --policy-prior)")
     parser.add_argument("--policy-loss-weight", type=float, default=1.0,
                         help="Weight of the policy cross-entropy loss (with --policy-head)")
     parser.add_argument("--policy-prior", action=argparse.BooleanOptionalAction, default=None,

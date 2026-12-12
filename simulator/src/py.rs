@@ -402,6 +402,14 @@ impl MctsWorker {
         progress_weight: f64,
         search: SearchOptions,
     ) -> PyResult<Self> {
+        if !(0.0..=1.0).contains(&search.dirichlet_epsilon) {
+            return Err(PyValueError::new_err(format!(
+                "dirichlet_epsilon must be in [0, 1], got {}", search.dirichlet_epsilon)));
+        }
+        if search.dirichlet_epsilon > 0.0 && !(search.dirichlet_alpha > 0.0 && search.dirichlet_alpha.is_finite()) {
+            return Err(PyValueError::new_err(format!(
+                "dirichlet_alpha must be positive with Dirichlet noise, got {}", search.dirichlet_alpha)));
+        }
         let terminal = match value_head {
             "gaussian" => TerminalValue::Progress,
             "outcome" => TerminalValue::Outcome { progress_weight },
@@ -684,6 +692,10 @@ impl MctsWorker {
             if p.len() != num_actions {
                 return Err(PyValueError::new_err(format!(
                     "Leaf {k} has {num_actions} legal actions but {} priors", p.len())));
+            }
+            if let Some(bad) = p.iter().find(|x| !x.is_finite() || **x < 0.0) {
+                return Err(PyValueError::new_err(format!(
+                    "Leaf {k} has a prior of {bad}; priors must be finite and non-negative")));
             }
         }
         let mut priors = priors.map(|p| p.into_iter());

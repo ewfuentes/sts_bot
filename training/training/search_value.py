@@ -103,8 +103,10 @@ def combined_values(
 
         P(end HP 0) * U_death + sum_{h>=1} P(end HP h) * post_values[i][h - 1]
 
-    (see LeafEvaluator). Gradients flow into `out` (the run utility, the combat
-    end-HP distribution and d), not into `post_values`."""
+    (see LeafEvaluator). Each `post_values[i]` must have HP_CLASSES - 1 entries
+    (end HP 1..HP_CLASSES - 1), as LeafEvaluator._fill_cache pads them: they're
+    stacked into one tensor. Gradients flow into `out` (the run utility, the
+    combat end-HP distribution and d), not into `post_values`."""
     values = out.value(progress_weight)
     if not post_values:
         return values
