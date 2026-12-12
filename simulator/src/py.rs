@@ -463,9 +463,10 @@ impl MctsWorker {
     /// `fpu_reduction`; root priors get Dirichlet(`dirichlet_alpha`) noise with weight
     /// `dirichlet_epsilon` (0 for none, e.g. in evaluation).
     /// `boss_hp_scale` multiplies boss-fight monster HP (curriculum).
-    /// `discount` multiplies backed-up values once per End Turn between a node
-    /// and the leaf (1.0 = none), so the search prefers faster lines to equal
-    /// slower ones; recorded search values stay undiscounted.
+    /// `discount` multiplies backed-up values once per End Turn on the path to the
+    /// leaf, a node's own action included (1.0 = none), so the search prefers faster
+    /// lines to equal slower ones; recorded search values stay undiscounted. Only
+    /// meaningful with the [0, 1] "outcome" value head (see MctsTree::with_discount).
     #[new]
     #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, boss_hp_scale=1.0, use_priors=false, fpu_reduction=0.1, dirichlet_alpha=0.3, dirichlet_epsilon=0.0, discount=1.0))]
     fn new(

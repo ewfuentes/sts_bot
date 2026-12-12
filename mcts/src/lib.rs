@@ -174,9 +174,16 @@ impl<S: GameState> MctsTree<S> {
     }
 
     /// Discount values by `discount` for each turn-ending action (`GameState::ends_turn`)
-    /// between a node and the leaf (builder style). Of two lines reaching equal
-    /// values, the one with fewer turns then scores higher, so the search doesn't
-    /// put off a free win. Each node also keeps the undiscounted total.
+    /// on the path from a node's parent to the leaf, the node's own action included
+    /// (builder style). Of two lines reaching equal values, the one with fewer turns
+    /// then scores higher, so the search doesn't put off a free win. Each node also
+    /// keeps the undiscounted total.
+    ///
+    /// Limits: the penalty per turn is proportional to the value, so it is only
+    /// comparable across states for values on a fixed scale (the [0, 1] outcome
+    /// utility, not floor-based progress). Turns after a network-evaluated leaf
+    /// aren't discounted, so lines expanded through more End Turns are charged more
+    /// than equal lines evaluated earlier.
     pub fn with_discount(mut self, discount: f64) -> Self {
         self.discount = discount;
         self
@@ -249,21 +256,22 @@ impl<S: GameState> MctsTree<S> {
 
     pub fn backprop(&mut self, leaf_idx: usize, leaf_value:f64) {
         let mut maybe_curr_idx = Some(leaf_idx);
-        // The leaf value as seen from the current node: discounted once per
-        // turn-ending action between them.
+        // The leaf value as seen from the current node's parent: discounted once per
+        // turn-ending action from there to the leaf, this node's own action included,
+        // so choosing End Turn is charged where it competes with its siblings.
         let mut value = leaf_value;
 
         while let Some(curr_idx) = maybe_curr_idx {
             let discount = self.discount;
             let curr_node = &mut self.nodes[curr_idx];
 
+            if curr_node.action.as_ref().is_some_and(S::ends_turn) {
+                value *= discount;
+            }
             curr_node.total_value += value;
             curr_node.total_value_undiscounted += leaf_value;
             curr_node.visits += 1;
             let q = curr_node.q();
-            if curr_node.action.as_ref().is_some_and(S::ends_turn) {
-                value *= discount;
-            }
             maybe_curr_idx = curr_node.parent;
             self.q_bounds.update(q);
         }
@@ -667,15 +675,28 @@ mod tests {
         let wait_twice = tree.add_child(wait, (true, false));
         let finish = tree.add_child(wait_twice, (false, true));
         tree.backprop(finish, 0.5);
-        // Nodes below both End Turns see the full value; each End Turn above
-        // them discounts it once more.
+        // Each End Turn on the way to the leaf, the node's own included, discounts
+        // the value once.
         assert_eq!(tree.nodes[finish].total_value, 0.5);
-        assert_eq!(tree.nodes[wait_twice].total_value, 0.5);
-        assert!((tree.nodes[wait].total_value - 0.45).abs() < 1e-12);
+        assert!((tree.nodes[wait_twice].total_value - 0.45).abs() < 1e-12);
+        assert!((tree.nodes[wait].total_value - 0.405).abs() < 1e-12);
         assert!((tree.nodes[0].total_value - 0.405).abs() < 1e-12);
         for node in &tree.nodes {
             assert_eq!(node.total_value_undiscounted, 0.5);
         }
+    }
+
+    #[test]
+    fn ending_the_turn_is_discounted_where_it_competes_with_finishing() {
+        // Finish now, or End Turn and finish next turn: the same value, one turn later.
+        let mut tree = MctsTree::new(Stall { done: false }).with_discount(0.9);
+        let finish_now = tree.add_child(0, (false, true));
+        let wait = tree.add_child(0, (true, false));
+        let finish_later = tree.add_child(wait, (false, true));
+        tree.backprop(finish_now, 0.5);
+        tree.backprop(finish_later, 0.5);
+        assert!((tree.nodes[wait].q() - 0.45).abs() < 1e-12);
+        assert!(tree.nodes[wait].q() < tree.nodes[finish_now].q());
     }
 
     #[test]
