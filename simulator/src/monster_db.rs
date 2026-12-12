@@ -299,13 +299,6 @@ static MONSTERS: &[MonsterInfo] = &[
                 ],
             },
             MonsterMove {
-                name: "Stab",
-                effects: &[
-                    Effect::Damage(2),
-                    Effect::AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 1 },
-                ],
-            },
-            MonsterMove {
                 name: "Sweep",
                 effects: &[Effect::Damage(3)],
             },
@@ -317,8 +310,9 @@ static MONSTERS: &[MonsterInfo] = &[
                 ],
             },
         ],
-        // Behavior "W3D": Rake, Sweep (3), Stab (3 + Dazed)
-        pattern: MovePattern::DieRoll3([0, 2, 3]),
+        // Behavior "W3D": Rake, Sweep (3), Stab (3 + Dazed). The mod's Act 2
+        // behavior "W2d" (Stab 2, Sweep 2) isn't simulated.
+        pattern: MovePattern::DieRoll3([0, 1, 2]),
         starting_effects: &[],
     },
     MonsterInfo {

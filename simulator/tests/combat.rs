@@ -214,3 +214,15 @@ fn identical_cards_give_one_play_per_target() {
         assert!(unique.contains(&(card.clone(), target)), "missing {} -> {:?}", card.id, target);
     }
 }
+
+#[test]
+fn identical_potions_give_one_use_and_one_discard() {
+    let mut state = load_fixture("tests/fixtures/combat_multi_monster.json");
+    let potion = |id: &str| Some(sts_simulator::Potion { id: id.to_string(), name: id.to_string() });
+    state.potions = vec![potion("BoardGame:BGSteroidPotion"), potion("BoardGame:BGSteroidPotion"),
+                         potion("BoardGame:BGFearPotion")];
+    let actions = state.available_actions();
+    let slots = |f: fn(&Action) -> Option<u8>| actions.iter().filter_map(f).collect::<Vec<_>>();
+    assert_eq!(slots(|a| match a { Action::UsePotion { slot, .. } => Some(*slot), _ => None }), vec![0, 2]);
+    assert_eq!(slots(|a| match a { Action::DiscardPotion { slot } => Some(*slot), _ => None }), vec![0, 2]);
+}

@@ -61,7 +61,6 @@ pub fn make_combat_state(seed: u64, encounter_id: &str) -> StsGameState {
     }
     state.determinize(seed);
     state.start_combat();
-    state.apply_monster_starting_effects();
     state
 }
 

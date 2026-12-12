@@ -3650,8 +3650,8 @@ fn cultist_first_turn_incantation_then_dark_strike() {
     });
     let mut state = GameState::from_json(&serde_json::to_string(&json).unwrap()).unwrap();
 
-    // Apply pre-battle effects (Ritual)
-    state.apply_monster_starting_effects();
+    // Start the combat: applies pre-battle effects (Ritual)
+    state.start_combat();
     if let Screen::Combat { monsters, .. } = state.current_screen() {
         assert!(monsters[0].powers.iter().any(|p| p.id == "Ritual" && p.amount == 1));
     }
@@ -4869,7 +4869,6 @@ fn combat_state_with_relics(
     });
     let mut state = GameState::from_json(&serde_json::to_string(&json).unwrap()).unwrap();
     state.start_combat();
-    state.apply_monster_starting_effects();
     state
 }
 
@@ -4936,7 +4935,6 @@ fn blood_vial_heals_at_combat_start() {
     });
     let mut state = GameState::from_json(&serde_json::to_string(&json).unwrap()).unwrap();
     state.start_combat();
-    state.apply_monster_starting_effects();
 
     // Blood Vial heals 1 at combat start: 8 + 1 = 9
     assert_eq!(state.hp, 9);
@@ -5410,4 +5408,44 @@ fn states_loaded_without_move_orders_get_their_encounters_orders() {
         }
         assert!(checked > 0, "{encounter}: no monster has an encounter order");
     }
+}
+
+#[test]
+fn turn_one_die_roll_offers_gamblers_brew_before_the_opening_hand() {
+    // The turn-1 roll goes through Effect::RollDie like every later turn, so
+    // Gambler's Brew can change it, and the opening draw and starting powers
+    // wait for the choice.
+    let json = serde_json::json!({
+        "hp": 10, "max_hp": 10, "gold": 0, "floor": 1, "act": 1, "ascension": 0,
+        "deck": [
+            {"id": "BGStrike_R", "name": "Strike", "cost": 1, "type": "ATTACK", "upgraded": false},
+            {"id": "BGDefend_R", "name": "Defend", "cost": 1, "type": "SKILL", "upgraded": false},
+        ],
+        "relics": [],
+        "potions": [{"id": "BoardGame:BGGamblersBrew", "name": "Gambler's Brew"}, null, null],
+        "screen": {
+            "type": "combat", "encounter": "test",
+            "monsters": [make_monster("BGCultist", "Cultist", 9, 0, vec![])],
+            "hand": [], "draw_pile": [], "discard_pile": [], "exhaust_pile": [],
+            "player_block": 0, "player_energy": 0, "player_powers": [],
+            "die_roll": null, "turn": 0
+        }
+    });
+    let mut state = GameState::from_json(&serde_json::to_string(&json).unwrap()).unwrap();
+    state.start_combat();
+
+    let Screen::ChoiceSelect { choices, .. } = state.current_screen() else {
+        panic!("expected the die-roll choice, got {:?}", state.current_screen());
+    };
+    let change = choices.iter().position(|(label, _)| label == "Change to 6").unwrap();
+    let Some(Screen::Combat { hand, monsters, .. }) = state.screen.iter().rev().nth(1) else { panic!() };
+    assert!(hand.is_empty(), "the opening hand waits for the roll");
+    assert!(monsters[0].powers.is_empty(), "starting powers wait for the roll");
+
+    state.apply(&Action::PickChoice { label: "Change to 6".into(), choice_index: change as u8 });
+    let Screen::Combat { hand, monsters, die_roll, .. } = state.current_screen() else { panic!() };
+    assert_eq!(*die_roll, Some(6));
+    assert_eq!(hand.len(), 2);
+    assert!(monsters[0].powers.iter().any(|p| p.id == "Ritual"));
+    assert!(state.potions[0].is_none());
 }

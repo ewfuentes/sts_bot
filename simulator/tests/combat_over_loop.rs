@@ -56,7 +56,6 @@ fn distilled_chaos_kill_does_not_loop() {
 
     state.determinize(42);
     state.start_combat();
-    state.apply_monster_starting_effects();
 
     // Use the Distilled Chaos potion
     let action: Action = serde_json::from_str(

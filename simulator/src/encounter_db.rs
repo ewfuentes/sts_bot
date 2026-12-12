@@ -105,7 +105,7 @@ static ACT1_STRONG: &[EncounterInfo] = &[
     },
     EncounterInfo {
         id: "BoardGame:Blue Slaver",
-        monsters: &[EncounterMonster { id: "BGBlueSlaver", hp: 10, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 2, 3])) }],
+        monsters: &[EncounterMonster { id: "BGBlueSlaver", hp: 10, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 1, 2])) }],
     },
     EncounterInfo {
         id: "BoardGame:Red Slaver",
