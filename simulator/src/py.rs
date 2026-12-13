@@ -872,6 +872,41 @@ impl MctsWorker {
         Ok(out)
     }
 
+    /// Diagnostic: each in-progress game's root search, from its first tree, in
+    /// game order. Call after the search for a move, before `step_games`. Returns
+    /// dicts with `game` (index), `state` (the root state) and `actions`: one dict
+    /// per legal action in `available_actions()` order, with `action` (JSON),
+    /// `prior` (None without priors), `visits`, `q` (mean backed-up value, None if
+    /// unvisited) and `ends_fight` (the root is in a fight and the action's child
+    /// is out of it; None if unexpanded).
+    fn root_stats<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let mut out = Vec::new();
+        for (game, session) in self.sessions.iter().enumerate().filter(|(_, s)| s.result.is_none()) {
+            let tree = &session.roots[0];
+            let root = &tree.nodes[tree.root()];
+            let root_combat = root.state.inner.active_combat().is_some();
+            let mut actions = Vec::new();
+            for (i, action) in root.actions.iter().enumerate() {
+                let child = root.action_children[i].map(|c| &tree.nodes[c]);
+                let visited = child.filter(|c| c.visits > 0);
+                let d = PyDict::new(py);
+                d.set_item("action", serde_json::to_string(action)
+                    .map_err(|e| PyValueError::new_err(format!("Serialization error: {e}")))?)?;
+                d.set_item("prior", root.priors.as_ref().map(|p| p[i]))?;
+                d.set_item("visits", child.map_or(0, |c| c.visits))?;
+                d.set_item("q", visited.map(|c| c.q()))?;
+                d.set_item("ends_fight", child.map(|c| root_combat && c.state.inner.active_combat().is_none()))?;
+                actions.push(d);
+            }
+            let dict = PyDict::new(py);
+            dict.set_item("game", game)?;
+            dict.set_item("state", PyGameState { inner: root.state.inner.clone() })?;
+            dict.set_item("actions", actions)?;
+            out.push(dict);
+        }
+        Ok(out)
+    }
+
     /// Count of games still in progress.
     fn active_game_count(&self) -> usize {
         self.sessions.iter().filter(|s| s.result.is_none()).count()

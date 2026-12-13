@@ -191,8 +191,11 @@ def test_combat_end_labels():
     hps = [8, 8, 6, 5, 5, 2, 0]
     assert combat_end_labels(in_combat, hps) == [
         (U, U), (1.0, 5), (1.0, 5), (U, U), (0.0, 0), (0.0, 0), (U, U)]
-    # A fight cut off by a timeout has no end, so it stays unlabeled.
+    # A trajectory that stops mid-fight without a timeout leaves the fight unlabeled.
     assert combat_end_labels([False, True, True], [8, 7, 6]) == [(U, U)] * 3
+    # A fight cut off by a timeout is lost; earlier fights keep their real result.
+    assert combat_end_labels([True, False, True, True], [8, 7, 7, 6], timed_out=True) == [
+        (1.0, 7), (U, U), (0.0, 0), (0.0, 0)]
 
 
 def _random_combat_games(encounter: str, num_games: int = 16):
@@ -369,3 +372,19 @@ def test_every_pool_potion_and_relic_has_an_embedding():
     potions, relics = set(sts.all_potion_ids()), set(sts.all_relic_ids())
     assert "BoardGame:BGFire Potion" in potions
     assert {"BoardGame:BurningBlood", "BGAnchor", "BGBlood Vial", "BGBloodVial"} <= relics
+
+
+def test_a_game_cut_off_mid_fight_ends_its_last_floor_at_zero_hp():
+    # Floor 1 ends at hp 6; floor 2 is cut off in a fight at hp 5. Its outcome
+    # class and combat labels say it died there, so the floor's HP target is 0.
+    states = [make_map_state(floor=1, hp=8), make_map_state(floor=1, hp=6),
+              make_combat_state(floor=2, hp=5), make_combat_state(floor=2, hp=5)]
+    actions = ["a", "a", "a", None]
+    results = [{"victory": False, "floor": 2, "hp": 5, "max_hp": 8, "fight_progress": 0.3,
+                "timed_out": True}]
+    targets = compute_targets(states, actions, results)
+    assert [t.hp_at_floor_end for t in targets] == [6, 6, 0, 0]
+    # The same game ending outside a fight keeps its HP.
+    states[-1] = make_map_state(floor=2, hp=5)
+    targets = compute_targets(states, actions, results)
+    assert [t.hp_at_floor_end for t in targets][-1] == 5

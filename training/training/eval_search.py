@@ -83,8 +83,10 @@ def main():
     parser.add_argument("--output", type=str, default=None, help="JSON file for the results")
     parser.add_argument("--policy-prior", action=argparse.BooleanOptionalAction, default=None,
                         help="Search with PUCT over the policy head's priors (default: on if the "
-                             "checkpoint has a policy head). No Dirichlet noise.")
+                             "checkpoint has a policy head). Root noise: --dirichlet-epsilon.")
     parser.add_argument("--fpu-reduction", type=float, default=0.1)
+    parser.add_argument("--dirichlet-epsilon", type=float, default=0.0,
+                        help="Root prior noise weight (self-play uses 0.25)")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -111,6 +113,7 @@ def main():
             boss_hp_scale=args.boss_hp_scale,
             use_priors=use_priors,
             fpu_reduction=args.fpu_reduction,
+            dirichlet_epsilon=args.dirichlet_epsilon,
         )
         t0 = time.time()
         results = play(worker, evaluator, iterations, args.num_games)

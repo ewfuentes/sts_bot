@@ -22,17 +22,25 @@ from .search_value import LeafEvaluator, combined_values
 import tqdm
 
 
-def combat_end_labels(in_combat: list[bool], hps: list[int]) -> list[tuple[float, int]]:
+def combat_end_labels(
+    in_combat: list[bool], hps: list[int], timed_out: bool = False,
+) -> list[tuple[float, int]]:
     """(won, HP when the fight ended) for each state of one game.
 
     A fight ends at the first state after it that isn't in combat: its HP is
     the fight's end HP, and the fight was won if that HP is above 0 (escaping
-    with Smoke Bomb counts as won). States outside combat, and states in a
-    fight still going when the trajectory stops (a timeout), get
+    with Smoke Bomb counts as won). States outside combat get
     (COMBAT_UNLABELED, COMBAT_UNLABELED) and are left out of the combat losses.
+
+    A fight still going when the trajectory stops is lost (0, 0) if the game
+    timed out: the game counts as a death on that floor, and the combat head
+    must learn that a fight that never ends is lost, or the search keeps
+    stalling. Otherwise it is unlabeled.
     """
     labels = []
-    end_hp = None  # HP at the next out-of-combat state, walking backwards
+    # HP at the next out-of-combat state, walking backwards; a timeout ends the
+    # last fight at 0 HP.
+    end_hp = 0 if timed_out else None
     for fighting, hp in zip(reversed(in_combat), reversed(hps)):
         if not fighting:
             end_hp = hp
@@ -70,16 +78,20 @@ def compute_targets(
         legacy_value = r["floor"] + hp_frac
 
         game_states = states[start:end + 1]
-        combat_labels = combat_end_labels([s.in_combat for s in game_states], [s.hp for s in game_states])
+        combat_labels = combat_end_labels(
+            [s.in_combat for s in game_states], [s.hp for s in game_states], r.get("timed_out", False))
 
-        # Walk the game backwards to find HP at the end of each floor.
+        # Walk the game backwards to find HP at the end of each floor. A game cut
+        # off mid-fight counts as dying in that fight, as in its outcome class and
+        # combat labels, so its last floor ends at 0 HP.
+        timed_out_in_fight = r.get("timed_out", False) and states[end].in_combat
         game_targets = []
         cur_floor = None
         floor_end_hp = 0
         for i in range(end, start - 1, -1):
             if states[i].floor != cur_floor:
                 cur_floor = states[i].floor
-                floor_end_hp = states[i].hp
+                floor_end_hp = 0 if i == end and timed_out_in_fight else states[i].hp
             combat_won, combat_end_hp = combat_labels[i - start]
             search_value = search_values[i] if search_values is not None else None
             visits = policy_targets[i] if policy_targets is not None else None
