@@ -1140,8 +1140,10 @@ fn is_encoded_monster(m: &crate::types::Monster) -> bool {
 /// Extract token data from a batch of GameStates.
 /// card_ids, monster_ids, and power_ids define the index mappings (must match the embedding tables).
 /// With `with_actions`, also extracts each state's legal actions (`action_counts`, `action_features`).
+/// `card_aliases` maps card IDs missing from `card_ids` to one that is in it.
 #[pyfunction]
-#[pyo3(signature = (states, card_ids, monster_ids, power_ids, potion_ids, relic_ids, with_actions=false))]
+#[pyo3(signature = (states, card_ids, monster_ids, power_ids, potion_ids, relic_ids, with_actions=false, card_aliases=None))]
+#[allow(clippy::too_many_arguments)]
 fn extract_token_data(
     states: Vec<PyRef<PyGameState>>,
     card_ids: Vec<String>,
@@ -1150,11 +1152,24 @@ fn extract_token_data(
     potion_ids: Vec<String>,
     relic_ids: Vec<String>,
     with_actions: bool,
+    card_aliases: Option<std::collections::HashMap<String, String>>,
 ) -> PyResult<TokenData> {
     use std::collections::HashMap;
 
-    let card_id_map: HashMap<&str, u32> = card_ids.iter().enumerate()
+    let mut card_id_map: HashMap<&str, u32> = card_ids.iter().enumerate()
         .map(|(i, s)| (s.as_str(), i as u32)).collect();
+    // Cards outside the vocabulary (e.g. added after a checkpoint was trained)
+    // read as a stand-in card that is in it.
+    for (alias, target) in card_aliases.iter().flatten() {
+        let idx = *card_id_map.get(target.as_str()).ok_or_else(|| {
+            PyValueError::new_err(format!("card alias {alias} -> {target}: {target} isn't in card_ids"))
+        })?;
+        if card_ids.iter().any(|c| c == alias) {
+            return Err(PyValueError::new_err(format!(
+                "card alias {alias} -> {target}: {alias} is already in card_ids")));
+        }
+        card_id_map.insert(alias.as_str(), idx);
+    }
     let potion_id_map: HashMap<&str, u32> = potion_ids.iter().enumerate()
         .map(|(i, s)| (s.as_str(), i as u32)).collect();
     let relic_id_map: HashMap<&str, u32> = relic_ids.iter().enumerate()

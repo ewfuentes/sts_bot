@@ -2,6 +2,7 @@
 
 import random
 
+import sts_simulator as sts
 import torch
 from sts_simulator import MctsWorker
 
@@ -13,7 +14,8 @@ PW = 0.5
 
 def _model() -> StateEncoder:
     torch.manual_seed(0)
-    model = StateEncoder(StateEncoderConfig(model_dim=32, num_heads=2, num_layers=1, value_head="outcome"))
+    model = StateEncoder(StateEncoderConfig(model_dim=32, num_heads=2, num_layers=1, value_head="outcome",
+                                               card_ids=sts.all_card_ids()))
     model.eval()
     return model
 

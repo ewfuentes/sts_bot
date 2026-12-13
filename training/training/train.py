@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.tensorboard import SummaryWriter
 
+import sts_simulator as sts
 from sts_simulator import MctsWorker
 
 from .model import (
@@ -466,6 +467,7 @@ def main():
         num_layers=args.num_layers,
         value_head=args.value_head,
         policy_head=args.policy_head,
+        card_ids=sts.all_card_ids(),
     )
     model = StateEncoder(config).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
