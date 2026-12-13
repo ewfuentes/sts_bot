@@ -14,6 +14,12 @@ fn make_relic(id: &str, counter: i32) -> Relic {
     Relic { id: id.into(), name: id.into(), counter, clickable: false, pulsing: false }
 }
 
+fn new_game_at_map(seed: u64) -> GameState {
+    let mut s = GameState::new_ironclad_game(seed);
+    s.screen.truncate(1);
+    s
+}
+
 fn trigger_gain_relic(state: &mut GameState, relic_id: &str) {
     state.push_screen(Screen::ChoiceSelect {
         choices: vec![("Gain".into(), vec![Effect::GainRelic(relic_id.into())])],
@@ -31,14 +37,14 @@ fn use_relic_action(state: &GameState, relic_id: &str) -> Option<Action> {
 #[test]
 fn astrolabe_upgrades_three_cards_roundtrips_mid_pick_and_auto_upgrades_small_decks() {
     // BGAstrolabe.java (onEquip, update, giveCards).
-    let mut s = GameState::new_ironclad_game(10);
+    let mut s = new_game_at_map(10);
     trigger_gain_relic(&mut s, "BGAstrolabe");
     assert_eq!(s.relics.iter().find(|r| r.id == "BGAstrolabe").unwrap().counter, -1);
     assert!(matches!(s.current_screen(), Screen::Grid { purpose, remaining: 3, .. } if purpose == "upgrade"));
 
-    // Pick 1st card (Strike), then verify JSON round-trip preserves remaining == 2 & picked.
+    // Pick 1st card (Bash, sorted first alphabetically), then verify JSON round-trip preserves remaining == 2 & picked.
     let pick1 = s.available_actions().into_iter()
-        .find(|a| matches!(a, Action::PickGridCard { card, .. } if card.id == "BGStrike_R"))
+        .find(|a| matches!(a, Action::PickGridCard { card, .. } if card.id == "BGBash"))
         .unwrap();
     s.apply(&pick1);
     assert!(matches!(s.current_screen(), Screen::Grid { remaining: 2, .. }));
@@ -48,14 +54,14 @@ fn astrolabe_upgrades_three_cards_roundtrips_mid_pick_and_auto_upgrades_small_de
     assert!(matches!(restored.current_screen(), Screen::Grid { remaining: 2, .. }));
 
     for st in [&mut s, &mut restored] {
-        // Pick 2nd card (another Strike) and 3rd card (Bash).
+        // Pick 2nd & 3rd cards (two Strikes).
         let p2 = st.available_actions().into_iter()
             .find(|a| matches!(a, Action::PickGridCard { card, .. } if card.id == "BGStrike_R"))
             .unwrap();
         st.apply(&p2);
         assert!(matches!(st.current_screen(), Screen::Grid { remaining: 1, .. }));
         let p3 = st.available_actions().into_iter()
-            .find(|a| matches!(a, Action::PickGridCard { card, .. } if card.id == "BGBash"))
+            .find(|a| matches!(a, Action::PickGridCard { card, .. } if card.id == "BGStrike_R"))
             .unwrap();
         st.apply(&p3);
         assert!(matches!(st.current_screen(), Screen::Map { .. }));
@@ -65,7 +71,7 @@ fn astrolabe_upgrades_three_cards_roundtrips_mid_pick_and_auto_upgrades_small_de
     }
 
     // Auto-upgrade when <= 3 upgradable cards exist (no Grid pushed).
-    let mut small = GameState::new_ironclad_game(11);
+    let mut small = new_game_at_map(11);
     small.deck = vec![
         make_card("BGStrike_R", 1, "ATTACK"),
         make_card("BGDefend_R", 1, "SKILL"),
@@ -78,7 +84,7 @@ fn astrolabe_upgrades_three_cards_roundtrips_mid_pick_and_auto_upgrades_small_de
 #[test]
 fn empty_cage_removes_two_cards_and_auto_removes_small_decks() {
     // BGEmptyCage.java (onEquip, update, deleteCards).
-    let mut s = GameState::new_ironclad_game(20);
+    let mut s = new_game_at_map(20);
     s.deck.push(make_card("AscendersBane", -2, "CURSE"));
     s.deck.push(make_card("BGParasite", -2, "CURSE"));
     let start_len = s.deck.len();
@@ -94,29 +100,24 @@ fn empty_cage_removes_two_cards_and_auto_removes_small_decks() {
         panic!("expected purge Grid");
     }
 
-    // Canonical increasing-index order: Parasite is the last card in deck, so with remaining == 2
-    // it cannot be picked first — pick Strike first, then Parasite second!
-    assert!(
-        !s.available_actions().iter().any(|a| matches!(a, Action::PickGridCard { card, .. } if card.id == "BGParasite")),
-        "Last card cannot be picked first when remaining == 2 (canonical increasing order)"
-    );
-    let pick_strike = s.available_actions().into_iter()
-        .find(|a| matches!(a, Action::PickGridCard { card, .. } if card.id == "BGStrike_R"))
-        .unwrap();
-    s.apply(&pick_strike);
-    assert!(matches!(s.current_screen(), Screen::Grid { remaining: 1, .. }));
-
+    // Sorted canonical increasing-index order: BGParasite sorts before BGStrike_R.
     let pick_parasite = s.available_actions().into_iter()
         .find(|a| matches!(a, Action::PickGridCard { card, .. } if card.id == "BGParasite"))
         .unwrap();
     s.apply(&pick_parasite);
+    assert!(matches!(s.current_screen(), Screen::Grid { remaining: 1, .. }));
+
+    let pick_strike = s.available_actions().into_iter()
+        .find(|a| matches!(a, Action::PickGridCard { card, .. } if card.id == "BGStrike_R"))
+        .unwrap();
+    s.apply(&pick_strike);
 
     assert!(matches!(s.current_screen(), Screen::Map { .. }));
     assert_eq!(s.deck.len(), start_len - 2);
     assert_eq!(s.hp, start_hp - 2, "Removing BGParasite via Empty Cage still deals 2 HP loss");
 
     // Auto-remove when <= 2 purgeable cards exist.
-    let mut small = GameState::new_ironclad_game(21);
+    let mut small = new_game_at_map(21);
     small.deck = vec![make_card("BGStrike_R", 1, "ATTACK"), make_card("AscendersBane", -2, "CURSE")];
     trigger_gain_relic(&mut small, "BGEmpty Cage");
     assert!(matches!(small.current_screen(), Screen::Map { .. }));
@@ -127,7 +128,7 @@ fn empty_cage_removes_two_cards_and_auto_removes_small_decks() {
 #[test]
 fn pandoras_box_transforms_three_non_curse_cards_without_repicking_outputs() {
     // BGPandorasBox.java (onEquip, giveCards) + TransformPatch.java (getTransformableCards).
-    let mut s = GameState::new_ironclad_game(30);
+    let mut s = new_game_at_map(30);
     s.deck.push(make_card("BGParasite", -2, "CURSE"));
     let start_len = s.deck.len();
 
@@ -166,7 +167,7 @@ fn pandoras_box_transforms_three_non_curse_cards_without_repicking_outputs() {
 #[test]
 fn enchiridion_offers_five_distinct_rares_non_skippable_with_egg_preview() {
     // BGEnchiridion.java (onEquip, giveCards).
-    let mut s = GameState::new_ironclad_game(40);
+    let mut s = new_game_at_map(40);
     s.relics.push(make_relic("BGMolten Egg 2", 1));
     let deck_before = s.deck.len();
 
@@ -199,8 +200,8 @@ fn enchiridion_offers_five_distinct_rares_non_skippable_with_egg_preview() {
 }
 
 #[test]
-fn orrery_opens_three_card_packs_over_boss_relic_screen() {
-    // BGOrrery.java (onEquip): 3 card packs in CombatRewards.
+fn orrery_opens_four_card_packs_over_boss_relic_screen() {
+    // BGOrrery.java (onEquip): 3 explicit packs + 1 default setupItemReward pack in TreasureRoomBoss = 4 packs.
     let mut s = GameState::new_ironclad_game(50);
     let boss_card = make_card("BGBludgeon", 3, "ATTACK");
     s.push_screen(Screen::BossRelic {
@@ -213,7 +214,7 @@ fn orrery_opens_three_card_packs_over_boss_relic_screen() {
     let Screen::CombatRewards { rewards, .. } = s.current_screen() else {
         panic!("expected CombatRewards for Orrery, got {:?}", s.current_screen());
     };
-    assert_eq!(rewards.len(), 3);
+    assert_eq!(rewards.len(), 4, "BGOrrery grants 4 card packs in TreasureRoomBoss");
     assert!(rewards.iter().all(|r| r.reward_type == "CARD" && r.cards.len() == 3));
 
     // Take 1 card from pack 0, 1 card from pack 1, then Proceed to skip pack 2 -> returns to BossRelic!
@@ -236,7 +237,7 @@ fn orrery_opens_three_card_packs_over_boss_relic_screen() {
 #[test]
 fn calling_bell_grants_three_relics_then_curse_on_close_blocked_by_omamori_even_as_last_relic() {
     // BGCallingBell.java (onEquip, update): 3 relics in CombatRewards; Curse granted on close.
-    let mut s = GameState::new_ironclad_game(60);
+    let mut s = new_game_at_map(60);
     trigger_gain_relic(&mut s, "BGCalling Bell");
     let Screen::CombatRewards { rewards, curse_on_close, .. } = s.current_screen() else {
         panic!("expected CombatRewards, got {:?}", s.current_screen());
@@ -254,7 +255,7 @@ fn calling_bell_grants_three_relics_then_curse_on_close_blocked_by_omamori_even_
 
     // If BGOmamori is the LAST relic claimed from Calling Bell, BGOmamori equips BEFORE
     // GainRandomCurse runs and blocks the Curse!
-    let mut s2 = GameState::new_ironclad_game(61);
+    let mut s2 = new_game_at_map(61);
     let deck_before2 = s2.deck.len();
     s2.push_screen(Screen::CombatRewards {
         rewards: vec![
@@ -274,7 +275,7 @@ fn calling_bell_grants_three_relics_then_curse_on_close_blocked_by_omamori_even_
 #[test]
 fn tiny_house_offers_card_potion_three_gold_and_upgrade_reward() {
     // BGTinyHouse.java (onEquip) & TinyHouseUpgrade1Card.java (claimReward).
-    let mut s = GameState::new_ironclad_game(70);
+    let mut s = new_game_at_map(70);
     let gold_before = s.gold;
     let deck_before = s.deck.len();
 
@@ -315,7 +316,7 @@ fn tiny_house_offers_card_potion_three_gold_and_upgrade_reward() {
 #[test]
 fn war_paint_and_whetstone_upgrade_starter_plus_choice_and_gate_on_screen_and_targets() {
     // BGWarPaint.java (onRightClick) & BGWhetstone.java (onRightClick).
-    let mut s = GameState::new_ironclad_game(80);
+    let mut s = new_game_at_map(80);
     s.relics.push(make_relic("BGWar Paint", -1));
     s.relics.push(make_relic("BGWhetstone", -1));
     s.deck.push(make_card("BGShrug It Off", 1, "SKILL"));
@@ -348,7 +349,7 @@ fn war_paint_and_whetstone_upgrade_starter_plus_choice_and_gate_on_screen_and_ta
     assert!(s.deck.iter().all(|c| c.upgraded), "Auto-upgraded Strike + sole remaining Attack (Bash)");
 
     // No-op gate: War Paint / Whetstone not offered when all Skills / Attacks are already upgraded.
-    let mut no_targets = GameState::new_ironclad_game(81);
+    let mut no_targets = new_game_at_map(81);
     for c in &mut no_targets.deck {
         c.upgraded = true;
     }
@@ -356,4 +357,99 @@ fn war_paint_and_whetstone_upgrade_starter_plus_choice_and_gate_on_screen_and_ta
     no_targets.relics.push(make_relic("BGWhetstone", -1));
     assert!(use_relic_action(&no_targets, "BGWar Paint").is_none());
     assert!(use_relic_action(&no_targets, "BGWhetstone").is_none());
+}
+
+#[test]
+fn batch5_review_mod_fidelity_deck_advancement_transform_removal_cycling_and_grid_dedup() {
+    use sts_simulator::pool::Pool;
+
+    // 1. Tiny House & Calling Bell advance card_deck by the 3-card default pack discarded by
+    //    combatRewardScreen.open() -> rewards.clear().
+    let deck6 = vec![
+        "BGAnger".into(), "BGCleave".into(), "BGClothesline".into(),
+        "BGPommel Strike".into(), "BGShrug It Off".into(), "BGTwin Strike".into(),
+    ];
+    let mut th = GameState::new_ironclad_game(90);
+    th.reward_pools.as_mut().unwrap().card_deck = Pool::ordered(deck6.clone());
+    trigger_gain_relic(&mut th, "BGTiny House");
+    if let Screen::CombatRewards { rewards, .. } = th.current_screen() {
+        let offered: Vec<&str> = rewards[0].cards.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(offered, vec!["BGPommel Strike", "BGShrug It Off", "BGTwin Strike"],
+            "Tiny House card reward must be cards 4-6 after open()'s discarded default pack");
+    } else {
+        panic!("expected CombatRewards");
+    }
+
+    let mut cb = GameState::new_ironclad_game(91);
+    cb.reward_pools.as_mut().unwrap().card_deck = Pool::ordered(deck6);
+    trigger_gain_relic(&mut cb, "BGCalling Bell");
+    let next_card = cb.reward_pools.as_mut().unwrap().draw_card_reward(1).pop().unwrap();
+    assert_eq!(next_card.id, "BGPommel Strike", "Calling Bell must advance card_deck by 3");
+
+    // 2. Obtained relics & offered boss relics cycle without being removed from relic_deck/boss_relic_deck.
+    let mut cyc = GameState::new_ironclad_game(92);
+    let relic_len = cyc.reward_pools.as_ref().unwrap().relic_deck.len();
+    let boss_len = cyc.reward_pools.as_ref().unwrap().boss_relic_deck.len();
+    cyc.push_screen(Screen::BossRelic {
+        relics: vec![make_relic("BGSozu", -1), make_relic("BGEctoplasm", -1)],
+        cards: vec![],
+    });
+    cyc.apply(&Action::PickBossRelic { choice_index: 0 });
+    assert_eq!(cyc.reward_pools.as_ref().unwrap().relic_deck.len(), relic_len);
+    assert_eq!(cyc.reward_pools.as_ref().unwrap().boss_relic_deck.len(), boss_len);
+
+    // 3. TransformDeckCard removes the produced card from the reward deck (AbstractBGDungeon.getTransformedCardPatch).
+    let mut tr = GameState::new_ironclad_game(93);
+    let pools = tr.reward_pools.as_ref().unwrap();
+    let total_before = pools.card_deck.len() + pools.rare_deck.len();
+    tr.deck = vec![
+        make_card("BGStrike_R", 1, "ATTACK"),
+        make_card("BGDefend_R", 1, "SKILL"),
+        make_card("BGBash", 2, "ATTACK"),
+    ];
+    trigger_gain_relic(&mut tr, "BGPandora's Box"); // auto-transforms all 3
+    let pools_after = tr.reward_pools.as_ref().unwrap();
+    let total_after = pools_after.card_deck.len() + pools_after.rare_deck.len();
+    assert_eq!(total_after, total_before - 3, "Each transformed output must be removed from reward deck");
+
+    // 4. Enchiridion does not dedupe by ID (always draws 5 objects even if rare_deck has < 5).
+    let mut ench = GameState::new_ironclad_game(94);
+    ench.reward_pools.as_mut().unwrap().rare_deck = Pool::ordered(vec![
+        "BGBludgeon".into(), "BGFeed".into(), "BGOffer".into(),
+    ]);
+    trigger_gain_relic(&mut ench, "BGEnchiridion");
+    if let Screen::CardReward { cards, .. } = ench.current_screen() {
+        assert_eq!(cards.len(), 5, "Enchiridion always shows 5 cards without ID deduplication");
+    } else {
+        panic!("expected CardReward");
+    }
+
+    // 5. Multi-pick Grid canonicalization on non-contiguous duplicate deck [Defend, Strike, Defend, Bash]:
+    //    every distinct 2-card multiset is reached by EXACTLY 1 path (0 duplicates, 0 missed).
+    let mut g = GameState::new_ironclad_game(95);
+    g.deck = vec![
+        make_card("BGDefend_R", 1, "SKILL"),
+        make_card("BGStrike_R", 1, "ATTACK"),
+        make_card("BGDefend_R", 1, "SKILL"),
+        make_card("BGBash", 2, "ATTACK"),
+    ];
+    trigger_gain_relic(&mut g, "BGEmpty Cage");
+    let mut paths: Vec<Vec<String>> = Vec::new();
+    for a1 in g.available_actions() {
+        let mut s1 = g.clone();
+        s1.apply(&a1);
+        for a2 in s1.available_actions() {
+            let mut s2 = s1.clone();
+            s2.apply(&a2);
+            let mut rem: Vec<String> = s2.deck.iter().map(|c| c.id.clone()).collect();
+            rem.sort();
+            paths.push(rem);
+        }
+    }
+    // 4 cards with 1 pair {D, D, S, B} has 5 distinct 2-card remaining multisets:
+    // {D, D}, {D, S}, {D, B}, {S, B} -> wait: removing 2 from {B, D, D, S}:
+    // remove {B,D}->{D,S}; {B,S}->{D,D}; {D,D}->{B,S}; {D,S}->{B,D} => 4 distinct multisets!
+    let unique: HashSet<Vec<String>> = paths.iter().cloned().collect();
+    assert_eq!(paths.len(), 4, "No duplicate paths: got {:?}", paths);
+    assert_eq!(unique.len(), 4, "All 4 distinct multisets reachable");
 }

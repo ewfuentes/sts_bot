@@ -67,6 +67,8 @@ pub enum Effect {
     LoseHP(u16),
     GainGold(u16),
     LoseGold(u16),
+    /// Lose all current gold (`BGTombRedMask`).
+    LoseAllGold,
     /// Open a Grid screen to purge a card from the deck.
     PurgeFromDeck,
     /// Open a Grid screen to purge `count` cards from the deck (BGEmpty Cage); auto-purges if <= count.
@@ -106,6 +108,21 @@ pub enum Effect {
     GainRandomCurse,
     /// Pick one of N random cards to add to the deck.
     ChooseCardReward,
+    /// Pick one of 3 random Rare cards to add to the deck (BGNeowReward CHOOSE_RARE_CARD).
+    ChooseRareCardReward,
+    /// Pick one of 3 random Colorless cards to add to the deck (BGNeowReward CHOOSE_COLORLESS_CARD).
+    ChooseColorlessCardReward,
+    /// Open CombatRewards with `count` card packs (BGNeowReward CHOOSE_TWO_CARDS /
+    /// CHOOSE_TWO_COLORLESS_CARDS / CARD_GOLD_COMBO; `noCardsInRewards = true`).
+    OpenNeowCardRewards { count: u8, colorless: bool },
+    /// Draw `count` random cards from the reward deck, removing each from the deck, and add to master deck.
+    GainRandomCards(u8),
+    /// Draw `count` random colorless cards, removing each from the colorless deck, and add to master deck.
+    GainRandomColorlessCards(u8),
+    /// Draw 1 random rare card, removing it from the rare deck, and add to master deck.
+    GainRandomRareCard,
+    /// Open CombatRewards with 3 random potions (BGNeowReward THREE_POTIONS; also advances card_deck by 3).
+    OpenThreePotionsReward,
     /// Upgrade the first non-upgraded starter strike in the deck.
     UpgradeStrike,
     /// Remove the first starter strike from the deck.
@@ -128,7 +145,30 @@ pub enum Effect {
     /// Open a Grid screen to offer a card to the bonfire. Reward depends on rarity.
     BonfireOffer,
     /// Roll 1d6 and queue effects based on the result. Seed is injected at event setup.
-    EventDieRoll { seed: u64, outcomes: &'static [DieOutcome] },
+    /// `auto_apply_relics`: true for events where the mod automatically applies Abacus/Toolbox/
+    /// Gambling Chip (e.g. `BGLab`, `BGAccursedBlacksmith`), false for explicit-choice events
+    /// (e.g. `BGWheel of Change`, `BGScrapOoze`, `BGDeadAdventurer`).
+    EventDieRoll { seed: u64, outcomes: &'static [DieOutcome], auto_apply_relics: bool },
+    /// Reroll an event die via `BGGambling Chip` (once per event roll, no further reroll).
+    EventDieRollReroll { seed: u64, outcomes: &'static [DieOutcome] },
+    /// Choose any outcome on a multi-outcome event die roll after spending Gambler's Brew
+    /// (`BGGremlinWheelGame` `CUR_SCREEN.POTION`).
+    EventDieRollGamblersBrew { outcomes: &'static [DieOutcome] },
+    /// Scry up to `count` cards from the top of the draw pile (`BGGoldenEye`).
+    Scry(u8),
+    /// Discard a card during `Screen::ScrySelect`.
+    ScryDiscard(crate::types::Card),
+    /// Return kept cards to the top of the draw pile in original order when Scry finishes.
+    ScryFinish { kept: Vec<crate::types::Card> },
+    /// Open `BGTheCourier` Potion-vs-Relic selection menu.
+    OpenCourierChoice,
+    /// Reveal top of the relic deck for `BGTheCourier` (handling `BGOld Coin` -> `BGDiscardedOld Coin`).
+    CourierRevealRelic,
+    /// Reveal top of the potion deck for `BGTheCourier`.
+    CourierRevealPotion,
+    /// Hold a bought Courier potion while potion slots are full (`EntropicBrewPotionButton.SetupButton`)
+    /// so the player can use or discard an existing potion and claim it before continuing combat.
+    PendingCourierPotion(crate::types::Potion),
     /// Gain a specific potion into the first empty slot. Single funnel for every potion gain.
     GainPotion(crate::types::Potion),
     /// Gain a random potion from the potion pool into an empty slot (delegates to GainPotion).

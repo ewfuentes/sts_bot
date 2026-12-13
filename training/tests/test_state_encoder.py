@@ -529,3 +529,97 @@ def test_a_game_cut_off_mid_fight_ends_its_last_floor_at_zero_hp():
     states[-1] = make_map_state(floor=2, hp=5)
     targets = compute_targets(states, actions, results)
     assert [t.hp_at_floor_end for t in targets][-1] == 5
+
+
+def test_translator_scry_grid_and_courier_unconditional_click():
+    import json
+    import sys
+    from pathlib import Path
+    import sts_simulator as sts
+
+    glue_dir = str(Path(__file__).resolve().parents[2] / "glue")
+    if glue_dir not in sys.path:
+        sys.path.insert(0, glue_dir)
+    import translator
+
+    # 1. Scry GRID screen (any_number=True): translates to scry_select with original indices
+    #    and sends `choose {orig_idx}` for picks and `confirm` for Proceed.
+    cards = [
+        {"id": "BGStrike_R", "name": "Strike", "cost": 1, "type": "ATTACK", "upgrades": 0},
+        {"id": "BGDefend_R", "name": "Defend", "cost": 1, "type": "SKILL", "upgrades": 0},
+        {"id": "BGBash", "name": "Bash", "cost": 2, "type": "ATTACK", "upgrades": 0},
+    ]
+    raw_mid = {
+        "in_game": True,
+        "available_commands": ["choose", "confirm"],
+        "game_state": {
+            "current_hp": 8,
+            "max_hp": 8,
+            "gold": 0,
+            "floor": 1,
+            "act": 1,
+            "ascension_level": 0,
+            "deck": cards,
+            "relics": [{"id": "BGGoldenEye", "name": "Golden Eye", "counter": -1, "clickable": True, "pulsing": False}],
+            "potions": [{"id": "Potion Slot", "name": "Potion Slot"}],
+            "screen_type": "GRID",
+            "screen_state": {
+                "cards": cards,
+                "selected_cards": [cards[1]],  # Defend (orig idx 1) already selected
+                "any_number": True,
+                "for_purge": False,
+                "for_upgrade": False,
+                "for_transform": False,
+                "confirm_up": False,
+            },
+        },
+    }
+    translated = translator.translate_state(raw_mid)
+    assert translated["screen"]["type"] == "scry_select"
+    # Remaining card is Bash at original index 2; Strike(0) was skipped -> kept.
+    assert [idx for idx, _ in translated["screen"]["cards"]] == [2]
+    assert [c["id"] for c in translated["screen"]["kept"]] == ["BGStrike_R"]
+    pick_act = next(a for a in translated["actions"] if a["type"] == "pick_grid_card")
+    assert pick_act["choice_index"] == 2
+    assert translator.to_commod_command(pick_act, raw_mid) == "choose 2"
+    proceed_act = next(a for a in translated["actions"] if a["type"] == "proceed")
+    assert translator.to_commod_command(proceed_act, raw_mid) == "confirm"
+
+    # Parity with Rust GameState::from_json:
+    sim_state = sts.GameState.from_json(json.dumps(translated))
+    sim_actions = json.loads(sim_state.available_actions_json())
+    assert len(sim_actions) == 2  # PickGridCard(2) + Proceed
+    assert sim_actions[0]["type"] == "pick_grid_card"
+    assert sim_actions[0]["choice_index"] == 2
+    assert sim_actions[1]["type"] == "proceed"
+
+    # 2. BGTheCourier clickable at 0 gold when pulsing=True (matching BGTheCourier.onRightClick).
+    raw_courier = {
+        "in_game": True,
+        "available_commands": ["relic", "end"],
+        "game_state": {
+            "current_hp": 8,
+            "max_hp": 8,
+            "gold": 0,
+            "floor": 1,
+            "act": 1,
+            "ascension_level": 0,
+            "deck": cards,
+            "relics": [{"id": "BGTheCourier", "name": "The Courier", "counter": -1, "clickable": True, "pulsing": True}],
+            "potions": [{"id": "Potion Slot", "name": "Potion Slot"}],
+            "room_phase": "COMBAT",
+            "screen_type": "NONE",
+            "combat_state": {
+                "hand": [],
+                "draw_pile": [],
+                "discard_pile": [],
+                "exhaust_pile": [],
+                "player": {"block": 0, "energy": 3, "powers": []},
+                "monsters": [],
+                "turn": 1,
+            },
+        },
+    }
+    tr_courier = translator.translate_state(raw_courier)
+    assert any(a["type"] == "use_relic" and a["relic_id"] == "BGTheCourier" for a in tr_courier["actions"])
+

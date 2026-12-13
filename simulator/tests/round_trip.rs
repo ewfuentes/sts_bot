@@ -1,4 +1,4 @@
-use sts_simulator::{Action, GameState, MapNodeKind, Screen};
+use sts_simulator::{Action, GameState, Screen};
 
 #[test]
 fn deserialize_neow_fixture() {

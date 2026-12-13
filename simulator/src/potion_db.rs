@@ -94,6 +94,22 @@ pub fn lookup(id: &str) -> Option<&'static PotionInfo> {
     POTIONS.iter().find(|p| p.id == id)
 }
 
+/// Board Game mod shop/Courier gold price (`getPrice()` in `BoardGame/potions/*.java`).
+pub fn price_of(id: &str) -> u16 {
+    match id {
+        "BoardGame:BGGhostInAJar" => 4,
+        "BoardGame:BGBloodPotion"
+        | "BoardGame:BGCunningPotion"
+        | "BoardGame:BGDistilledChaos"
+        | "BoardGame:BGEntropicBrew"
+        | "BoardGame:BGFairyPotion"
+        | "BoardGame:BGGamblersBrew"
+        | "BoardGame:BGLiquidMemories"
+        | "BoardGame:BGSneckoOil" => 3,
+        _ => 2,
+    }
+}
+
 /// Sorted IDs of every potion a player can hold: implemented ones plus the potion pool.
 pub fn all_potion_ids() -> Vec<&'static str> {
     let mut ids: Vec<&'static str> = POTIONS.iter().map(|p| p.id)

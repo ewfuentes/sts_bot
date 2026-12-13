@@ -71,8 +71,8 @@ fn spin_wheel(seed: u64) -> (GameState, GameState) {
         .iter()
         .map(|o| {
             let effects = o.effects.iter().map(|e| match e {
-                sts_simulator::effects::Effect::EventDieRoll { outcomes, .. } =>
-                    sts_simulator::effects::Effect::EventDieRoll { seed, outcomes },
+                sts_simulator::effects::Effect::EventDieRoll { outcomes, auto_apply_relics, .. } =>
+                    sts_simulator::effects::Effect::EventDieRoll { seed, outcomes, auto_apply_relics: *auto_apply_relics },
                 other => other.clone(),
             }).collect();
             (o.label.to_string(), effects)

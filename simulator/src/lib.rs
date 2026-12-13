@@ -23,6 +23,6 @@ mod types;
 pub use action::Action;
 pub use map::{ActMap, MapNode, MapNodeKind};
 pub use rng::Rng;
-pub use screen::{HandCard, MapChoice, Reward, Screen, ShopCard, ShopPotion, ShopRelic, TargetReason};
+pub use screen::{EventOption, HandCard, MapChoice, Reward, Screen, ShopCard, ShopPotion, ShopRelic, TargetReason};
 pub use state::{scale_hp, GameState, RewardPools};
 pub use types::{Card, Monster, MonsterState, Power, Potion, Relic};

@@ -1,4 +1,4 @@
-use sts_simulator::{Action, Card, GameState, Screen};
+use sts_simulator::{Action, GameState, Screen};
 
 fn make_state_with_deck(cards: Vec<(&str, &str, bool)>) -> GameState {
     let deck: Vec<serde_json::Value> = cards

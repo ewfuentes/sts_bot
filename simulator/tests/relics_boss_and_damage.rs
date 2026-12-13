@@ -121,6 +121,7 @@ fn coffee_dripper_and_fusion_hammer_restrict_campfire_and_combo_proceeds() {
 
     // Both Coffee Dripper + Fusion Hammer: Proceed is exposed so Rest doesn't deadlock!
     let mut s3 = GameState::new_ironclad_game(3);
+    s3.screen.truncate(1);
     s3.relics.push(make_relic("BGCoffee Dripper"));
     s3.relics.push(make_relic("BGFusion Hammer"));
     s3.push_screen(Screen::Rest { options: vec!["rest".into(), "smith".into()] });
@@ -132,6 +133,7 @@ fn coffee_dripper_and_fusion_hammer_restrict_campfire_and_combo_proceeds() {
     // CampfireUI.initializeButtons: SmithOption is disabled when nothing in deck is upgradable.
     // Without relics -> only Rest; with Coffee Dripper -> Proceed (no dead-end empty Grid!).
     let mut s4 = GameState::new_ironclad_game(4);
+    s4.screen.truncate(1);
     for c in &mut s4.deck {
         c.upgraded = true;
     }
@@ -243,6 +245,7 @@ fn sozu_blocks_potions_from_rewards_shop_events_and_entropic_brew() {
     // BGSozu: blocks GainPotion everywhere; RewardItemPatch discards claimed potion rewards;
     // StorePotionPatch disables buying potions in Shop.
     let mut s = GameState::new_ironclad_game(40);
+    s.screen.truncate(1);
     s.relics.push(make_relic("BGSozu"));
     s.potions = vec![None, None];
     s.gold = 20;
