@@ -584,6 +584,7 @@ fn molten_and_toxic_eggs_spend_on_act1_elite_exempt_act2_elite_and_only_reset_sh
     state.push_screen(Screen::CombatRewards {
         rewards: vec![Reward::upgraded_card(vec![elite_attack.clone()])],
         from_elite: true,
+        curse_on_close: false,
     });
     state.apply(&Action::TakeRewardCard {
         card: elite_attack.clone(),
@@ -601,6 +602,7 @@ fn molten_and_toxic_eggs_spend_on_act1_elite_exempt_act2_elite_and_only_reset_sh
     state.push_screen(Screen::CombatRewards {
         rewards: vec![Reward::card(vec![act1_elite_attack.clone()])],
         from_elite: true,
+        curse_on_close: false,
     });
     state.apply(&Action::TakeRewardCard {
         card: act1_elite_attack,
@@ -626,6 +628,7 @@ fn molten_and_toxic_eggs_spend_on_act1_elite_exempt_act2_elite_and_only_reset_sh
     state.push_screen(Screen::CombatRewards {
         rewards: vec![Reward::card(vec![underlying_atk])],
         from_elite: false,
+        curse_on_close: false,
     });
 
     let mut atk1 = make_card("BGAnger", 0, "ATTACK");

@@ -47,7 +47,6 @@ class StateEncoderConfig(msgspec.Struct):
 VALUE_HEADS = ("gaussian", "outcome")
 
 
-
 def _device(embedding: nn.Embedding) -> torch.device:
     return embedding.weight.device
 
@@ -273,13 +272,16 @@ class StateEncoder(nn.Module):
         return tokens, mask
 
     def _featurize_relics(self, td: sts.TokenData) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """Relic tokens: ID + type embedding, plus Fourier-encoded counter/charge."""
+        """Relic tokens: ID + type embedding, plus Fourier-encoded counter and usable-now flag."""
         dev = self.device
         indices = torch.tensor(td.relic_indices, dtype=torch.long)
         if indices.ndim < 2 or indices.shape[1] == 0:
             return None
-        scalars = torch.tensor(td.relic_scalars, device=dev)
-        tokens = (fourier_encode(scalars, self.model_dim // 2)
+        scalars = torch.tensor(td.relic_scalars, device=dev)  # (batch, max_relics, 2): [counter, usable_now]
+        counter_enc = fourier_encode(scalars[..., 0], self.model_dim // 2)
+        usable_enc = fourier_encode(scalars[..., 1] * 100.0, self.model_dim // 2)
+        tokens = (counter_enc
+                  + usable_enc
                   + _embed(self.id_embeddings["relic"], indices)
                   + self._type_embed("relic"))
         mask = _padding_mask(td.relic_lengths, indices.shape[1], dev)

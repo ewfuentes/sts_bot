@@ -128,6 +128,8 @@ pub enum Action {
     UseRelic {
         relic_index: u8,
         relic_id: String,
+        #[serde(default)]
+        clickable_index: u8,
     },
     /// Explicitly lock in the tentative combat die roll to `roll` (1..=6),
     /// consuming The Abacus, Toolbox, or Gambler's Brew if `roll != initial_die_roll`.
@@ -177,7 +179,7 @@ impl Action {
             Action::EndTurn => "end".to_string(),
             Action::UsePotion { slot, .. } => format!("potion use {}", slot),
             Action::DiscardPotion { slot } => format!("potion discard {}", slot),
-            Action::UseRelic { relic_index, .. } => format!("relic {}", relic_index),
+            Action::UseRelic { clickable_index, .. } => format!("relic {}", clickable_index),
             Action::LockInDie { roll } => format!("lock_die {}", roll),
             Action::Proceed => "proceed".to_string(),
             Action::Skip => "skip".to_string(),

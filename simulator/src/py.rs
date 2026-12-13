@@ -1151,9 +1151,9 @@ struct TokenData {
     /// Relic ID indices: (batch, max_relics). Padded with 0.
     #[pyo3(get)]
     relic_indices: Vec<Vec<u32>>,
-    /// Relic effective counters/charges: (batch, max_relics). Padded with 0.0.
+    /// Relic state scalars: (batch, max_relics, 2) — `[effective_counter, usable_now]`. Padded with `[0.0, 0.0]`.
     #[pyo3(get)]
-    relic_scalars: Vec<Vec<f32>>,
+    relic_scalars: Vec<Vec<Vec<f32>>>,
     /// Number of relics per state: (batch,)
     #[pyo3(get)]
     relic_lengths: Vec<u32>,
@@ -1431,7 +1431,7 @@ fn extract_token_data(
     let mut deck_cards: Vec<Vec<u32>> = Vec::with_capacity(batch);
     let mut potion_out: Vec<Vec<u32>> = Vec::with_capacity(batch);
     let mut relic_out: Vec<Vec<u32>> = Vec::with_capacity(batch);
-    let mut relic_scalar_out: Vec<Vec<f32>> = Vec::with_capacity(batch);
+    let mut relic_scalar_out: Vec<Vec<Vec<f32>>> = Vec::with_capacity(batch);
     let mut pile_cards: Vec<Vec<u32>> = Vec::with_capacity(batch);
     let mut pile_types: Vec<Vec<u32>> = Vec::with_capacity(batch);
     let mut monster_counts = Vec::with_capacity(batch);
@@ -1484,7 +1484,8 @@ fn extract_token_data(
             let idx = relic_id_map.get(relic.id.as_str()).copied()
                 .ok_or_else(|| PyValueError::new_err(format!("Unknown relic ID: {}", relic.id)))?;
             r.push(idx);
-            rs.push(s.relic_effective_counter(ri));
+            let usable = if s.relic_usable_now(ri) { 1.0 } else { 0.0 };
+            rs.push(vec![s.relic_effective_counter(ri), usable]);
         }
         relic_out.push(r);
         relic_scalar_out.push(rs);
@@ -1615,7 +1616,7 @@ fn extract_token_data(
     let relic_lengths: Vec<u32> = relic_out.iter().map(|v| v.len() as u32).collect();
     let max_relics = relic_out.iter().map(|v| v.len()).max().unwrap_or(0);
     for v in &mut relic_out { v.resize(max_relics, 0); }
-    for v in &mut relic_scalar_out { v.resize(max_relics, 0.0); }
+    for v in &mut relic_scalar_out { v.resize(max_relics, vec![0.0, 0.0]); }
     for p in &mut pile_cards { p.resize(max_pile, 0); }
     for p in &mut pile_types { p.resize(max_pile, 0); }
     for m in &mut monster_ids_out { m.resize(max_m, 0); }

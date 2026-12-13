@@ -387,7 +387,7 @@ def test_relic_counters_are_network_inputs_when_enabled():
         [fresh, spent], sts.all_card_ids(), sts.all_monster_ids(),
         sts.all_power_ids(), sts.all_potion_ids(), sts.all_relic_ids(),
     )
-    assert td.relic_scalars == [[-1.0, 3.0], [-1.0, -2.0]]
+    assert td.relic_scalars == [[[-1.0, 0.0], [3.0, 0.0]], [[-1.0, 0.0], [-2.0, 0.0]]]
 
     # Counter changes alter outputs.
     torch.manual_seed(0)
@@ -441,11 +441,78 @@ def test_combat_relic_counter_updates_after_use_and_resets_after_fight():
         )
         return td.relic_scalars[0]
 
-    assert scalars(s) == [-1.0, 1.0]
+    assert scalars(s) == [[-1.0, 0.0], [1.0, 0.0]]
     s.apply(__import__("json").dumps({"type": "lock_in_die", "roll": 6}))
-    assert scalars(s) == [-1.0, 0.0]
+    # Locking to 6 grants BGTriggerAnyDieAbilityPower, making Loaded Die usable now (1.0),
+    # while Abacus drops from 1.0 to 0.0 uses.
+    assert scalars(s) == [[-1.0, 1.0], [0.0, 0.0]]
     post = s.post_combat(8)
-    assert scalars(post) == [-1.0, -1.0]
+    assert scalars(post) == [[-1.0, 0.0], [-1.0, 0.0]]
+
+
+def test_relic_usable_now_scalar_exposes_conditional_clickables_and_translator_rules():
+    # Batch 4 review fix #6: Centennial Puzzle / Self-Forming Clay / Mummified Hand have
+    # uses_left == 1 both before and after their condition triggers, so relic_scalars includes
+    # a second usable_now (0/1) scalar.
+    base = make_combat_state(relics=[
+        {"id": "BGCentennialPuzzle", "name": "Centennial Puzzle", "counter": -1},
+        {"id": "BGSelf Forming Clay", "name": "Self-Forming Clay", "counter": -1},
+        {"id": "BGMummified Hand", "name": "Mummified Hand", "counter": -1},
+    ])
+    d = __import__("json").loads(base.to_json())
+    d["screen"]["draw_pile"] = [{"id": "BGStrike_R", "name": "Strike", "cost": 1, "type": "ATTACK", "upgraded": False}]
+    d["screen"]["relic_states"] = [
+        {"uses_left": 1, "lost_hp_seen": False, "played_power_this_turn": False},
+        {"uses_left": 1, "lost_hp_seen": False, "played_power_this_turn": False},
+        {"uses_left": 1, "lost_hp_seen": False, "played_power_this_turn": False},
+    ]
+    unready = sts.GameState.from_json(__import__("json").dumps(d))
+    d["screen"]["relic_states"] = [
+        {"uses_left": 1, "lost_hp_seen": True, "played_power_this_turn": False},
+        {"uses_left": 1, "lost_hp_seen": True, "played_power_this_turn": False},
+        {"uses_left": 1, "lost_hp_seen": False, "played_power_this_turn": True},
+    ]
+    ready = sts.GameState.from_json(__import__("json").dumps(d))
+
+    td = sts.extract_token_data(
+        [unready, ready], sts.all_card_ids(), sts.all_monster_ids(),
+        sts.all_power_ids(), sts.all_potion_ids(), sts.all_relic_ids(),
+    )
+    assert td.relic_scalars == [
+        [[1.0, 0.0], [1.0, 0.0], [1.0, 0.0]],
+        [[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]],
+    ]
+
+    torch.manual_seed(0)
+    modern = StateEncoder(StateEncoderConfig(
+        model_dim=32, num_heads=2, num_layers=1, value_head="outcome",
+    )).eval()
+    with torch.no_grad():
+        out = modern([unready, ready])
+    assert not torch.allclose(out.outcome_logits[0], out.outcome_logits[1])
+
+    # Translator rules (Batch 4 review fix #8): Calipers offered even when not pulsing;
+    # Dead Branch omitted when exhaust pile is empty.
+    import sys
+    from pathlib import Path
+    glue_dir = str(Path(__file__).resolve().parents[2] / "glue")
+    if glue_dir not in sys.path:
+        sys.path.insert(0, glue_dir)
+    from translator import _clickable_relic_actions
+    acts = _clickable_relic_actions({
+        "room_phase": "COMBAT",
+        "relics": [
+            {"id": "BGCalipers", "name": "Calipers", "counter": -1, "clickable": True, "pulsing": False},
+            {"id": "BGDead Branch", "name": "Dead Branch", "counter": -1, "clickable": True, "pulsing": True},
+        ],
+        "combat_state": {
+            "hand": [], "draw_pile": [{"id": "BGStrike_R"}], "discard_pile": [], "exhaust_pile": [],
+            "player": {"block": 0, "energy": 3, "powers": []},
+            "monsters": [{"is_gone": False}],
+        },
+    })
+    assert [a["relic_id"] for a in acts] == ["BGCalipers"]
+    assert acts[0]["clickable_index"] == 0
 
 
 def test_a_game_cut_off_mid_fight_ends_its_last_floor_at_zero_hp():

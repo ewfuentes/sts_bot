@@ -1,19 +1,34 @@
-use crate::effects::{Effect, EffectTarget};
+use crate::effects::{Effect, EffectTarget, HandSelectAction, Pile};
 use crate::power_db::{Trigger, TriggeredEffect};
 use crate::screen::TargetReason;
 
+/// A roll-face rule for a `DieControlledRelic` (matches `faces` on `final_roll`).
+pub struct DieFaceRule {
+    pub faces: &'static [u8],
+    pub effects: &'static [Effect],
+}
+
 /// Specification for a `DieControlledRelic` (BoardGame/relics/DieControlledRelic.java).
 pub struct DieRelicSpec {
-    /// Die faces (1..=6) that trigger `effects` automatically on lock-in.
-    pub faces: &'static [u8],
-    /// Effects queued when `faces` matches `final_roll`.
-    pub effects: &'static [Effect],
-    /// Effects queued when activated via a wildcard (`activateDieAbility`).
+    /// Die-face rules checked automatically on lock-in.
+    pub face_rules: &'static [DieFaceRule],
+    /// Optional faces that grant a wildcard/trigger power on lock-in
+    /// (e.g. `(&[6], "BGTriggerAnyDieAbilityPower")`, `(&[4], "BGTrigger2DieAbilityPower")`,
+    /// `(&[1, 2], "BGTriggerCharonsAshesPower")`).
+    pub power_grant: Option<(&'static [u8], &'static str)>,
+    /// Effects queued when activated via `BGTriggerAnyDieAbilityPower` (`activateDieAbility`).
     pub wildcard_effects: &'static [Effect],
-    /// True if the relic implements `NilrysCodexCompatible` (eligible for `[2]`-wildcard).
-    pub nilrys_codex_compatible: bool,
-    /// Optional special face that grants a wildcard power on lock-in (e.g. `(6, "BGTriggerAnyDieAbilityPower")`).
-    pub wildcard_grant: Option<(u8, &'static str)>,
+    /// Effects queued when activated via `BGTrigger2DieAbilityPower` (`Trigger2Ability`).
+    /// Non-empty iff the relic implements `NilrysCodexCompatible`.
+    pub nilrys_effects: &'static [Effect],
+    /// True if right-clicking this relic cannot consume wildcard powers (BGDollysMirror).
+    pub cannot_copy: bool,
+}
+
+impl DieRelicSpec {
+    pub fn is_nilrys_compatible(&self) -> bool {
+        !self.nilrys_effects.is_empty()
+    }
 }
 
 pub struct RelicInfo {
@@ -32,26 +47,23 @@ const fn passive_relic(id: &'static str, triggers: &'static [TriggeredEffect]) -
     RelicInfo { id, triggers, initial_counter: None, on_equip: &[], combat_uses: 0, die_ability: None }
 }
 
-const fn die_relic(
-    id: &'static str,
-    faces: &'static [u8],
-    effects: &'static [Effect],
-    nilrys_codex_compatible: bool,
-) -> RelicInfo {
-    RelicInfo {
-        id,
-        triggers: &[],
-        initial_counter: None,
-        on_equip: &[],
-        combat_uses: 0,
-        die_ability: Some(DieRelicSpec {
-            faces,
-            effects,
-            wildcard_effects: effects,
-            nilrys_codex_compatible,
-            wildcard_grant: None,
-        }),
-    }
+macro_rules! die_relic {
+    ($id:expr, $faces:expr, $effects:expr, $nilrys:expr) => {
+        RelicInfo {
+            id: $id,
+            triggers: &[],
+            initial_counter: None,
+            on_equip: &[],
+            combat_uses: 0,
+            die_ability: Some(DieRelicSpec {
+                face_rules: &[DieFaceRule { faces: $faces, effects: $effects }],
+                power_grant: None,
+                wildcard_effects: $effects,
+                nilrys_effects: if $nilrys { $effects } else { &[] },
+                cannot_copy: false,
+            }),
+        }
+    };
 }
 
 static RELICS: &[RelicInfo] = &[
@@ -63,11 +75,11 @@ static RELICS: &[RelicInfo] = &[
         on_equip: &[],
         combat_uses: 0,
         die_ability: Some(DieRelicSpec {
-            faces: &[4, 5],
-            effects: &[Effect::Block(1)],
+            face_rules: &[DieFaceRule { faces: &[4, 5], effects: &[Effect::Block(1)] }],
+            power_grant: Some((&[6], "BGTriggerAnyDieAbilityPower")),
             wildcard_effects: &[Effect::Block(1)],
-            nilrys_codex_compatible: false,
-            wildcard_grant: Some((6, "BGTriggerAnyDieAbilityPower")),
+            nilrys_effects: &[],
+            cannot_copy: false,
         }),
     },
     passive_relic(
@@ -233,15 +245,38 @@ static RELICS: &[RelicInfo] = &[
         combat_uses: 0,
         die_ability: None,
     },
+    // ── Energy boss relics & damage modifiers (Batch 2) ──
+    passive_relic("BGCoffee Dripper", &[]),
+    passive_relic("BGFusion Hammer", &[]),
+    RelicInfo {
+        id: "BGCursed Key",
+        triggers: &[],
+        initial_counter: None,
+        on_equip: &[Effect::GainRandomCurse, Effect::GainRandomCurse],
+        combat_uses: 0,
+        die_ability: None,
+    },
+    passive_relic("BGEctoplasm", &[]),
+    RelicInfo {
+        id: "BGMarkOfPain",
+        triggers: &[],
+        initial_counter: None,
+        on_equip: &[Effect::SetMaxHp(6)],
+        combat_uses: 0,
+        die_ability: None,
+    },
+    passive_relic("BGSozu", &[]),
+    passive_relic("BGStrikeDummy", &[]),
+    passive_relic("BGWristBlade", &[]),
     // ── Die-modifier relics (once per combat; event integration in Batch 6) ──
     RelicInfo { id: "BGGambling Chip", triggers: &[], initial_counter: None, on_equip: &[], combat_uses: 1, die_ability: None },
     RelicInfo { id: "BGTheAbacus", triggers: &[], initial_counter: None, on_equip: &[], combat_uses: 1, die_ability: None },
     RelicInfo { id: "BGToolbox", triggers: &[], initial_counter: None, on_equip: &[], combat_uses: 1, die_ability: None },
     // ── Single-mode die-controlled relics (Batch 3a) ──
-    die_relic("BGCaptainsWheel", &[3], &[Effect::Block(3)], false),
-    die_relic("BGHappy Flower", &[3, 4], &[Effect::GainEnergy(1)], false),
-    die_relic("BGHornCleat", &[1, 2], &[Effect::Block(1)], true),
-    die_relic(
+    die_relic!("BGCaptainsWheel", &[3], &[Effect::Block(3)], false),
+    die_relic!("BGHappy Flower", &[3, 4], &[Effect::GainEnergy(1)], false),
+    die_relic!("BGHornCleat", &[1, 2], &[Effect::Block(1)], true),
+    die_relic!(
         "BGIncense Burner",
         &[6],
         &[Effect::ApplyPower {
@@ -249,11 +284,11 @@ static RELICS: &[RelicInfo] = &[
             power_id: "BGIntangible",
             amount: 1,
         }],
-        false,
+        false
     ),
-    die_relic("BGInkBottle", &[5, 6], &[Effect::Draw(1)], false),
-    die_relic("BGMercury Hourglass", &[1, 2], &[Effect::DamageFixedAll(1)], true),
-    die_relic(
+    die_relic!("BGInkBottle", &[5, 6], &[Effect::Draw(1)], false),
+    die_relic!("BGMercury Hourglass", &[1, 2], &[Effect::DamageFixedAll(1)], true),
+    die_relic!(
         "BGNecronomicon",
         &[1],
         &[Effect::ApplyPower {
@@ -261,37 +296,235 @@ static RELICS: &[RelicInfo] = &[
             power_id: "BGDoubleAttack",
             amount: 1,
         }],
-        false,
+        false
     ),
-    die_relic("BGOddly Smooth Stone", &[4], &[Effect::Block(2)], false),
-    die_relic(
+    die_relic!("BGOddly Smooth Stone", &[4], &[Effect::Block(2)], false),
+    die_relic!(
         "BGPen Nib",
         &[5],
         &[Effect::ApplyPowerTargetSelect { power_id: "BGVulnerable", amount: 1 }],
-        false,
+        false
     ),
-    die_relic("BGPocketwatch", &[3], &[Effect::Draw(3)], false),
-    die_relic(
+    die_relic!("BGPocketwatch", &[3], &[Effect::Draw(3)], false),
+    die_relic!(
         "BGRedMask",
         &[5, 6],
         &[Effect::ApplyPowerTargetSelect { power_id: "BGWeakened", amount: 1 }],
-        false,
+        false
     ),
-    die_relic(
+    die_relic!(
         "BGStoneCalendar",
         &[4],
         &[Effect::DamageFixedTargetSelect { amount: 4, reason: TargetReason::Pending }],
-        false,
+        false
     ),
-    die_relic("BGSundial", &[2], &[Effect::GainEnergy(2)], true),
-    die_relic(
+    die_relic!("BGSundial", &[2], &[Effect::GainEnergy(2)], true),
+    die_relic!(
         "BGTheBoot",
         &[4, 5, 6],
         &[Effect::DamageFixedTargetSelect { amount: 1, reason: TargetReason::Pending }],
-        false,
+        false
     ),
-    die_relic("BGTungstenRod", &[5], &[Effect::Block(3)], false),
-    die_relic("BGVajra", &[2], &[Effect::GainTemporaryStrength(1)], true),
+    die_relic!("BGTungstenRod", &[5], &[Effect::Block(3)], false),
+    die_relic!("BGVajra", &[2], &[Effect::GainTemporaryStrength(1)], true),
+    // ── Wildcard & multi-mode die-controlled relics (Batch 3b) ──
+    RelicInfo {
+        id: "BGDollysMirror",
+        triggers: &[],
+        initial_counter: None,
+        on_equip: &[],
+        combat_uses: 0,
+        die_ability: Some(DieRelicSpec {
+            face_rules: &[],
+            power_grant: Some((&[1], "BGTriggerAnyDieAbilityPower")),
+            wildcard_effects: &[],
+            nilrys_effects: &[],
+            cannot_copy: true,
+        }),
+    },
+    RelicInfo {
+        id: "BGNilry's Codex",
+        triggers: &[],
+        initial_counter: None,
+        on_equip: &[],
+        combat_uses: 0,
+        die_ability: Some(DieRelicSpec {
+            face_rules: &[DieFaceRule { faces: &[2], effects: &[Effect::Draw(1)] }],
+            power_grant: Some((&[4], "BGTrigger2DieAbilityPower")),
+            wildcard_effects: &[Effect::Draw(1)],
+            nilrys_effects: &[Effect::Draw(1)],
+            cannot_copy: false,
+        }),
+    },
+    RelicInfo {
+        id: "BGDuality",
+        triggers: &[],
+        initial_counter: None,
+        on_equip: &[],
+        combat_uses: 0,
+        die_ability: Some(DieRelicSpec {
+            face_rules: &[
+                DieFaceRule { faces: &[2], effects: &[Effect::Block(2)] },
+                DieFaceRule {
+                    faces: &[4],
+                    effects: &[Effect::DamageFixedTargetSelect { amount: 2, reason: TargetReason::Pending }],
+                },
+            ],
+            power_grant: None,
+            wildcard_effects: &[Effect::ChooseOne(&[
+                ("2 Block", &[Effect::Block(2)]),
+                ("2 Damage", &[Effect::DamageFixedTargetSelect { amount: 2, reason: TargetReason::Pending }]),
+            ])],
+            nilrys_effects: &[Effect::Block(2)],
+            cannot_copy: false,
+        }),
+    },
+    RelicInfo {
+        id: "BGGremlin Horn",
+        triggers: &[],
+        initial_counter: None,
+        on_equip: &[],
+        combat_uses: 0,
+        die_ability: Some(DieRelicSpec {
+            face_rules: &[
+                DieFaceRule { faces: &[4], effects: &[Effect::Draw(1)] },
+                DieFaceRule { faces: &[5], effects: &[Effect::GainEnergy(1)] },
+            ],
+            power_grant: None,
+            wildcard_effects: &[Effect::ChooseOne(&[
+                ("Draw 1", &[Effect::Draw(1)]),
+                ("Gain 1 Energy", &[Effect::GainEnergy(1)]),
+            ])],
+            nilrys_effects: &[],
+            cannot_copy: false,
+        }),
+    },
+    RelicInfo {
+        id: "BGSnecko Eye",
+        triggers: &[],
+        initial_counter: None,
+        on_equip: &[],
+        combat_uses: 0,
+        die_ability: Some(DieRelicSpec {
+            face_rules: &[
+                DieFaceRule { faces: &[1, 2], effects: &[Effect::Draw(2)] },
+                DieFaceRule { faces: &[3, 4], effects: &[Effect::GainEnergy(1)] },
+                DieFaceRule {
+                    faces: &[5, 6],
+                    effects: &[Effect::AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 1 }],
+                },
+            ],
+            power_grant: None,
+            wildcard_effects: &[Effect::ChooseOne(&[
+                ("Draw 2", &[Effect::Draw(2)]),
+                ("Gain 1 Energy", &[Effect::GainEnergy(1)]),
+                ("1 Dazed", &[Effect::AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 1 }]),
+            ])],
+            nilrys_effects: &[Effect::Draw(2)],
+            cannot_copy: false,
+        }),
+    },
+    RelicInfo {
+        id: "BGCharonsAshes",
+        triggers: &[],
+        initial_counter: None,
+        on_equip: &[],
+        combat_uses: 0,
+        die_ability: Some(DieRelicSpec {
+            face_rules: &[],
+            power_grant: Some((&[1, 2], "BGTriggerCharonsAshesPower")),
+            wildcard_effects: &[
+                Effect::SelectFromHand { min: 1, max: 1, action: HandSelectAction::Exhaust },
+                Effect::DamageFixedTargetSelect { amount: 2, reason: TargetReason::Pending },
+            ],
+            nilrys_effects: &[
+                Effect::SelectFromHand { min: 1, max: 1, action: HandSelectAction::Exhaust },
+                Effect::DamageFixedTargetSelect { amount: 2, reason: TargetReason::Pending },
+            ],
+            cannot_copy: false,
+        }),
+    },
+    // ── Combat clickable relics (Batch 4) ──
+    RelicInfo { id: "BGAkabeko", triggers: &[], initial_counter: None, on_equip: &[], combat_uses: 1, die_ability: None },
+    RelicInfo { id: "BGBlue Candle", triggers: &[], initial_counter: None, on_equip: &[], combat_uses: 1, die_ability: None },
+    RelicInfo { id: "BGCalipers", triggers: &[], initial_counter: None, on_equip: &[], combat_uses: 1, die_ability: None },
+    RelicInfo { id: "BGCentennialPuzzle", triggers: &[], initial_counter: None, on_equip: &[], combat_uses: 1, die_ability: None },
+    RelicInfo { id: "BGDead Branch", triggers: &[], initial_counter: None, on_equip: &[], combat_uses: 1, die_ability: None },
+    RelicInfo { id: "BGHolyWater", triggers: &[], initial_counter: None, on_equip: &[], combat_uses: 2, die_ability: None },
+    RelicInfo {
+        id: "BGMummified Hand",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::PlayerOnPlay { card_type: crate::card_db::CardType::Power },
+            effects: &[Effect::MarkPowerPlayedThisTurn],
+            front_effects: &[],
+        }],
+        initial_counter: None,
+        on_equip: &[],
+        combat_uses: 1,
+        die_ability: None,
+    },
+    RelicInfo { id: "BGNinjaScroll", triggers: &[], initial_counter: None, on_equip: &[], combat_uses: 1, die_ability: None },
+    RelicInfo { id: "BGRunic Pyramid", triggers: &[], initial_counter: None, on_equip: &[], combat_uses: 1, die_ability: None },
+    RelicInfo { id: "BGSelf Forming Clay", triggers: &[], initial_counter: None, on_equip: &[], combat_uses: 1, die_ability: None },
+    // ── Consumable boss relics & out-of-combat clickables (Batch 5) ──
+    RelicInfo {
+        id: "BGAstrolabe",
+        triggers: &[],
+        initial_counter: None,
+        on_equip: &[Effect::UpgradeFromDeckCount(3)],
+        combat_uses: 0,
+        die_ability: None,
+    },
+    RelicInfo {
+        id: "BGEmpty Cage",
+        triggers: &[],
+        initial_counter: None,
+        on_equip: &[Effect::PurgeFromDeckCount(2)],
+        combat_uses: 0,
+        die_ability: None,
+    },
+    RelicInfo {
+        id: "BGPandora's Box",
+        triggers: &[],
+        initial_counter: None,
+        on_equip: &[Effect::TransformFromDeckCount(3)],
+        combat_uses: 0,
+        die_ability: None,
+    },
+    RelicInfo {
+        id: "BGEnchiridion",
+        triggers: &[],
+        initial_counter: None,
+        on_equip: &[Effect::OpenEnchiridionReward],
+        combat_uses: 0,
+        die_ability: None,
+    },
+    RelicInfo {
+        id: "BGOrrery",
+        triggers: &[],
+        initial_counter: None,
+        on_equip: &[Effect::OpenOrreryRewards],
+        combat_uses: 0,
+        die_ability: None,
+    },
+    RelicInfo {
+        id: "BGCalling Bell",
+        triggers: &[],
+        initial_counter: None,
+        on_equip: &[Effect::OpenCallingBellRewards],
+        combat_uses: 0,
+        die_ability: None,
+    },
+    RelicInfo {
+        id: "BGTiny House",
+        triggers: &[],
+        initial_counter: None,
+        on_equip: &[Effect::OpenTinyHouseRewards],
+        combat_uses: 0,
+        die_ability: None,
+    },
+    passive_relic("BGWar Paint", &[]),
+    passive_relic("BGWhetstone", &[]),
 ];
 
 /// Collect triggered effects from all relics the player owns.
@@ -321,6 +554,60 @@ pub fn lookup(id: &str) -> Option<&'static RelicInfo> {
 /// Initial combat-scoped uses for a relic at battle start (0 if not combat-use-limited).
 pub fn combat_initial_uses(id: &str) -> u8 {
     lookup(id).map_or(0, |r| r.combat_uses)
+}
+
+/// True if this relic is a combat-scoped clickable relic activated via `Action::UseRelic`
+/// (Batch 4; does not force-lock the combat die roll).
+pub fn is_combat_clickable(id: &str) -> bool {
+    matches!(
+        id,
+        "BGAkabeko"
+            | "BGBlue Candle"
+            | "BGCalipers"
+            | "BGCentennialPuzzle"
+            | "BGDead Branch"
+            | "BGHolyWater"
+            | "BGMummified Hand"
+            | "BGNinjaScroll"
+            | "BGRunic Pyramid"
+            | "BGSelf Forming Clay"
+    )
+}
+
+/// True if this relic implements `ClickableRelic` (including `DieControlledRelic`)
+/// in the Board Game mod (`CommandExecutor.executeRelicCommand` indexes only these).
+pub fn is_clickable_relic_in_mod(id: &str) -> bool {
+    if lookup(id).is_some_and(|r| r.die_ability.is_some()) {
+        return true;
+    }
+    is_combat_clickable(id)
+        || is_out_of_combat_clickable(id)
+        || matches!(
+            id,
+            "BGGoldenEye"
+                | "BGRed Skull"
+                | "BGTheCourier"
+                | "BoardGame:BGMiracles"
+                | "BoardGame:BGShivs"
+        )
+}
+
+/// True if this relic is a one-time out-of-combat clickable relic (`BGWar Paint` / `BGWhetstone`).
+pub fn is_out_of_combat_clickable(id: &str) -> bool {
+    matches!(id, "BGWar Paint" | "BGWhetstone")
+}
+
+/// True if this relic grants +1 base energy per turn (the 6 BG energy boss relics).
+pub fn is_energy_boss_relic(id: &str) -> bool {
+    matches!(
+        id,
+        "BGCoffee Dripper"
+            | "BGFusion Hammer"
+            | "BGCursed Key"
+            | "BGEctoplasm"
+            | "BGMarkOfPain"
+            | "BGSozu"
+    )
 }
 
 /// Starter relics that every Ironclad run starts with (not in `pools::RELICS`).
