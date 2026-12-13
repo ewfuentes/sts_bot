@@ -76,8 +76,7 @@ def _check_output(out):
 
 
 def _outcome_model() -> StateEncoder:
-    return StateEncoder(StateEncoderConfig(model_dim=32, num_heads=4, num_layers=2, value_head="outcome",
-                                           card_ids=sts.all_card_ids()))
+    return StateEncoder(StateEncoderConfig(model_dim=32, num_heads=4, num_layers=2, value_head="outcome"))
 
 
 def test_forward_combat():
@@ -333,7 +332,7 @@ def test_boss_hp_scale_is_a_network_input():
     # Two states that differ only in the curriculum's boss HP scale.
     torch.manual_seed(0)
     model = StateEncoder(StateEncoderConfig(
-        model_dim=32, num_heads=2, num_layers=1, value_head="outcome", card_ids=sts.all_card_ids()))
+        model_dim=32, num_heads=2, num_layers=1, value_head="outcome"))
     model.eval()
     with torch.no_grad():
         out = model([make_combat_state(), make_combat_state(boss_hp_scale=0.2)])
@@ -360,7 +359,7 @@ def test_fourier_encoding_keeps_nearby_values_similar():
 def test_potions_and_relics_are_network_inputs(overrides):
     torch.manual_seed(0)
     model = StateEncoder(StateEncoderConfig(
-        model_dim=32, num_heads=2, num_layers=1, value_head="outcome", card_ids=sts.all_card_ids()))
+        model_dim=32, num_heads=2, num_layers=1, value_head="outcome"))
     model.eval()
     with torch.no_grad():
         out = model([make_combat_state(), make_combat_state(**overrides)])
@@ -371,7 +370,52 @@ def test_every_pool_potion_and_relic_has_an_embedding():
     import sts_simulator as sts
     potions, relics = set(sts.all_potion_ids()), set(sts.all_relic_ids())
     assert "BoardGame:BGFire Potion" in potions
-    assert {"BoardGame:BurningBlood", "BGAnchor", "BGBlood Vial", "BGBloodVial"} <= relics
+    assert {"BoardGame:BurningBlood", "BoardGame:BGTheDieRelic", "BGAnchor", "BGBlood Vial"} <= relics
+    assert "BGBloodVial" not in relics
+
+
+def test_relic_counters_are_network_inputs_when_enabled():
+    fresh = make_combat_state(relics=[
+        {"id": "BoardGame:BurningBlood", "name": "Burning Blood"},  # defaults counter=-1
+        {"id": "BGMolten Egg 2", "name": "Molten Egg", "counter": 3},
+    ])
+    spent = make_combat_state(relics=[
+        {"id": "BoardGame:BurningBlood", "name": "Burning Blood", "counter": -1},
+        {"id": "BGMolten Egg 2", "name": "Molten Egg", "counter": -2},
+    ])
+    td = sts.extract_token_data(
+        [fresh, spent], sts.all_card_ids(), sts.all_monster_ids(),
+        sts.all_power_ids(), sts.all_potion_ids(), sts.all_relic_ids(),
+    )
+    assert td.relic_scalars == [[-1.0, 3.0], [-1.0, -2.0]]
+
+    # Counter changes alter outputs.
+    torch.manual_seed(0)
+    modern = StateEncoder(StateEncoderConfig(
+        model_dim=32, num_heads=2, num_layers=1, value_head="outcome",
+    )).eval()
+    with torch.no_grad():
+        out_modern = modern([fresh, spent])
+    assert not torch.allclose(out_modern.outcome_logits[0], out_modern.outcome_logits[1])
+
+
+def test_translator_forwards_relic_counter():
+    import sys
+    from pathlib import Path
+    glue_dir = str(Path(__file__).resolve().parents[2] / "glue")
+    if glue_dir not in sys.path:
+        sys.path.insert(0, glue_dir)
+    from translator import _extract_persistent
+    out = _extract_persistent({
+        "relics": [
+            {"id": "BGMolten Egg 2", "name": "Molten Egg", "counter": 2},
+            {"id": "BGAnchor", "name": "Anchor"},
+        ],
+    })
+    assert out["relics"] == [
+        {"id": "BGMolten Egg 2", "name": "Molten Egg", "counter": 2},
+        {"id": "BGAnchor", "name": "Anchor", "counter": -1},
+    ]
 
 
 def test_a_game_cut_off_mid_fight_ends_its_last_floor_at_zero_hp():

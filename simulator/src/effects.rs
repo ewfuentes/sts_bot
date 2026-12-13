@@ -61,7 +61,10 @@ pub enum Effect {
     PurgeFromDeck,
     /// Open a Grid screen to upgrade a card from the deck.
     UpgradeFromDeck,
-    /// Gain a random relic from the relic pool.
+    /// Gain a specific relic by ID. Single funnel for every relic acquisition;
+    /// initial counters and on_equip effects hook in here starting in Batch 1.
+    GainRelic(String),
+    /// Gain a random relic from the relic pool (delegates to GainRelic).
     GainRandomRelic,
     /// Gain a random curse from the curse pool.
     GainRandomCurse,

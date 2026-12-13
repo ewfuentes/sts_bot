@@ -377,21 +377,10 @@ impl GameState {
                     update_monster_display(monster, info, actual_move);
                 }
             }
-
-            // Roll the die for turn 1 (as every turn: may pause for Gambler's
-            // Brew), then draw the opening hand of 5
-            self.effect_queue.push_back((Effect::RollDie, ResolvedTarget::NoTarget));
-            self.effect_queue.push_back((Effect::Draw(5), ResolvedTarget::NoTarget));
         }
 
-        // Start-of-combat relic triggers
-        for (effect, target) in crate::relic_db::collect_relic_triggered_effects(
-            power_db::Trigger::StartOfCombat, &self.relics,
-        ) {
-            self.effect_queue.push_back((effect, target));
-        }
-
-        // Monsters' starting powers
+        // Turn-1 order matches the mod (BGTheDieRelic.atTurnStartPostDraw):
+        // 1. Monsters' starting powers (usePreBattleAction)
         if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
             for (i, monster) in monsters.iter().enumerate() {
                 if let Some(info) = monster_db::lookup(&monster.id) {
@@ -402,8 +391,19 @@ impl GameState {
             }
         }
 
-        // One drain for the whole setup, so a pause for the turn-1 die roll
-        // holds everything queued behind it.
+        // 2. Start-of-combat relic triggers (atBattleStart: Anchor, Bag of Preparation, Lantern, ...)
+        for (effect, target) in crate::relic_db::collect_relic_triggered_effects(
+            power_db::Trigger::StartOfCombat, &self.relics,
+        ) {
+            self.effect_queue.push_back((effect, target));
+        }
+
+        // 3. Draw opening hand, then roll the die (atTurnStartPostDraw) so die-modifier
+        //    decisions see the drawn hand and starting powers.
+        self.effect_queue.push_back((Effect::Draw(5), ResolvedTarget::NoTarget));
+        self.effect_queue.push_back((Effect::RollDie, ResolvedTarget::NoTarget));
+
+        // One drain for the whole setup.
         self.drain_effect_queue();
     }
 
@@ -641,6 +641,14 @@ impl GameState {
         self.relics.iter().any(|r| r.id == id)
     }
 
+    /// Effective numeric counter/charge for the relic at `relic_idx`, used by
+    /// the neural network's `relic_scalars` feature. Combat-scoped uses override
+    /// the persistent `Relic.counter` during combat without mutating `self.relics`
+    /// (keeping `post_combat_key()` invariant).
+    pub fn relic_effective_counter(&self, relic_idx: usize) -> f32 {
+        self.relics.get(relic_idx).map_or(-1.0, |r| r.counter as f32)
+    }
+
     /// Infer the character from starter relics.
     fn infer_character(&self) -> Option<Character> {
         for relic in &self.relics {
@@ -854,8 +862,11 @@ impl GameState {
                                 }
                             }
                             "RELIC" => {
-                                if let Some(relic) = &reward.relic {
-                                    self.relics.push(relic.clone());
+                                let relic_id = reward.relic.as_ref().map(|r| r.id.clone());
+                                self.remove_reward(idx);
+                                taken = false; // already removed before draining on_equip
+                                if let Some(id) = relic_id {
+                                    self.gain_relic(id);
                                 }
                             }
                             "CARD" | "UPGRADED_CARD" | "RARE_CARD" => {
@@ -956,16 +967,11 @@ impl GameState {
             Action::BuyRelic { relic, price, .. } => {
                 if self.gold >= *price {
                     self.gold -= price;
-                    self.relics.push(Relic {
-                        id: relic.clone(),
-                        name: relic.clone(),
-                        counter: -1,
-                        clickable: false,
-                        pulsing: false,
-                    });
+                    let relic_id = relic.clone();
                     if let Screen::Shop { relics, .. } = self.current_screen_mut() {
-                        relics.retain(|r| r.id != *relic);
+                        relics.retain(|r| r.id != relic_id);
                     }
+                    self.gain_relic(relic_id);
                 }
             }
             Action::BuyPotion { potion, price, .. } => {
@@ -1004,20 +1010,23 @@ impl GameState {
                     let idx = *choice_index as usize;
                     let relics = relics.clone();
                     if idx < relics.len() {
-                        self.relics.push(relics[idx].clone());
+                        let chosen_id = relics[idx].id.clone();
                         // Remove all offered boss relics from the pool
                         if let Some(pools) = &mut self.reward_pools {
                             for r in &relics {
                                 pools.boss_relic_deck.remove(&r.id);
                             }
                         }
-                        // Clear relics from screen, check if done
+                        // Clear relics from screen (and pop if done) before running
+                        // on_equip effects, so screens pushed by Astrolabe/Empty Cage/etc.
+                        // sit on top of the underlying Map/BossRelic screen cleanly.
                         if let Screen::BossRelic { relics, cards } = self.current_screen_mut() {
                             relics.clear();
                             if cards.is_empty() {
                                 self.pop_screen();
                             }
                         }
+                        self.gain_relic(chosen_id);
                     }
                 }
             }
@@ -1034,19 +1043,12 @@ impl GameState {
                 self.pop_screen();
             }
             Action::OpenChest { .. } => {
-                // Draw a relic from the relic pool
-                if let Some(pools) = &mut self.reward_pools {
-                    if let Some(id) = pools.draw_relic() {
-                        self.relics.push(Relic {
-                            id: id.clone(),
-                            name: id,
-                            counter: -1,
-                            clickable: false,
-                            pulsing: false,
-                        });
-                    }
-                }
+                // Draw a relic from the relic pool, pop Treasure, then run GainRelic
+                let drawn = self.reward_pools.as_mut().and_then(|p| p.draw_relic());
                 self.pop_screen();
+                if let Some(id) = drawn {
+                    self.gain_relic(id);
+                }
             }
             Action::TravelTo { kind, choice_index, .. } => {
                 self.floor += 1;
@@ -1343,7 +1345,7 @@ impl GameState {
                     player_block, player_energy, player_powers, turn, ..
                 } = self.current_screen_mut()
                 {
-                    // Start of next turn:
+                    // Start of next turn (matches mod's atStartOfTurn -> draw -> atTurnStartPostDraw):
                     // 1. Reset energy and block
                     if !power_db::has_modifier(power_db::PowerModifier::PreventBlockDecay, player_powers) {
                         *player_block = 0;
@@ -1352,15 +1354,9 @@ impl GameState {
 
                     // 2. Turn += 1
                     *turn += 1;
-
-                    // 3. Roll the die (may pause for die-roll modification)
-                    self.effect_queue.push_back((Effect::RollDie, ResolvedTarget::NoTarget));
-
-                    // 4. Draw 5 cards (reshuffle if needed)
-                    self.effect_queue.push_back((Effect::Draw(5), ResolvedTarget::NoTarget));
                 }
 
-                // Queue start-of-turn power triggers (DemonForm, etc.)
+                // 3. Start-of-turn power triggers (DemonForm, clearing prior-turn BGIntangible, etc.)
                 if let Screen::Combat { player_powers, monsters, .. } = self.current_screen_mut() {
                     let triggered = power_db::collect_all_triggered_effects(
                         power_db::Trigger::PlayerStartOfTurn,
@@ -1370,8 +1366,11 @@ impl GameState {
                     queue_triggered(&mut self.effect_queue, triggered);
                 }
 
-                // Drain all — RollDie may pause for ConfirmDieRoll choice,
-                // remaining effects (Draw, triggers) resume when the choice resolves.
+                // 4. Draw 5 cards, then roll the die (atTurnStartPostDraw) so die-modifier
+                //    choices see the drawn hand and prior-turn BGIntangible is already cleared.
+                self.effect_queue.push_back((Effect::Draw(5), ResolvedTarget::NoTarget));
+                self.effect_queue.push_back((Effect::RollDie, ResolvedTarget::NoTarget));
+
                 self.drain_effect_queue();
             }
             Action::PickHandCard { choice_index, .. } => {
@@ -1610,6 +1609,12 @@ impl GameState {
     /// Add `card` to the deck through `Effect::AddCardToDeck`, from an action handler.
     fn add_card_to_deck(&mut self, card: Card) {
         self.effect_queue.push_front((Effect::AddCardToDeck(card), ResolvedTarget::NoTarget));
+        self.drain_effect_queue();
+    }
+
+    /// Gain a relic by ID through `Effect::GainRelic`, from an action handler.
+    fn gain_relic(&mut self, relic_id: String) {
+        self.effect_queue.push_front((Effect::GainRelic(relic_id), ResolvedTarget::NoTarget));
         self.drain_effect_queue();
     }
 
@@ -1905,7 +1910,7 @@ impl GameState {
             }
             Effect::GainEnergy(amount) => {
                 if let Some(Screen::Combat { player_energy, .. }) = find_combat_in(&mut self.screen) {
-                    *player_energy += amount;
+                    *player_energy = (*player_energy).saturating_add(*amount).min(MAX_ENERGY);
                 }
             }
             Effect::Heal(amount) => {
@@ -1940,16 +1945,19 @@ impl GameState {
                     return EffectResult::Paused;
                 }
             }
+            Effect::GainRelic(relic_id) => {
+                self.relics.push(Relic {
+                    id: relic_id.clone(),
+                    name: relic_id.clone(),
+                    counter: -1,
+                    clickable: false,
+                    pulsing: false,
+                });
+            }
             Effect::GainRandomRelic => {
                 if let Some(pools) = &mut self.reward_pools {
                     if let Some(relic_id) = pools.draw_relic() {
-                        self.relics.push(Relic {
-                            id: relic_id.clone(),
-                            name: relic_id,
-                            counter: -1,
-                            clickable: false,
-                            pulsing: false,
-                        });
+                        self.effect_queue.push_front((Effect::GainRelic(relic_id), ResolvedTarget::NoTarget));
                     }
                 }
             }
@@ -3528,6 +3536,8 @@ fn calculate_damage(base: i16, attacker_powers: &[crate::types::Power], defender
 /// Maximum value for the Strength power.
 const MAX_STRENGTH: i32 = 8;
 const MAX_BLOCK: u16 = 20;
+/// Maximum Energy in the Board Game (BGIceCream.EnergyPanelMaxEnergyPatch).
+const MAX_ENERGY: u8 = 6;
 
 /// Add or stack a power on a creature's power list.
 /// Strength is capped at MAX_STRENGTH.

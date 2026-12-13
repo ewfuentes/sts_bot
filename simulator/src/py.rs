@@ -1151,6 +1151,9 @@ struct TokenData {
     /// Relic ID indices: (batch, max_relics). Padded with 0.
     #[pyo3(get)]
     relic_indices: Vec<Vec<u32>>,
+    /// Relic effective counters/charges: (batch, max_relics). Padded with 0.0.
+    #[pyo3(get)]
+    relic_scalars: Vec<Vec<f32>>,
     /// Number of relics per state: (batch,)
     #[pyo3(get)]
     relic_lengths: Vec<u32>,
@@ -1385,12 +1388,11 @@ fn is_encoded_monster(m: &crate::types::Monster) -> bool {
 }
 
 /// Extract token data from a batch of GameStates.
-/// card_ids, monster_ids, and power_ids define the index mappings (must match the embedding tables).
+/// card_ids, monster_ids, power_ids, potion_ids, and relic_ids define the index
+/// mappings (must match the embedding tables).
 /// With `with_actions`, also extracts each state's legal actions (`action_counts`, `action_features`).
-/// `card_aliases` maps card IDs missing from `card_ids` to one that is in it.
 #[pyfunction]
-#[pyo3(signature = (states, card_ids, monster_ids, power_ids, potion_ids, relic_ids, with_actions=false, card_aliases=None))]
-#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (states, card_ids, monster_ids, power_ids, potion_ids, relic_ids, with_actions=false))]
 fn extract_token_data(
     states: Vec<PyRef<PyGameState>>,
     card_ids: Vec<String>,
@@ -1399,29 +1401,15 @@ fn extract_token_data(
     potion_ids: Vec<String>,
     relic_ids: Vec<String>,
     with_actions: bool,
-    card_aliases: Option<std::collections::HashMap<String, String>>,
 ) -> PyResult<TokenData> {
     use std::collections::HashMap;
 
-    let mut card_id_map: HashMap<&str, u32> = card_ids.iter().enumerate()
+    let card_id_map: HashMap<&str, u32> = card_ids.iter().enumerate()
         .map(|(i, s)| (s.as_str(), i as u32)).collect();
-    // Cards outside the vocabulary (e.g. added after a checkpoint was trained)
-    // read as a stand-in card that is in it.
-    for (alias, target) in card_aliases.iter().flatten() {
-        let idx = *card_id_map.get(target.as_str()).ok_or_else(|| {
-            PyValueError::new_err(format!("card alias {alias} -> {target}: {target} isn't in card_ids"))
-        })?;
-        if card_ids.iter().any(|c| c == alias) {
-            return Err(PyValueError::new_err(format!(
-                "card alias {alias} -> {target}: {alias} is already in card_ids")));
-        }
-        card_id_map.insert(alias.as_str(), idx);
-    }
     let potion_id_map: HashMap<&str, u32> = potion_ids.iter().enumerate()
         .map(|(i, s)| (s.as_str(), i as u32)).collect();
     let relic_id_map: HashMap<&str, u32> = relic_ids.iter().enumerate()
         .map(|(i, s)| (s.as_str(), i as u32)).collect();
-    let num_powers = power_ids.len();
     let power_id_map: HashMap<&str, u32> = power_ids.iter().enumerate()
         .map(|(i, s)| (s.as_str(), i as u32)).collect();
     let intent_map: HashMap<&str, u32> = [
@@ -1439,6 +1427,7 @@ fn extract_token_data(
     let mut deck_cards: Vec<Vec<u32>> = Vec::with_capacity(batch);
     let mut potion_out: Vec<Vec<u32>> = Vec::with_capacity(batch);
     let mut relic_out: Vec<Vec<u32>> = Vec::with_capacity(batch);
+    let mut relic_scalar_out: Vec<Vec<f32>> = Vec::with_capacity(batch);
     let mut pile_cards: Vec<Vec<u32>> = Vec::with_capacity(batch);
     let mut pile_types: Vec<Vec<u32>> = Vec::with_capacity(batch);
     let mut monster_counts = Vec::with_capacity(batch);
@@ -1486,12 +1475,15 @@ fn extract_token_data(
         }
         potion_out.push(p);
         let mut r = Vec::with_capacity(s.relics.len());
-        for relic in &s.relics {
+        let mut rs = Vec::with_capacity(s.relics.len());
+        for (ri, relic) in s.relics.iter().enumerate() {
             let idx = relic_id_map.get(relic.id.as_str()).copied()
                 .ok_or_else(|| PyValueError::new_err(format!("Unknown relic ID: {}", relic.id)))?;
             r.push(idx);
+            rs.push(s.relic_effective_counter(ri));
         }
         relic_out.push(r);
+        relic_scalar_out.push(rs);
 
         // Combat data, also while a sub-screen (target select, ...) is on top.
         if let Some(Screen::Combat {
@@ -1619,6 +1611,7 @@ fn extract_token_data(
     let relic_lengths: Vec<u32> = relic_out.iter().map(|v| v.len() as u32).collect();
     let max_relics = relic_out.iter().map(|v| v.len()).max().unwrap_or(0);
     for v in &mut relic_out { v.resize(max_relics, 0); }
+    for v in &mut relic_scalar_out { v.resize(max_relics, 0.0); }
     for p in &mut pile_cards { p.resize(max_pile, 0); }
     for p in &mut pile_types { p.resize(max_pile, 0); }
     for m in &mut monster_ids_out { m.resize(max_m, 0); }
@@ -1653,6 +1646,7 @@ fn extract_token_data(
         potion_indices: potion_out,
         potion_lengths,
         relic_indices: relic_out,
+        relic_scalars: relic_scalar_out,
         relic_lengths,
         deck_card_indices: deck_cards,
         deck_lengths,

@@ -5411,10 +5411,10 @@ fn states_loaded_without_move_orders_get_their_encounters_orders() {
 }
 
 #[test]
-fn turn_one_die_roll_offers_gamblers_brew_before_the_opening_hand() {
-    // The turn-1 roll goes through Effect::RollDie like every later turn, so
-    // Gambler's Brew can change it, and the opening draw and starting powers
-    // wait for the choice.
+fn turn_one_draws_opening_hand_and_starting_powers_before_die_roll() {
+    // Matches the mod (BGTheDieRelic.atTurnStartPostDraw): monster starting
+    // powers, StartOfCombat relics, and the opening draw resolve before the
+    // turn-1 die roll, so Gambler's Brew decisions see the drawn hand.
     let json = serde_json::json!({
         "hp": 10, "max_hp": 10, "gold": 0, "floor": 1, "act": 1, "ascension": 0,
         "deck": [
@@ -5439,8 +5439,9 @@ fn turn_one_die_roll_offers_gamblers_brew_before_the_opening_hand() {
     };
     let change = choices.iter().position(|(label, _)| label == "Change to 6").unwrap();
     let Some(Screen::Combat { hand, monsters, .. }) = state.screen.iter().rev().nth(1) else { panic!() };
-    assert!(hand.is_empty(), "the opening hand waits for the roll");
-    assert!(monsters[0].powers.is_empty(), "starting powers wait for the roll");
+    assert_eq!(hand.len(), 2, "opening hand is drawn before Gambler's Brew choice");
+    assert!(monsters[0].powers.iter().any(|p| p.id == "Ritual"),
+        "monster starting powers resolve before die roll");
 
     state.apply(&Action::PickChoice { label: "Change to 6".into(), choice_index: change as u8 });
     let Screen::Combat { hand, monsters, die_roll, .. } = state.current_screen() else { panic!() };

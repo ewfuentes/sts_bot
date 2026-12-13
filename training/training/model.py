@@ -39,29 +39,13 @@ class StateEncoderConfig(msgspec.Struct):
     num_layers: int
     # "gaussian": legacy (mean, log_var) regression of floor + hp/max_hp.
     # "outcome": classification over outcome classes plus an auxiliary HP head.
-    # Defaults to "gaussian" so checkpoints saved before this field existed still load.
     value_head: str = "gaussian"
-    # Policy head over legal actions (prior for the search). Defaults to False
-    # so checkpoints saved before this field existed still load.
+    # Policy head over legal actions (prior for the search).
     policy_head: bool = False
-    # Card vocabulary: card_id_embedding's row order. None means LEGACY_CARD_IDS,
-    # the vocabulary of checkpoints saved before it was recorded: they unpickle
-    # with this default, so it can't be the current vocabulary. New models
-    # should pass card_ids=sts.all_card_ids(), or new cards read as stand-ins.
-    card_ids: list[str] | None = None
 
 
 VALUE_HEADS = ("gaussian", "outcome")
 
-# Cards added to the simulator after a model's vocabulary was fixed, and the
-# card each reads as for a model that doesn't know it.
-CARD_STAND_INS = {
-    curse: "AscendersBane"
-    for curse in ["BGInjury", "BGClumsy", "BGParasite", "BGRegret", "BGWrithe",
-                  "BGDoubt", "BGPain", "BGShame", "BGDecay"]
-}
-# The card vocabulary before it was recorded in checkpoints.
-LEGACY_CARD_IDS = sorted(set(sts.all_card_ids()) - set(CARD_STAND_INS))
 
 
 def _device(embedding: nn.Embedding) -> torch.device:
@@ -217,12 +201,8 @@ class StateEncoder(nn.Module):
         self.idx_from_token_type = {x: i for i, x in enumerate(TOKEN_TYPES)}
         self.token_type_embedding = nn.Embedding(len(TOKEN_TYPES), self.model_dim)
 
-        card_ids = config.card_ids if config.card_ids is not None else LEGACY_CARD_IDS
-        self.idx_from_card_id = {x: i for i, x in enumerate(card_ids)}
+        self.idx_from_card_id = {x: i for i, x in enumerate(sts.all_card_ids())}
         self.card_id_embedding = nn.Embedding(len(self.idx_from_card_id), self.model_dim)
-        # Simulator cards this vocabulary lacks, read as a stand-in it has.
-        self.card_aliases = {card: stand_in for card, stand_in in CARD_STAND_INS.items()
-                             if card not in self.idx_from_card_id and stand_in in self.idx_from_card_id}
 
         self.idx_from_monster_id = {x: i for i, x in enumerate(sts.all_monster_ids())}
         self.monster_id_embedding = nn.Embedding(len(self.idx_from_monster_id), self.model_dim)
@@ -246,8 +226,8 @@ class StateEncoder(nn.Module):
         # potion's token instead.
         self.has_policy_head = config.policy_head
         if config.policy_head:
-            num_kinds, num_labels, num_map_kinds = sts.action_vocab_sizes()
-            self.action_kind_embedding = nn.Embedding(num_kinds, self.model_dim)
+            num_action_kinds, num_labels, num_map_kinds = sts.action_vocab_sizes()
+            self.action_kind_embedding = nn.Embedding(num_action_kinds, self.model_dim)
             self.action_label_embedding = nn.Embedding(num_labels, self.model_dim)
             self.action_map_embedding = nn.Embedding(num_map_kinds, self.model_dim)
             self.policy_head = mlp_head(1)
@@ -290,6 +270,19 @@ class StateEncoder(nn.Module):
             return None
         tokens = _embed(self.id_embeddings[token_type], indices) + self._type_embed(token_type)
         mask = _padding_mask(lengths, indices.shape[1], dev)
+        return tokens, mask
+
+    def _featurize_relics(self, td: sts.TokenData) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Relic tokens: ID + type embedding, plus Fourier-encoded counter/charge."""
+        dev = self.device
+        indices = torch.tensor(td.relic_indices, dtype=torch.long)
+        if indices.ndim < 2 or indices.shape[1] == 0:
+            return None
+        scalars = torch.tensor(td.relic_scalars, device=dev)
+        tokens = (fourier_encode(scalars, self.model_dim // 2)
+                  + _embed(self.id_embeddings["relic"], indices)
+                  + self._type_embed("relic"))
+        mask = _padding_mask(td.relic_lengths, indices.shape[1], dev)
         return tokens, mask
 
     def _featurize_deck(self, td: sts.TokenData, batch: int) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -425,8 +418,7 @@ class StateEncoder(nn.Module):
                                     list(self.idx_from_power_id.keys()),
                                     list(self.idx_from_potion_id.keys()),
                                     list(self.idx_from_relic_id.keys()),
-                                    with_actions=self.has_policy_head,
-                                    card_aliases=self.card_aliases)
+                                    with_actions=self.has_policy_head)
         batch = len(states)
         all_tokens = []
         all_masks = []
@@ -445,7 +437,7 @@ class StateEncoder(nn.Module):
         add("player", self._featurize_player_scalars(td, batch))
         add("deck", self._featurize_deck(td, batch))
         add("potion", self._featurize_id_set(td.potion_indices, td.potion_lengths, "potion"))
-        add("relic", self._featurize_id_set(td.relic_indices, td.relic_lengths, "relic"))
+        add("relic", self._featurize_relics(td))
         add("combat", self._featurize_combat_scalars(td, batch))
         add("piles", self._featurize_card_piles(td, batch))  # hand cards first
         add("monsters", self._featurize_monsters(td, batch))
