@@ -9,6 +9,9 @@ pub enum Trigger {
     OnExhaust,
     OnDraw { card_type: crate::card_db::CardType },
     OnShuffle,
+    /// Fires at end of player turn BEFORE in-hand end-of-turn cards (Metallicize).
+    PlayerEndOfTurnPreCards,
+    /// Fires at end of player turn AFTER in-hand end-of-turn cards (Combust, wildcard fallbacks, etc.).
     PlayerEndOfTurn,
     PlayerStartOfTurn,
     MonsterEndOfTurn,
@@ -100,7 +103,7 @@ static POWERS: &[PowerInfo] = &[
     PowerInfo {
         id: "Metallicize",
         triggers: &[TriggeredEffect {
-            trigger: Trigger::PlayerEndOfTurn,
+            trigger: Trigger::PlayerEndOfTurnPreCards,
             effects: &[Effect::Block(0)],
             front_effects: &[],
         }],
@@ -137,6 +140,29 @@ static POWERS: &[PowerInfo] = &[
         id: "Barricade",
         triggers: &[],
         modifiers: &[PowerModifier::PreventBlockDecay],
+    },
+    PowerInfo {
+        id: "Blur",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::PlayerStartOfTurn,
+            effects: &[Effect::ApplyPower {
+                target: crate::effects::EffectTarget::_Self,
+                power_id: "Blur",
+                amount: -1,
+            }],
+            front_effects: &[],
+        }],
+        modifiers: &[PowerModifier::PreventBlockDecay],
+    },
+    PowerInfo {
+        id: "BGAkabeko",
+        triggers: &[],
+        modifiers: &[],
+    },
+    PowerInfo {
+        id: "BGOneTurnRetain Cards",
+        triggers: &[],
+        modifiers: &[],
     },
     PowerInfo {
         id: "BGJuggernaut",
@@ -181,6 +207,30 @@ static POWERS: &[PowerInfo] = &[
             effects: &[Effect::RemoveTriggerDiePower {
                 power_id: "BGTriggerAnyDieAbilityPower",
                 activate_fallback: true,
+            }],
+            front_effects: &[],
+        }],
+        modifiers: &[],
+    },
+    PowerInfo {
+        id: "BGTrigger2DieAbilityPower",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::PlayerEndOfTurn,
+            effects: &[Effect::RemoveTriggerDiePower {
+                power_id: "BGTrigger2DieAbilityPower",
+                activate_fallback: true,
+            }],
+            front_effects: &[],
+        }],
+        modifiers: &[],
+    },
+    PowerInfo {
+        id: "BGTriggerCharonsAshesPower",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::PlayerEndOfTurn,
+            effects: &[Effect::RemoveTriggerDiePower {
+                power_id: "BGTriggerCharonsAshesPower",
+                activate_fallback: false,
             }],
             front_effects: &[],
         }],

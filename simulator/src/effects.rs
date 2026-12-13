@@ -41,6 +41,8 @@ pub enum Effect {
     DamageAll(i16),
     /// Deal damage to a single target equal to a value derived from game state.
     DamageBasedOn(DamageSource),
+    /// Same as `DamageBasedOn` with an added relic attack bonus (Strike Dummy / Wrist Blade).
+    DamageBasedOnWithBonus { source: DamageSource, bonus: i16 },
     /// If the target monster is dead, gain Strength (capped).
     StrengthIfTargetDead(i16),
     Block(i16),
@@ -60,15 +62,39 @@ pub enum Effect {
     /// Reset player block to 0 at start of turn unless PreventBlockDecay (Barricade/Blur) is active.
     DecayPlayerBlock,
     Heal(u16),
+    /// Set player max HP (clamping current HP <= max HP; used by BGMarkOfPain).
+    SetMaxHp(u16),
     LoseHP(u16),
     GainGold(u16),
     LoseGold(u16),
     /// Open a Grid screen to purge a card from the deck.
     PurgeFromDeck,
+    /// Open a Grid screen to purge `count` cards from the deck (BGEmpty Cage); auto-purges if <= count.
+    PurgeFromDeckCount(u8),
     /// Open a skippable Grid screen to purge a card from the deck (BGPeace Pipe).
     PurgeFromDeckOptional,
     /// Open a Grid screen to upgrade a card from the deck.
     UpgradeFromDeck,
+    /// Open a Grid screen to upgrade `count` cards from the deck (BGAstrolabe); auto-upgrades if <= count.
+    UpgradeFromDeckCount(u8),
+    /// Open a Grid screen to upgrade 1 card of a specific type (BGWar Paint Skill / BGWhetstone Attack); auto-upgrades if <= 1.
+    UpgradeFromDeckFiltered(crate::card_db::CardType),
+    /// Upgrade the first non-upgraded starter Defend in the deck (BGWar Paint).
+    UpgradeStarterDefend,
+    /// Mark a persistent relic permanently used up (`counter = -2`; BGWar Paint / BGWhetstone).
+    MarkRelicUsedUp(&'static str),
+    /// Activate an out-of-combat clickable relic (BGWar Paint / BGWhetstone) by index in `GameState.relics`.
+    ActivateOutOfCombatRelic { relic_index: u8 },
+    /// Open a Grid screen to transform `count` non-curse cards from the deck (BGPandora's Box); auto-transforms if <= count.
+    TransformFromDeckCount(u8),
+    /// Open BGEnchiridion's non-skippable 5-Rare card reward screen.
+    OpenEnchiridionReward,
+    /// Open BGOrrery's 3-pack card reward screen.
+    OpenOrreryRewards,
+    /// Open BGCalling Bell's 3-relic reward screen (grants 1 Curse on close).
+    OpenCallingBellRewards,
+    /// Open BGTiny House's 4-item reward screen (Card + Potion + 3 Gold + Upgrade 1).
+    OpenTinyHouseRewards,
     /// Gain a specific relic by ID. Single funnel for every relic acquisition
     /// (sets initial_counter, initializes combat uses if in combat, queues on_equip).
     GainRelic(String),
@@ -147,9 +173,26 @@ pub enum Effect {
         per_card: &'static [Effect],
         exhaust_matched: bool,
     },
+    /// Same as `ForEachInHand` with an added relic attack bonus (Strike Dummy / Wrist Blade).
+    ForEachInHandWithBonus {
+        filter: HandFilter,
+        per_card: &'static [Effect],
+        exhaust_matched: bool,
+        bonus: i16,
+    },
     /// Present the player with a choice between N named effect lists.
     /// Each entry is (label, effects). The player picks one and those effects are queued.
     ChooseOne(&'static [(&'static str, &'static [Effect])]),
+    /// Same as `ChooseOne` with an added relic attack bonus applied to nested damage effects.
+    ChooseOneWithBonus {
+        options: &'static [(&'static str, &'static [Effect])],
+        bonus: i16,
+    },
+    /// Same as `ChooseOne`, resolving `TargetReason::Pending` inside nested options to `TargetReason::Relic(relic_id)`.
+    ChooseOneForRelic {
+        options: &'static [(&'static str, &'static [Effect])],
+        relic_id: String,
+    },
     /// X-cost: present choices for spending 0..=current_energy. Per-energy effects are
     /// repeated (energy_spent + bonus) times. Energy is deducted.
     XCost {
@@ -189,9 +232,13 @@ pub enum Effect {
     /// Push a TargetSelect screen for the player to choose an enemy target,
     /// then apply a power to the chosen target (used by Weak/Fear potions).
     ApplyPowerTargetSelect { power_id: &'static str, amount: i16 },
-    /// Push a TargetSelect screen for a shiv attack: Damage(1) + TickDownAttackPowers.
-    /// Snapshots weak/vuln state when executed (used by Cunning Potion).
+    /// Push a TargetSelect screen for a shiv attack: ShivOnUseCard + Damage(1) + TickDownAttackPowers.
+    /// Snapshots weak/vuln state when executed (used by Cunning Potion and BGNinjaScroll).
     ShivTargetSelect,
+    /// Fire `UseCardAction.<init>` side effects for a Shiv attack (`BGShivSurrogate`, type ATTACK):
+    /// queues `PlayerOnPlay { Attack }` monster powers (`BGSharpHide`) and `BGAkabekoPower.onUseCard`
+    /// (`addToBot` Strength removal behind any already-queued subsequent Shivs).
+    ShivOnUseCard,
     /// After an Attack card resolves: tick down player's BGWeakened and
     /// monsters' BGVulnerable. Only ticks powers that were present before
     /// the card was played. `vuln_mask` is a bitmask of monster indices
@@ -223,8 +270,22 @@ pub enum Effect {
     ActivateDieRelic { relic_index: u8 },
     /// Remove a wildcard die trigger power, optionally firing its onRemove fallback.
     RemoveTriggerDiePower { power_id: &'static str, activate_fallback: bool },
-    /// End-of-player-turn phase (relic EOT, power EOT, hand discard/ethereal/retain).
+    /// End-of-player-turn phase (relic EOT, power EOT).
     EndPlayerTurn,
+    /// End-of-turn hand processing (in-hand card triggers, retain, ethereal exhaust, discard).
+    DiscardHandAtEndOfTurn,
+    /// Finish end-of-turn hand discard after `HandSelectAction::Retain` chose hand indices to keep.
+    DiscardUnretainedHand(Vec<u8>),
+    /// Activate a combat-scoped clickable relic (Batch 4) by index in `GameState.relics`.
+    ActivateCombatRelic { relic_index: u8 },
+    /// Apply BGAkabekoPower (+1 real Strength if below MAX_STRENGTH, recording gain in power amount).
+    ApplyAkabeko,
+    /// Consume BGAkabekoPower after an Attack card or Shiv resolves (removes recorded Strength + power).
+    ConsumeAkabeko,
+    /// Draw 1 card per card currently in the exhaust pile (BGDead Branch).
+    DrawPerExhausted,
+    /// Record that a Power card was played this turn on owned BGMummified Hand relic states.
+    MarkPowerPlayedThisTurn,
     /// Monster turn phase (block decay, monster moves, monster EOT, next-move update).
     RunMonsterTurns,
     /// Start-of-next-player-turn phase (block decay, turn++, RechargeEnergy, start powers, Draw, RollDie).
@@ -252,13 +313,14 @@ pub enum Effect {
 }
 
 /// What to do with cards selected from hand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum HandSelectAction {
     #[default]
     Exhaust,
     Discard,
     Upgrade,
     PutOnTopOfDraw,
+    Retain,
 }
 
 /// Which pile to add a card to.

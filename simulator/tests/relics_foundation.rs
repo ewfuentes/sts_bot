@@ -8,43 +8,9 @@ use sts_simulator::{pools, relic_db, Action, Card, GameState, HandCard, Screen};
 /// that do not yet have `relic_db::RELICS` entries (or are handled outside `relic_db`
 /// like `BGRegal Pillow` in Action::Rest). Shrinks with every batch until empty.
 const UNIMPLEMENTED_RELICS: &[&str] = &[
-    // Regular pool (remaining after Batch 1)
-    "BGAkabeko",
-    "BGBlue Candle",
-    "BGCalipers",
-    "BGCentennialPuzzle",
-    "BGCharonsAshes",
-    "BGDead Branch",
-    "BGDollysMirror",
-    "BGDuality",
+    // Regular pool (remaining after Batch 5)
     "BGGoldenEye",
-    "BGGremlin Horn",
-    "BGMummified Hand",
-    "BGNilry's Codex",
-    "BGNinjaScroll",
-    "BGRunic Pyramid",
-    "BGSelf Forming Clay",
-    "BGStrikeDummy",
     "BGTheCourier",
-    "BGWar Paint",
-    "BGWhetstone",
-    // Boss pool
-    "BGAstrolabe",
-    "BGCalling Bell",
-    "BGCoffee Dripper",
-    "BGCursed Key",
-    "BGEctoplasm",
-    "BGEmpty Cage",
-    "BGEnchiridion",
-    "BGFusion Hammer",
-    "BGHolyWater",
-    "BGMarkOfPain",
-    "BGOrrery",
-    "BGPandora's Box",
-    "BGSnecko Eye",
-    "BGSozu",
-    "BGTiny House",
-    "BGWristBlade",
 ];
 
 #[test]

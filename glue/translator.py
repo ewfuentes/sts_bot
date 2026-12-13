@@ -135,6 +135,19 @@ def to_commod_command(action, raw_state):
         return f"potion discard {action['slot']}"
 
     if atype == "use_relic":
+        if "clickable_index" in action:
+            return f"relic {action['clickable_index']}"
+        relics = raw_state.get("game_state", {}).get("relics", []) if isinstance(raw_state, dict) else []
+        target_idx = action.get("relic_index")
+        target_id = action.get("relic_id") or action.get("relic", {}).get("id")
+        clickable_index = 0
+        for i, relic in enumerate(relics):
+            if relic.get("clickable", False):
+                if (target_idx is not None and i == target_idx) or (
+                    target_idx is None and target_id is not None and relic.get("id") == target_id
+                ):
+                    return f"relic {clickable_index}"
+                clickable_index += 1
         return f"relic {action['relic_index']}"
 
     if atype == "debug":
@@ -154,7 +167,13 @@ def _extract_persistent(game):
         "ascension": game.get("ascension_level"),
         "deck": [_translate_card(c) for c in game.get("deck", [])],
         "relics": [
-            {"id": r["id"], "name": r["name"], "counter": r.get("counter", -1)}
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "counter": r.get("counter", -1),
+                **({"clickable": r["clickable"]} if "clickable" in r else {}),
+                **({"pulsing": r["pulsing"]} if "pulsing" in r else {}),
+            }
             for r in game.get("relics", [])
         ],
         "potions": [
@@ -174,22 +193,83 @@ def _translate_card(card):
     }
 
 
+def _clickable_relic_usable(relic, game):
+    """Mirror the simulator's clickable-relic usability / no-op gates on live CommunicationMod JSON."""
+    rid = relic.get("id", "")
+    counter = relic.get("counter", -1)
+    pulsing = relic.get("pulsing", False)
+    used_up = relic.get("used_up", False) or relic.get("grayscale", False) or counter == -2
+    if used_up:
+        return False
+
+    combat = game.get("combat_state")
+    in_combat = combat is not None and game.get("room_phase") == "COMBAT"
+    if not in_combat:
+        deck = game.get("deck", [])
+        if rid == "BGWar Paint":
+            return any(c.get("upgrades", 0) == 0 and c.get("type") == "SKILL" for c in deck)
+        if rid == "BGWhetstone":
+            return any(c.get("upgrades", 0) == 0 and c.get("type") == "ATTACK" for c in deck)
+        return pulsing or counter > 0
+
+    hand = combat.get("hand", [])
+    draw_pile = combat.get("draw_pile", [])
+    discard_pile = combat.get("discard_pile", [])
+    exhaust_pile = combat.get("exhaust_pile", [])
+    player = combat.get("player", {})
+    powers = {p.get("id"): p.get("amount", 0) for p in player.get("powers", [])}
+    energy = player.get("energy", 0)
+    block = player.get("block", 0)
+    monsters = combat.get("monsters", [])
+    can_draw = (bool(draw_pile) or bool(discard_pile)) and "NoDrawPower" not in powers
+
+    if rid == "BGAkabeko":
+        return pulsing and powers.get("Strength", 0) < 8 and "BGAkabeko" not in powers
+    if rid == "BGBlue Candle":
+        return pulsing and bool(hand)
+    if rid == "BGCalipers":
+        # BGCalipers only pulses when blockLastTurn > 0, but is legal to click anytime before use.
+        return "Barricade" not in powers and "Blur" not in powers
+    if rid == "BGCentennialPuzzle":
+        return pulsing and can_draw
+    if rid == "BGDead Branch":
+        return pulsing and bool(exhaust_pile) and can_draw
+    if rid == "BGHolyWater":
+        return counter > 0 and energy < 6
+    if rid == "BGMummified Hand":
+        return pulsing and energy < 6
+    if rid == "BGNinjaScroll":
+        return pulsing and any(not m.get("is_gone", False) for m in monsters)
+    if rid == "BGRunic Pyramid":
+        return (
+            pulsing
+            and "BGOneTurnRetain Cards" not in powers
+            and (bool(hand) or bool(draw_pile) or bool(discard_pile))
+        )
+    if rid == "BGSelf Forming Clay":
+        return pulsing and block < 20
+    if rid == "BGCharonsAshes":
+        return pulsing and bool(hand)
+    if rid == "BGGoldenEye":
+        return pulsing and bool(draw_pile)
+    return pulsing or counter > 0
+
+
 def _clickable_relic_actions(game):
     """Generate use relic actions for clickable relics that appear usable."""
     actions = []
     relics = game.get("relics", [])
     clickable_index = 0
-    for relic in relics:
+    for relic_idx, relic in enumerate(relics):
         if relic.get("clickable", False):
             counter = relic.get("counter", -1)
-            pulsing = relic.get("pulsing", False)
-            # Pulsing indicates the game considers this relic ready to use.
-            # counter > 0 as a fallback for relics with charges.
-            if pulsing or counter > 0:
+            if _clickable_relic_usable(relic, game):
                 actions.append({
                     "type": "use_relic",
                     "relic": {"id": relic["id"], "name": relic["name"], "counter": counter},
-                    "relic_index": clickable_index,
+                    "relic_id": relic["id"],
+                    "relic_index": relic_idx,
+                    "clickable_index": clickable_index,
                 })
             clickable_index += 1
     return actions

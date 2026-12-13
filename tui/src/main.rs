@@ -652,9 +652,10 @@ fn format_screen_name(screen: &Screen) -> String {
         Screen::BossRelic { relics, cards } => {
             format!("Boss Relic ({} relics, {} cards)", relics.len(), cards.len())
         }
-        Screen::Grid { purpose, cards, skippable } => {
+        Screen::Grid { purpose, cards, skippable, remaining, .. } => {
             let opt = if *skippable { ", optional" } else { "" };
-            format!("Select card to {} ({} cards{})", purpose, cards.len(), opt)
+            let rem = if *remaining > 1 { format!(", {} left", remaining) } else { String::new() };
+            format!("Select card to {} ({} cards{}{})", purpose, cards.len(), rem, opt)
         }
         Screen::HandSelect { cards, .. } => format!("Select from hand ({} cards)", cards.len()),
         Screen::DiscardSelect { cards, .. } => {
@@ -755,6 +756,7 @@ fn format_action(action: &Action, state: &GameState) -> String {
                         "CARD" => "Open card reward".into(),
                         "UPGRADED_CARD" => "Open upgraded card reward".into(),
                         "RARE_CARD" => "Open rare card reward".into(),
+                        "UPGRADE_CARD" => "Upgrade a card".into(),
                         other => format!("Take {}", other),
                     };
                 }

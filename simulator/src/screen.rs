@@ -8,6 +8,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_one() -> u8 {
+    1
+}
+
 /// Per-relic combat-scoped state (parallel to `GameState.relics`), stored inside
 /// `Screen::Combat` so combat uses never mutate `GameState.relics` and
 /// `post_combat_key()` stays invariant across a fight.
@@ -92,12 +96,17 @@ pub enum Screen {
     },
     CardReward {
         cards: Vec<Card>,
+        #[serde(default = "default_true")]
+        skippable: bool,
     },
     CombatRewards {
         rewards: Vec<Reward>,
         /// True when these rewards came from an Elite combat (used by Eggs' Act 2+ Elite check).
         #[serde(default)]
         from_elite: bool,
+        /// True when closing this reward screen grants a random Curse (BGCalling Bell).
+        #[serde(default)]
+        curse_on_close: bool,
     },
     BossRelic {
         relics: Vec<crate::types::Relic>,
@@ -119,6 +128,10 @@ pub enum Screen {
         cards: Vec<Card>,
         #[serde(default)]
         skippable: bool,
+        #[serde(default = "default_one")]
+        remaining: u8,
+        #[serde(default)]
+        picked: Vec<Card>,
     },
     HandSelect {
         min_cards: u8,
@@ -127,9 +140,9 @@ pub enum Screen {
         /// the card's position in the combat hand.
         cards: Vec<(u8, Card)>,
         /// Hand indices selected so far (applied when screen resolves).
-        #[serde(skip)]
+        #[serde(default)]
         picked_indices: Vec<u8>,
-        #[serde(skip)]
+        #[serde(default)]
         action: HandSelectAction,
     },
     DiscardSelect {
@@ -327,6 +340,9 @@ impl Reward {
     }
     pub fn relic(r: crate::types::Relic) -> Self {
         Reward { relic: Some(r), ..Reward::new("RELIC") }
+    }
+    pub fn upgrade_card() -> Self {
+        Reward::new("UPGRADE_CARD")
     }
 }
 

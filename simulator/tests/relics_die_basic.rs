@@ -92,8 +92,9 @@ fn loaded_die_four_five_blocks_and_six_grants_wildcard_power() {
     assert!(s_click.available_actions().contains(&Action::UseRelic {
         relic_index: 0,
         relic_id: "BoardGame:BGTheDieRelic".into(),
+        clickable_index: 0,
     }));
-    s_click.apply(&Action::UseRelic { relic_index: 0, relic_id: "BoardGame:BGTheDieRelic".into() });
+    s_click.apply(&Action::UseRelic { relic_index: 0, relic_id: "BoardGame:BGTheDieRelic".into(), clickable_index: 0 });
     s_click.apply(&Action::PlayCard {
         card: make_card("BGBody Slam", 1, "ATTACK"),
         hand_index: 1,
@@ -144,7 +145,7 @@ fn loaded_die_roll_six_can_trigger_another_die_relic() {
     );
     s.apply(&Action::LockInDie { roll: 6 });
     // Right-click Sundial to gain 2 Energy instead of Loaded Die's 1 Block
-    s.apply(&Action::UseRelic { relic_index: 1, relic_id: "BGSundial".into() });
+    s.apply(&Action::UseRelic { relic_index: 1, relic_id: "BGSundial".into(), clickable_index: 1 });
     let Screen::Combat { player_energy, player_block, player_powers, .. } = s.current_screen() else { panic!() };
     assert_eq!(*player_energy, 5);
     assert_eq!(*player_block, 0, "doNotActivateOnRemove prevents Loaded Die fallback");
@@ -180,7 +181,7 @@ fn gambling_chip_abacus_toolbox_and_spent_abacus_gamblers_brew_mod_bug() {
     // 3. Gambling Chip rerolls once and marks used (auto-locks if no other modifiers)
     let mut s = unlocked_combat(&["BGGambling Chip"], vec![None, None], 2, 1);
     assert_eq!(s.relic_effective_counter(0), 1.0);
-    s.apply(&Action::UseRelic { relic_index: 0, relic_id: "BGGambling Chip".into() });
+    s.apply(&Action::UseRelic { relic_index: 0, relic_id: "BGGambling Chip".into(), clickable_index: 0 });
     assert_eq!(s.relic_effective_counter(0), 0.0);
     let Screen::Combat { die_locked, .. } = s.current_screen() else { panic!() };
     assert!(*die_locked, "auto-locks after Gambling Chip when no other modifiers remain");
