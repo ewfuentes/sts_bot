@@ -71,6 +71,15 @@ pub enum Effect {
     RemoveStrike,
     /// Open a Grid screen to transform a card from the deck (remove + random replacement).
     TransformFromDeck,
+    /// Add a card to the deck. Every deck addition goes through this effect.
+    AddCardToDeck(crate::types::Card),
+    /// Remove the first copy of a card from the deck. Every deck removal goes
+    /// through this effect.
+    RemoveCardFromDeck(crate::types::Card),
+    /// Upgrade the first copy of a card in the deck.
+    UpgradeDeckCard(crate::types::Card),
+    /// Remove a card from the deck and add a random card from the reward pool.
+    TransformDeckCard(crate::types::Card),
     /// Heal to full HP.
     FullHeal,
     /// Upgrade 1-2 random upgradeable cards in the deck.

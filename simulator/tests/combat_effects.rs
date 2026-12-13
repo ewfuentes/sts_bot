@@ -3650,8 +3650,8 @@ fn cultist_first_turn_incantation_then_dark_strike() {
     });
     let mut state = GameState::from_json(&serde_json::to_string(&json).unwrap()).unwrap();
 
-    // Apply pre-battle effects (Ritual)
-    state.apply_monster_starting_effects();
+    // Start the combat: applies pre-battle effects (Ritual)
+    state.start_combat();
     if let Screen::Combat { monsters, .. } = state.current_screen() {
         assert!(monsters[0].powers.iter().any(|p| p.id == "Ritual" && p.amount == 1));
     }
@@ -4869,7 +4869,6 @@ fn combat_state_with_relics(
     });
     let mut state = GameState::from_json(&serde_json::to_string(&json).unwrap()).unwrap();
     state.start_combat();
-    state.apply_monster_starting_effects();
     state
 }
 
@@ -4936,7 +4935,6 @@ fn blood_vial_heals_at_combat_start() {
     });
     let mut state = GameState::from_json(&serde_json::to_string(&json).unwrap()).unwrap();
     state.start_combat();
-    state.apply_monster_starting_effects();
 
     // Blood Vial heals 1 at combat start: 8 + 1 = 9
     assert_eq!(state.hp, 9);
@@ -5193,4 +5191,261 @@ fn gremlin_nob_anger_damages_player_on_skill() {
     } else {
         panic!("Expected Combat screen");
     }
+}
+
+/// The Guardian's full cycle with its real move pattern: Whirlwind (2 damage,
+/// 5 block) → Fierce Bash, unless its block is broken first, which swaps the
+/// Fierce Bash for Close Up (Sharp Hide) → Roll Attack → Twin Slam (+1
+/// Strength, Sharp Hide removed) → Whirlwind again.
+#[test]
+fn guardian_cycles_through_both_modes() {
+    let info = sts_simulator::monster_db::lookup("BGTheGuardian").unwrap();
+    let mut guardian = make_monster("BGTheGuardian", "The Guardian", 40, 0, vec![]);
+    guardian.pattern = info.pattern;
+    let mut state = combat_state_with_monsters(vec![], vec![guardian], 3, 0, vec![make_power("Strength", 5)]);
+    state.hp = 100;
+    state.max_hp = 100;
+
+    let guardian = |s: &GameState| match s.current_screen() {
+        Screen::Combat { monsters, .. } => monsters[0].clone(),
+        other => panic!("expected combat, got {other:?}"),
+    };
+    let has_power = |s: &GameState, id: &str| guardian(s).powers.iter().any(|p| p.id == id);
+    let strike = |s: &mut GameState| {
+        if let Screen::Combat { hand, player_energy, .. } = s.current_screen_mut() {
+            *hand = vec![HandCard { card: make_card("BGStrike_R", 1, "ATTACK"), cost_override: None }];
+            *player_energy = 3;
+        }
+        s.apply(&play_action("BGStrike_R", 1, "ATTACK", 0, Some(0)));
+    };
+    let end_turn = |s: &mut GameState| {
+        if let Screen::Combat { hand, .. } = s.current_screen_mut() {
+            hand.clear();
+        }
+        s.apply(&Action::EndTurn);
+    };
+
+    // Whirlwind: 2 damage and 5 block; Fierce Bash is next.
+    assert_eq!(guardian(&state).move_index, 0);
+    end_turn(&mut state);
+    assert_eq!(state.hp, 98);
+    assert_eq!(guardian(&state).block, 5);
+    assert_eq!(guardian(&state).move_index, 1);
+
+    // Breaking the block (Strike + 5 Strength = 6) swaps Fierce Bash for Close Up.
+    strike(&mut state);
+    assert_eq!(guardian(&state).block, 0);
+    assert_eq!(guardian(&state).move_index, 2);
+    assert_eq!(guardian(&state).intent, "BUFF");
+
+    // Close Up: Sharp Hide; attacking now costs 1 HP.
+    end_turn(&mut state);
+    assert!(has_power(&state, "BGSharpHide"));
+    let hp = state.hp;
+    strike(&mut state);
+    assert_eq!(state.hp, hp - 1, "Sharp Hide should hit back for 1");
+
+    // Roll Attack: 2 damage.
+    let hp = state.hp;
+    end_turn(&mut state);
+    assert_eq!(state.hp, hp - 2);
+    assert_eq!(guardian(&state).move_index, 4);
+
+    // Twin Slam: 4 damage, +1 Strength, Sharp Hide removed, back to Whirlwind.
+    let hp = state.hp;
+    end_turn(&mut state);
+    assert_eq!(state.hp, hp - 4);
+    assert!(!has_power(&state, "BGSharpHide"));
+    assert!(guardian(&state).powers.iter().any(|p| p.id == "Strength" && p.amount == 1));
+    assert_eq!(guardian(&state).move_index, 0);
+
+    // Whirlwind (2 + 1 Strength), then, with the block left alone, Fierce Bash (6 + 1).
+    let hp = state.hp;
+    end_turn(&mut state);
+    assert_eq!(state.hp, hp - 3);
+    assert_eq!(guardian(&state).move_index, 1);
+    let hp = state.hp;
+    end_turn(&mut state);
+    assert_eq!(state.hp, hp - 7);
+    assert_eq!(guardian(&state).move_index, 0);
+}
+
+/// The name of the move a fight's first monster will make next.
+fn opening_move(encounter: &str) -> &'static str {
+    let state = sts_simulator::mcts_adapter::make_combat_state(1, encounter);
+    let Screen::Combat { monsters, .. } = state.current_screen() else { panic!("expected combat") };
+    let m = &monsters[0];
+    let info = sts_simulator::monster_db::lookup(&m.id).unwrap();
+    let idx = sts_simulator::monster_db::resolve_move_index(m.pattern, m.move_index);
+    info.moves[idx as usize].name
+}
+
+#[test]
+fn state_machine_monsters_open_with_their_first_move() {
+    // The Guardian opens with Whirlwind (2 damage, 5 block), not Fierce Bash.
+    assert_eq!(opening_move("BoardGame:TheGuardian"), "Whirlwind");
+    // Lagavulin starts asleep (Ascension 0).
+    assert_eq!(opening_move("BoardGame:Lagavulin"), "Sleep");
+}
+
+/// (move name, damage, block) of each monster's intended move, and the turn's roll.
+fn die_roll_intents(state: &GameState) -> (u8, Vec<(&'static str, i16, i16)>) {
+    use sts_simulator::effects::Effect;
+    let Screen::Combat { monsters, die_roll, .. } = state.current_screen() else { panic!("expected combat") };
+    let intents = monsters.iter().map(|m| {
+        let info = sts_simulator::monster_db::lookup(&m.id).unwrap();
+        let mv = &info.moves[sts_simulator::monster_db::resolve_move_index(m.pattern, m.move_index) as usize];
+        let damage = mv.effects.iter().map(|e| if let Effect::Damage(d) = e { *d } else { 0 }).sum();
+        let block = mv.effects.iter().map(|e| if let Effect::MonsterBlock(b) = e { *b as i16 } else { 0 }).sum();
+        (mv.name, damage, block)
+    }).collect();
+    (die_roll.unwrap(), intents)
+}
+
+/// Check every monster's intent against `expected(roll)` on the first three turns of many
+/// fights, so each roll is seen both at the start of combat and after an End Turn.
+fn check_die_roll_intents(encounter: &str, expected: &[&[(&str, i16, i16); 6]], hp: &[u16]) {
+    let mut seen = [false; 6];
+    for seed in 0..300 {
+        let mut state = sts_simulator::mcts_adapter::make_combat_state(seed, encounter);
+        let Screen::Combat { monsters, .. } = state.current_screen() else { panic!() };
+        assert_eq!(monsters.iter().map(|m| m.max_hp).collect::<Vec<_>>(), hp, "{encounter} HP");
+        for _turn in 0..3 {
+            if !matches!(state.current_screen(), Screen::Combat { .. }) { break; }
+            let (roll, intents) = die_roll_intents(&state);
+            seen[roll as usize - 1] = true;
+            for (i, intent) in intents.iter().enumerate() {
+                let (name, damage, block) = expected[i][roll as usize - 1];
+                assert_eq!(*intent, (name, damage, block), "{encounter} monster {i}, roll {roll}");
+            }
+            state.hp = 99;
+            state.apply(&Action::EndTurn);
+        }
+    }
+    assert!(seen.iter().all(|&s| s), "{encounter}: not every roll came up");
+}
+
+#[test]
+fn die_roll_monsters_use_their_encounter_order() {
+    // Rolls 1-2, 3-4, 5-6 pick the behavior string's 1st, 2nd, 3rd letter (BoardGame.java).
+    let bellow = ("Bellow", 0, 2);
+    let (thrash, chomp) = (("Thrash", 2, 1), ("Chomp", 3, 0));
+    let (thrash_m, chomp_m) = (("Thrash", 3, 1), ("Chomp", 4, 0));
+    let by3 = |a, b, c| [a, a, b, b, c, c];
+    // Easy Jaw Worm "sda" (8 HP); Medium "DAs" (10 HP, Chomp 4, Thrash 3).
+    check_die_roll_intents("BoardGame:Jaw Worm (Easy)", &[&by3(bellow, thrash, chomp)], &[8]);
+    check_die_roll_intents("BoardGame:Jaw Worm (Medium)", &[&by3(thrash_m, chomp_m, bellow)], &[10]);
+
+    let (strengthen, bite, chomp_l) = (("Strengthen", 0, 0), ("Bite", 1, 0), ("Chomp", 2, 0));
+    // Red Louse "S21"; Hard: "S22" (4 HP) and "21S".
+    let two_louse = check_first_monster("BoardGame:2 Louse");
+    assert_eq!(two_louse.as_slice(), &by3(strengthen, chomp_l, bite)[..]);
+    let hard = intents_by_roll("BoardGame:3 Louse (Hard)");
+    assert_eq!(hard[0].as_slice(), &by3(strengthen, chomp_l, chomp_l)[..]);
+    assert_eq!(hard[2].as_slice(), &by3(chomp_l, bite, strengthen)[..]);
+
+    // Fungi Beasts "21S" and "2S1": Bite 2, Grow 1 (+1 Strength), Strengthen (+2).
+    let (fbite, grow, fstr) = (("Bite", 2, 0), ("Grow", 1, 0), ("Strengthen", 0, 0));
+    check_die_roll_intents("BoardGame:Fungi Beasts",
+        &[&by3(fbite, grow, fstr), &by3(fbite, fstr, grow)], &[5, 5]);
+
+    // Blue Slaver "W3D"; Red Slaver "DV3".
+    check_die_roll_intents("BoardGame:Blue Slaver",
+        &[&by3(("Rake", 2, 0), ("Sweep", 3, 0), ("Stab", 3, 0))], &[10]);
+    check_die_roll_intents("BoardGame:Red Slaver",
+        &[&by3(("Entangle", 2, 0), ("Scrape", 2, 0), ("Stab", 3, 0))], &[10]);
+
+    // Sentries "3D" (8 HP), "D3" and "2D" (7 HP): rolls 1-3 the 1st letter, 4-6 the 2nd.
+    let (daze, beam2, beam3) = (("Daze", 0, 0), ("Beam", 2, 0), ("Beam", 3, 0));
+    let by2 = |a, b| [a, a, a, b, b, b];
+    check_die_roll_intents("BoardGame:3 Sentries",
+        &[&by2(beam3, daze), &by2(daze, beam3), &by2(beam2, daze)], &[8, 7, 7]);
+}
+
+/// Each monster's intent for each roll (1-6), from the first turn of many fights.
+fn intents_by_roll(encounter: &str) -> Vec<Vec<(&'static str, i16, i16)>> {
+    let mut by_roll: Vec<Option<Vec<(&'static str, i16, i16)>>> = vec![None; 6];
+    for seed in 0..300 {
+        let state = sts_simulator::mcts_adapter::make_combat_state(seed, encounter);
+        let (roll, intents) = die_roll_intents(&state);
+        by_roll[roll as usize - 1] = Some(intents);
+    }
+    let by_roll: Vec<_> = by_roll.into_iter().map(|r| r.expect("every roll comes up")).collect();
+    (0..by_roll[0].len()).map(|i| by_roll.iter().map(|r| r[i]).collect()).collect()
+}
+
+fn check_first_monster(encounter: &str) -> Vec<(&'static str, i16, i16)> {
+    intents_by_roll(encounter).swap_remove(0)
+}
+
+#[test]
+fn states_loaded_without_move_orders_get_their_encounters_orders() {
+    // Translator snapshots carry no move_order: each monster should get its own
+    // encounter's order for its slot, not the monster_db default.
+    fn strip_move_orders(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m) => { m.remove("move_order"); m.values_mut().for_each(strip_move_orders); }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(strip_move_orders),
+            _ => {}
+        }
+    }
+    for encounter in ["BoardGame:Jaw Worm (Medium)", "BoardGame:Fungi Beasts", "BoardGame:3 Sentries",
+                      "BoardGame:Blue Slaver", "BoardGame:Red Slaver"] {
+        let state = sts_simulator::mcts_adapter::make_combat_state(1, encounter);
+        let mut json = serde_json::to_value(&state).unwrap();
+        strip_move_orders(&mut json);
+        let loaded = GameState::from_json(&json.to_string()).unwrap();
+        let slots = sts_simulator::encounter_db::lookup(encounter).unwrap().monsters;
+        let (Screen::Combat { monsters: before, .. }, Screen::Combat { monsters: after, .. }) =
+            (state.current_screen(), loaded.current_screen()) else { panic!("expected combat") };
+        let mut checked = 0;
+        for (i, (b, a)) in before.iter().zip(after).enumerate() {
+            if let Some(pattern) = slots[i].pattern {
+                assert_eq!(a.pattern, pattern, "{encounter} monster {i}");
+                assert_eq!(a.pattern, b.pattern, "{encounter} monster {i}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "{encounter}: no monster has an encounter order");
+    }
+}
+
+#[test]
+fn turn_one_die_roll_offers_gamblers_brew_before_the_opening_hand() {
+    // The turn-1 roll goes through Effect::RollDie like every later turn, so
+    // Gambler's Brew can change it, and the opening draw and starting powers
+    // wait for the choice.
+    let json = serde_json::json!({
+        "hp": 10, "max_hp": 10, "gold": 0, "floor": 1, "act": 1, "ascension": 0,
+        "deck": [
+            {"id": "BGStrike_R", "name": "Strike", "cost": 1, "type": "ATTACK", "upgraded": false},
+            {"id": "BGDefend_R", "name": "Defend", "cost": 1, "type": "SKILL", "upgraded": false},
+        ],
+        "relics": [],
+        "potions": [{"id": "BoardGame:BGGamblersBrew", "name": "Gambler's Brew"}, null, null],
+        "screen": {
+            "type": "combat", "encounter": "test",
+            "monsters": [make_monster("BGCultist", "Cultist", 9, 0, vec![])],
+            "hand": [], "draw_pile": [], "discard_pile": [], "exhaust_pile": [],
+            "player_block": 0, "player_energy": 0, "player_powers": [],
+            "die_roll": null, "turn": 0
+        }
+    });
+    let mut state = GameState::from_json(&serde_json::to_string(&json).unwrap()).unwrap();
+    state.start_combat();
+
+    let Screen::ChoiceSelect { choices, .. } = state.current_screen() else {
+        panic!("expected the die-roll choice, got {:?}", state.current_screen());
+    };
+    let change = choices.iter().position(|(label, _)| label == "Change to 6").unwrap();
+    let Some(Screen::Combat { hand, monsters, .. }) = state.screen.iter().rev().nth(1) else { panic!() };
+    assert!(hand.is_empty(), "the opening hand waits for the roll");
+    assert!(monsters[0].powers.is_empty(), "starting powers wait for the roll");
+
+    state.apply(&Action::PickChoice { label: "Change to 6".into(), choice_index: change as u8 });
+    let Screen::Combat { hand, monsters, die_roll, .. } = state.current_screen() else { panic!() };
+    assert_eq!(*die_roll, Some(6));
+    assert_eq!(hand.len(), 2);
+    assert!(monsters[0].powers.iter().any(|p| p.id == "Ritual"));
+    assert!(state.potions[0].is_none());
 }

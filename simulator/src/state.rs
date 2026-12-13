@@ -265,18 +265,12 @@ impl GameState {
         let mut state: Self = serde_json::from_str(json)?;
 
         // Only per-instance die-roll move orders are serialized (`move_order`); other move
-        // patterns are fixed per monster type. Restore those from monster_db so a mid-combat
-        // state keeps its move cycle (move_index is serialized). States without move_order
-        // (e.g. from the translator) get the unshuffled monster_db order, or a draw from
-        // the monster's behavior pool.
-        if let Some(Screen::Combat { monsters, rng, .. }) = find_combat_in(&mut state.screen) {
-            for monster in monsters.iter_mut() {
-                if monster.pattern == monster_db::MovePattern::default() {
-                    if let Some(info) = monster_db::lookup(&monster.id) {
-                        monster.pattern = monster_db::draw_from_pool(info.pattern, rng);
-                    }
-                }
-            }
+        // patterns are fixed per monster type. Restore those so a mid-combat state keeps its
+        // move cycle (move_index is serialized). States without move_order (e.g. from the
+        // translator) get their encounter's order for that slot, else the monster_db order
+        // or a draw from the monster's behavior pool.
+        if let Some(Screen::Combat { encounter, monsters, rng, .. }) = find_combat_in(&mut state.screen) {
+            fill_missing_patterns(encounter, monsters, rng);
         }
 
         // Build unordered reward pools from observed state if possible
@@ -362,7 +356,7 @@ impl GameState {
         let mut shuffled_deck = self.deck.clone();
 
         if let Some(Screen::Combat {
-            draw_pile, player_energy, turn, monsters, die_roll, rng, ..
+            encounter, draw_pile, player_energy, turn, monsters, die_roll, rng, ..
         }) = find_combat_in(&mut self.screen)
         {
             // Shuffle the deck using the combat RNG
@@ -370,26 +364,23 @@ impl GameState {
             *draw_pile = shuffled_deck;
             *player_energy = 3;
             *turn = 1;
+            *die_roll = None;
 
-            // Roll the die for turn 1
-            let roll = rng.roll_die(6);
-            *die_roll = Some(roll);
-
-            // Resolve patterns and initial monster intents
+            // Resolve patterns and initial monster intents. Die-roll monsters get
+            // their move when RollDie below sets the turn's roll.
+            fill_missing_patterns(encounter, monsters, rng);
             for monster in monsters.iter_mut() {
                 if let Some(info) = monster_db::lookup(&monster.id) {
-                    // Initialize pattern from monster_db if not already set (e.g. deserialized)
-                    if monster.pattern == monster_db::MovePattern::default() {
-                        monster.pattern = monster_db::draw_from_pool(info.pattern, rng);
-                    }
-                    let move_idx = monster_db::next_move(monster.pattern, roll, 1, monster.move_index);
+                    let move_idx = monster_db::next_move(monster.pattern, 1, 1, monster.move_index);
                     monster.move_index = move_idx;
                     let actual_move = monster_db::resolve_move_index(monster.pattern, move_idx);
                     update_monster_display(monster, info, actual_move);
                 }
             }
 
-            // Draw opening hand of 5
+            // Roll the die for turn 1 (as every turn: may pause for Gambler's
+            // Brew), then draw the opening hand of 5
+            self.effect_queue.push_back((Effect::RollDie, ResolvedTarget::NoTarget));
             self.effect_queue.push_back((Effect::Draw(5), ResolvedTarget::NoTarget));
         }
 
@@ -400,23 +391,19 @@ impl GameState {
             self.effect_queue.push_back((effect, target));
         }
 
-        self.drain_effect_queue();
-    }
-
-    pub fn apply_monster_starting_effects(&mut self) {
-        if let Some(Screen::Combat { monsters, rng, .. }) = find_combat_in(&mut self.screen) {
-            for (i, monster) in monsters.iter_mut().enumerate() {
+        // Monsters' starting powers
+        if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
+            for (i, monster) in monsters.iter().enumerate() {
                 if let Some(info) = monster_db::lookup(&monster.id) {
-                    // Initialize pattern from monster_db if not already set
-                    if monster.pattern == monster_db::MovePattern::default() {
-                        monster.pattern = monster_db::draw_from_pool(info.pattern, rng);
-                    }
                     for effect in info.starting_effects {
                         self.effect_queue.push_back((effect.clone(), ResolvedTarget::Monster(i as u8)));
                     }
                 }
             }
         }
+
+        // One drain for the whole setup, so a pause for the turn-1 die roll
+        // holds everything queued behind it.
         self.drain_effect_queue();
     }
 
@@ -672,41 +659,26 @@ impl GameState {
         match action {
             Action::PickNeowBlessing { drawback, reward_type, .. }
             | Action::PickEventOption { drawback, reward_type, .. } => {
+                // Changes to HP, gold, the deck and relics go through effects,
+                // queued here and run at the end of this action.
+                let mut effects: Vec<Effect> = Vec::new();
                 // Apply drawback
                 if let Some(db) = drawback {
                     match db.as_str() {
-                        "LOSE_HP" => {
-                            self.hp = self.hp.saturating_sub(2);
-                        }
-                        "LOSE_3_HP" => {
-                            self.hp = self.hp.saturating_sub(3);
-                        }
-                        "LOSE_GOLD" => {
-                            self.gold = self.gold.saturating_sub(3);
-                        }
-                        "CURSE" => {
-                            if let Some(pools) = &mut self.reward_pools {
-                                if let Some(id) = pools.curse_deck.draw() {
-                                    self.deck.push(Card {
-                                        id: id.clone(),
-                                        name: id,
-                                        cost: -2,
-                                        card_type: "CURSE".to_string(),
-                                        upgraded: false,
-                                    });
-                                }
-                            }
-                        }
+                        "LOSE_HP" => effects.push(Effect::LoseHP(2)),
+                        "LOSE_3_HP" => effects.push(Effect::LoseHP(3)),
+                        "LOSE_GOLD" => effects.push(Effect::LoseGold(3)),
+                        "CURSE" => effects.push(Effect::GainRandomCurse),
                         "NONE" | _ => {}
                     }
                 }
                 // Apply reward
                 if let Some(rt) = reward_type {
                     match rt.as_str() {
-                        "FOUR_GOLD" => self.gold += 4,
-                        "FIVE_GOLD" => self.gold += 5,
-                        "EIGHT_GOLD" => self.gold += 8,
-                        "TEN_GOLD" => self.gold += 10,
+                        "FOUR_GOLD" => effects.push(Effect::GainGold(4)),
+                        "FIVE_GOLD" => effects.push(Effect::GainGold(5)),
+                        "EIGHT_GOLD" => effects.push(Effect::GainGold(8)),
+                        "TEN_GOLD" => effects.push(Effect::GainGold(10)),
                         "REMOVE_CARD" => {
                             let cards = self.purgeable_cards();
                             self.set_screen(Screen::Grid {
@@ -744,18 +716,7 @@ impl GameState {
                                 cards,
                             });
                         }
-                        "UPGRADE_TWO_RANDOM" => {
-                            // Upgrade 2 random upgradeable cards in deck
-                            let upgradeable: Vec<usize> = self.deck.iter()
-                                .enumerate()
-                                .filter(|(_, c)| !c.upgraded && c.card_type != "CURSE" && c.card_type != "STATUS")
-                                .map(|(i, _)| i)
-                                .collect();
-                            // Pick up to 2 (deterministic based on deck order for now)
-                            for &idx in upgradeable.iter().take(2) {
-                                self.deck[idx].upgraded = true;
-                            }
-                        }
+                        "UPGRADE_TWO_RANDOM" => effects.push(Effect::UpgradeRandomCards),
                         "CHOOSE_A_CARD" => {
                             let cards = if let Some(pools) = &mut self.reward_pools {
                                 pools.draw_card_reward(3)
@@ -786,7 +747,7 @@ impl GameState {
                         }
                         "CHOOSE_TWO_CARDS" | "CHOOSE_TWO_COLORLESS_CARDS" | "CARD_GOLD_COMBO" => {
                             if rt.as_str() == "CARD_GOLD_COMBO" {
-                                self.gold += 5;
+                                effects.push(Effect::GainGold(5));
                             }
                             // TODO: transition to combat reward screen with card rewards
                             let cards = if let Some(pools) = &mut self.reward_pools {
@@ -800,15 +761,14 @@ impl GameState {
                             if let Some(pools) = &mut self.reward_pools {
                                 let c1 = pools.draw_card_reward(1).pop();
                                 let c2 = pools.draw_card_reward(1).pop();
-                                if let Some(card) = c1 { self.deck.push(card); }
-                                if let Some(card) = c2 { self.deck.push(card); }
+                                effects.extend(c1.into_iter().chain(c2).map(Effect::AddCardToDeck));
                             }
                         }
                         "GET_TWO_RANDOM_COLORLESS_CARDS" => {
                             if let Some(pools) = &mut self.reward_pools {
                                 for _ in 0..2 {
                                     if let Some(id) = pools.colorless_deck.draw() {
-                                        self.deck.push(Card { id: id.clone(), name: id, cost: 0, card_type: "UNKNOWN".to_string(), upgraded: false });
+                                        effects.push(Effect::AddCardToDeck(Card { id: id.clone(), name: id, cost: 0, card_type: "UNKNOWN".to_string(), upgraded: false }));
                                     }
                                 }
                             }
@@ -816,7 +776,7 @@ impl GameState {
                         "RANDOM_RARE_CARD" => {
                             if let Some(pools) = &mut self.reward_pools {
                                 if let Some(id) = pools.rare_deck.draw() {
-                                    self.deck.push(Card { id: id.clone(), name: id, cost: 0, card_type: "UNKNOWN".to_string(), upgraded: false });
+                                    effects.push(Effect::AddCardToDeck(Card { id: id.clone(), name: id, cost: 0, card_type: "UNKNOWN".to_string(), upgraded: false }));
                                 }
                             }
                         }
@@ -829,74 +789,46 @@ impl GameState {
                                 self.set_screen(Screen::CombatRewards { rewards });
                             }
                         }
-                        "RELIC" => {
-                            if let Some(pools) = &mut self.reward_pools {
-                                if let Some(relic_id) = pools.draw_relic() {
-                                    self.relics.push(Relic {
-                                        id: relic_id.clone(),
-                                        name: relic_id,
-                                        counter: -1,
-                                        clickable: false,
-                                        pulsing: false,
-                                    });
-                                }
-                            }
-                        }
+                        "RELIC" => effects.push(Effect::GainRandomRelic),
                         _ => {}
                     }
                 }
+                for effect in effects {
+                    self.effect_queue.push_back((effect, ResolvedTarget::NoTarget));
+                }
+                self.drain_effect_queue();
             }
             Action::PickGridCard { card, .. } => {
                 if let Screen::Grid { purpose, .. } = self.current_screen() {
                     let purpose = purpose.clone();
-                    match purpose.as_str() {
-                        "purge" => {
-                            if let Some(idx) = self.deck.iter().position(|c| c == card) {
-                                self.deck.remove(idx);
-                            }
-                            self.pop_screen();
-                        }
-                        "transform" => {
-                            if let Some(idx) = self.deck.iter().position(|c| c == card) {
-                                self.deck.remove(idx);
-                            }
-                            if let Some(pools) = &mut self.reward_pools {
-                                if let Some(new_card) = pools.draw_card_reward(1).pop() {
-                                    self.deck.push(new_card);
-                                }
-                            }
-                            self.pop_screen();
-                        }
-                        "upgrade" => {
-                            if let Some(c) = self.deck.iter_mut().find(|c| *c == card) {
-                                c.upgraded = true;
-                            }
-                            self.pop_screen();
-                        }
+                    // The pick's effects run before anything already queued behind
+                    // this screen (e.g. an event's second transform).
+                    let effects: Vec<Effect> = match purpose.as_str() {
+                        "purge" => vec![Effect::RemoveCardFromDeck(card.clone())],
+                        "transform" => vec![Effect::TransformDeckCard(card.clone())],
+                        "upgrade" => vec![Effect::UpgradeDeckCard(card.clone())],
                         "bonfire" => {
-                            let card_type = card.card_type.clone();
                             let rarity = card_db::lookup(&card.id)
                                 .map(|info| info.rarity)
                                 .unwrap_or(card_db::CardRarity::Common);
-                            if let Some(idx) = self.deck.iter().position(|c| c == card) {
-                                self.deck.remove(idx);
-                            }
-                            match rarity {
-                                card_db::CardRarity::Rare => {
-                                    self.effect_queue.push_back((Effect::FullHeal, ResolvedTarget::NoTarget));
-                                }
-                                card_db::CardRarity::Uncommon => {
-                                    self.effect_queue.push_back((Effect::Heal(3), ResolvedTarget::NoTarget));
-                                }
-                                _ if card_type == "CURSE" => {
-                                    self.effect_queue.push_back((Effect::LoseHP(1), ResolvedTarget::NoTarget));
-                                }
-                                _ => {}
-                            }
-                            self.pop_screen();
-                            self.drain_effect_queue();
+                            let reward = match rarity {
+                                card_db::CardRarity::Rare => Some(Effect::FullHeal),
+                                card_db::CardRarity::Uncommon => Some(Effect::Heal(3)),
+                                _ if card.card_type == "CURSE" => Some(Effect::LoseHP(1)),
+                                _ => None,
+                            };
+                            std::iter::once(Effect::RemoveCardFromDeck(card.clone()))
+                                .chain(reward)
+                                .collect()
                         }
-                        _ => {}
+                        _ => vec![],
+                    };
+                    if !effects.is_empty() {
+                        self.pop_screen();
+                        for effect in effects.into_iter().rev() {
+                            self.effect_queue.push_front((effect, ResolvedTarget::NoTarget));
+                        }
+                        self.drain_effect_queue();
                     }
                 }
             }
@@ -1014,7 +946,7 @@ impl GameState {
             Action::BuyCard { card, price, .. } => {
                 if self.gold >= *price {
                     self.gold -= price;
-                    self.deck.push(card.clone());
+                    self.add_card_to_deck(card.clone());
                     // Remove card from shop
                     if let Screen::Shop { cards, .. } = self.current_screen_mut() {
                         cards.retain(|c| c.card != *card);
@@ -1175,8 +1107,11 @@ impl GameState {
                         if let Some(enc) = encounter_db::lookup(enc_id) {
                             if let Screen::Combat { monsters, rng, .. } = &mut combat {
                                 for em in enc.monsters {
-                                    // Per-instance pattern: shuffled die-roll order or a pool draw
-                                    let pattern = if let Some(info) = monster_db::lookup(em.id) {
+                                    // The encounter's own move order, else the monster_db
+                                    // pattern (pools draw one of their orders)
+                                    let pattern = if let Some(pattern) = em.pattern {
+                                        pattern
+                                    } else if let Some(info) = monster_db::lookup(em.id) {
                                         monster_db::instantiate_pattern(info.pattern, rng)
                                     } else {
                                         monster_db::MovePattern::default()
@@ -1275,10 +1210,9 @@ impl GameState {
                 };
                 self.push_screen(screen);
 
-                // Initialize combat: shuffle deck, draw hand, apply monster starting effects
+                // Initialize combat: shuffle deck, roll the die, draw hand, apply starting effects
                 if matches!(kind, MapNodeKind::Monster | MapNodeKind::Elite | MapNodeKind::Boss) {
                     self.start_combat();
-                    self.apply_monster_starting_effects();
                 }
             }
             Action::PlayCard { hand_index, target_index, .. } => {
@@ -1456,11 +1390,11 @@ impl GameState {
                             None => ResolvedTarget::NoTarget,
                         };
                         self.pop_screen();
-                        // Push chosen effects to the front of the queue
-                        if let Some(Screen::Combat { .. }) = find_combat_in(&mut self.screen) {
-                            for effect in effects.into_iter().rev() {
-                                self.effect_queue.push_front((effect, target));
-                            }
+                        // Push chosen effects to the front of the queue. The queue
+                        // lives on GameState, so this works outside combat too
+                        // (event options are ChoiceSelects).
+                        for effect in effects.into_iter().rev() {
+                            self.effect_queue.push_front((effect, target));
                         }
                         self.drain_effect_queue();
                     }
@@ -1656,7 +1590,13 @@ impl GameState {
             pools.rare_deck.remove(&card.id);
             pools.colorless_deck.remove(&card.id);
         }
-        self.deck.push(card.clone());
+        self.add_card_to_deck(card.clone());
+    }
+
+    /// Add `card` to the deck through `Effect::AddCardToDeck`, from an action handler.
+    fn add_card_to_deck(&mut self, card: Card) {
+        self.effect_queue.push_front((Effect::AddCardToDeck(card), ResolvedTarget::NoTarget));
+        self.drain_effect_queue();
     }
 
     /// Remove a reward by index from the current CombatRewards screen.
@@ -1997,25 +1937,49 @@ impl GameState {
             Effect::GainRandomCurse => {
                 if let Some(pools) = &mut self.reward_pools {
                     if let Some(id) = pools.curse_deck.draw() {
-                        self.deck.push(Card {
+                        let curse = Card {
                             id: id.clone(),
                             name: id,
                             cost: -2,
                             card_type: "CURSE".to_string(),
                             upgraded: false,
-                        });
+                        };
+                        self.effect_queue.push_front((Effect::AddCardToDeck(curse), ResolvedTarget::NoTarget));
                     }
                 }
             }
             Effect::UpgradeStrike => {
-                if let Some(card) = self.deck.iter_mut().find(|c| c.id == "BGStrike_R" && !c.upgraded) {
-                    card.upgraded = true;
+                if let Some(card) = self.deck.iter().find(|c| c.id == "BGStrike_R" && !c.upgraded) {
+                    let card = card.clone();
+                    self.effect_queue.push_front((Effect::UpgradeDeckCard(card), ResolvedTarget::NoTarget));
                 }
             }
             Effect::RemoveStrike => {
-                if let Some(idx) = self.deck.iter().position(|c| c.id == "BGStrike_R") {
+                if let Some(card) = self.deck.iter().find(|c| c.id == "BGStrike_R") {
+                    let card = card.clone();
+                    self.effect_queue.push_front((Effect::RemoveCardFromDeck(card), ResolvedTarget::NoTarget));
+                }
+            }
+            Effect::AddCardToDeck(card) => {
+                self.deck.push(card.clone());
+            }
+            Effect::RemoveCardFromDeck(card) => {
+                if let Some(idx) = self.deck.iter().position(|c| c == card) {
                     self.deck.remove(idx);
                 }
+            }
+            Effect::UpgradeDeckCard(card) => {
+                if let Some(c) = self.deck.iter_mut().find(|c| *c == card) {
+                    c.upgraded = true;
+                }
+            }
+            Effect::TransformDeckCard(card) => {
+                // Remove the card, then add a random card from the reward pool.
+                let new_card = self.reward_pools.as_mut().and_then(|p| p.draw_card_reward(1).pop());
+                if let Some(new_card) = new_card {
+                    self.effect_queue.push_front((Effect::AddCardToDeck(new_card), ResolvedTarget::NoTarget));
+                }
+                self.effect_queue.push_front((Effect::RemoveCardFromDeck(card.clone()), ResolvedTarget::NoTarget));
             }
             Effect::TransformFromDeck => {
                 let cards = self.transformable_cards();
@@ -2074,13 +2038,13 @@ impl GameState {
                 }
             }
             Effect::UpgradeRandomCards => {
-                let upgradeable: Vec<usize> = self.deck.iter()
-                    .enumerate()
-                    .filter(|(_, c)| !c.upgraded && c.card_type != "CURSE" && c.card_type != "STATUS")
-                    .map(|(i, _)| i)
+                let upgradeable: Vec<Card> = self.deck.iter()
+                    .filter(|c| !c.upgraded && c.card_type != "CURSE" && c.card_type != "STATUS")
+                    .take(2)
+                    .cloned()
                     .collect();
-                for &idx in upgradeable.iter().take(2) {
-                    self.deck[idx].upgraded = true;
+                for card in upgradeable.into_iter().rev() {
+                    self.effect_queue.push_front((Effect::UpgradeDeckCard(card), ResolvedTarget::NoTarget));
                 }
             }
             Effect::ChooseCardReward => {
@@ -2555,8 +2519,10 @@ impl GameState {
                 }
             }
             Effect::RollDie => {
-                if let Some(Screen::Combat { die_roll, rng, .. }) = find_combat_in(&mut self.screen) {
-                    *die_roll = Some(rng.roll_die(6));
+                if let Some(Screen::Combat { die_roll, rng, monsters, .. }) = find_combat_in(&mut self.screen) {
+                    let roll = rng.roll_die(6);
+                    *die_roll = Some(roll);
+                    set_die_roll_moves(monsters, roll);
                 }
                 let has_gamblers_brew = self.potions.iter().any(|p| {
                     p.as_ref().map_or(false, |p| p.id == "BoardGame:BGGamblersBrew")
@@ -2587,8 +2553,9 @@ impl GameState {
                 return EffectResult::Paused;
             }
             Effect::SetDieRoll(value) => {
-                if let Some(Screen::Combat { die_roll, .. }) = find_combat_in(&mut self.screen) {
+                if let Some(Screen::Combat { die_roll, monsters, .. }) = find_combat_in(&mut self.screen) {
                     *die_roll = Some(*value);
+                    set_die_roll_moves(monsters, *value);
                 }
                 // Consume the Gambler's Brew
                 if let Some(slot) = self.potions.iter().position(|p| {
@@ -3066,7 +3033,54 @@ impl GameState {
             }
         }
 
-        actions
+        self.dedup_identical_cards(actions)
+    }
+
+    /// Drops card actions that differ from an earlier one only in which copy of
+    /// an identical card they use: two Strikes in hand against two monsters give
+    /// two plays, not four. Identical means the same card (id, upgrade, cost)
+    /// and, for cards in hand, the same cost override; plays must also share a
+    /// target. Keeps the first copy. The only difference this ignores is the
+    /// order of the remaining cards in the hand, deck or pile. Using or
+    /// discarding one of two identical potions is deduplicated the same way;
+    /// that only changes which slot is left empty.
+    fn dedup_identical_cards(&self, actions: Vec<Action>) -> Vec<Action> {
+        let hand: &[HandCard] = self.screen.iter().rev()
+            .find_map(|s| match s {
+                Screen::Combat { hand, .. } => Some(hand.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[]);
+        let hand_cost = |i: u8| hand.get(i as usize).and_then(|hc| hc.cost_override);
+        let hand_select: &[(u8, Card)] = match self.current_screen() {
+            Screen::HandSelect { cards, .. } => cards,
+            _ => &[],
+        };
+
+        let potion_id = |slot: u8| self.potions.get(slot as usize).cloned().flatten().map(|p| p.id);
+        let mut seen_potions = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
+        actions.into_iter().filter(|a| {
+            // (action kind, card, cost override, target)
+            let key = match a {
+                Action::UsePotion { slot, .. } => return seen_potions.insert((0, potion_id(*slot))),
+                Action::DiscardPotion { slot } => return seen_potions.insert((1, potion_id(*slot))),
+                Action::PlayCard { card, hand_index, target_index, .. } =>
+                    (0, card.clone(), hand_cost(*hand_index), *target_index),
+                Action::PickHandCard { card, choice_index } => {
+                    let cost = hand_select.get(*choice_index as usize)
+                        .and_then(|(hand_idx, _)| hand_cost(*hand_idx));
+                    (1, card.clone(), cost, None)
+                }
+                Action::PickDiscard { card, .. } => (2, card.clone(), None, None),
+                Action::PickExhaust { card, .. } => (3, card.clone(), None, None),
+                Action::PickGridCard { card, .. } => (4, card.clone(), None, None),
+                Action::PickAutoPlay { card, .. } => (5, card.clone(), None, None),
+                Action::TakeCard { card, .. } => (6, card.clone(), None, None),
+                _ => return true,
+            };
+            seen.insert(key)
+        }).collect()
     }
 }
 
@@ -3327,6 +3341,38 @@ fn queue_triggered(
     }
     for entry in triggered.front.into_iter().rev() {
         effect_queue.push_front(entry);
+    }
+}
+
+/// Die-controlled monsters take the move for the turn's roll, as soon as the die is rolled
+/// or changed (the mod's `TheDie.setMonsterMoves`).
+fn set_die_roll_moves(monsters: &mut [crate::types::Monster], roll: u8) {
+    for monster in monsters.iter_mut().filter(|m| m.state == MonsterState::Alive) {
+        if !matches!(monster.pattern, monster_db::MovePattern::DieRoll2(_) | monster_db::MovePattern::DieRoll3(_)) {
+            continue;
+        }
+        if let Some(info) = monster_db::lookup(&monster.id) {
+            monster.move_index = monster_db::next_move(monster.pattern, roll, 0, 0);
+            update_monster_display(monster, info, monster.move_index);
+        }
+    }
+}
+
+/// Give each monster without a move pattern (unset, or not serialized) its default: the
+/// encounter's own move order for that slot when the encounter lists the same monster
+/// there, else the monster_db pattern (pools draw one of their orders).
+fn fill_missing_patterns(encounter: &str, monsters: &mut [crate::types::Monster], rng: &mut crate::rng::Rng) {
+    let slots = encounter_db::lookup(encounter).map(|e| e.monsters).unwrap_or(&[]);
+    for (i, monster) in monsters.iter_mut().enumerate() {
+        if monster.pattern != monster_db::MovePattern::default() {
+            continue;
+        }
+        let from_encounter = slots.get(i).filter(|em| em.id == monster.id).and_then(|em| em.pattern);
+        if let Some(pattern) = from_encounter {
+            monster.pattern = pattern;
+        } else if let Some(info) = monster_db::lookup(&monster.id) {
+            monster.pattern = monster_db::draw_from_pool(info.pattern, rng);
+        }
     }
 }
 
