@@ -64,6 +64,8 @@ fn action_type(action: &Action) -> &str {
         Action::EndTurn => "end_turn",
         Action::UsePotion { .. } => "use_potion",
         Action::DiscardPotion { .. } => "discard_potion",
+        Action::UseRelic { .. } => "use_relic",
+        Action::LockInDie { .. } => "lock_in_die",
         Action::Proceed => "proceed",
         Action::Skip => "skip",
     }

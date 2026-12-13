@@ -53,7 +53,7 @@ fn remove_card_opens_grid() {
     state.apply(&action);
 
     match state.current_screen() {
-        Screen::Grid { purpose, cards } => {
+        Screen::Grid { purpose, cards, .. } => {
             assert_eq!(purpose, "purge");
             assert_eq!(cards.len(), 3);
         }
@@ -112,7 +112,7 @@ fn upgrade_card_from_grid() {
     state.apply(&state.available_actions()[0].clone());
 
     match state.current_screen() {
-        Screen::Grid { purpose, cards } => {
+        Screen::Grid { purpose, cards, .. } => {
             assert_eq!(purpose, "upgrade");
             assert_eq!(cards.len(), 2);
         }

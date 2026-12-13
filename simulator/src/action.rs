@@ -124,6 +124,16 @@ pub enum Action {
     DiscardPotion {
         slot: u8,
     },
+    /// Activate a clickable relic, die modifier (Gambling Chip), or wildcard die relic.
+    UseRelic {
+        relic_index: u8,
+        relic_id: String,
+    },
+    /// Explicitly lock in the tentative combat die roll to `roll` (1..=6),
+    /// consuming The Abacus, Toolbox, or Gambler's Brew if `roll != initial_die_roll`.
+    LockInDie {
+        roll: u8,
+    },
     Proceed,
     Skip,
 }
@@ -167,6 +177,8 @@ impl Action {
             Action::EndTurn => "end".to_string(),
             Action::UsePotion { slot, .. } => format!("potion use {}", slot),
             Action::DiscardPotion { slot } => format!("potion discard {}", slot),
+            Action::UseRelic { relic_index, .. } => format!("relic {}", relic_index),
+            Action::LockInDie { roll } => format!("lock_die {}", roll),
             Action::Proceed => "proceed".to_string(),
             Action::Skip => "skip".to_string(),
         }

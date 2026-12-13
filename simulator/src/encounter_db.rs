@@ -155,8 +155,100 @@ static ACT1_BOSS: &[EncounterInfo] = &[
     },
 ];
 
+/// Exact per-encounter rewards from `BoardGame/monsters/MonsterGroupRewardsList.java`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncounterRewards {
+    pub gold: u16,
+    pub potion: bool,
+    pub relic: bool,
+}
+
+pub fn rewards_for(id: &str) -> Option<EncounterRewards> {
+    let r = |gold, potion, relic| Some(EncounterRewards { gold, potion, relic });
+    match id {
+        // Act 1 hallways
+        "BoardGame:Cultist" | "BGCultist" => r(1, false, false),
+        "BoardGame:Jaw Worm (Easy)" => r(1, true, false),
+        "BoardGame:2 Louse" => r(1, false, false),
+        "BoardGame:Easy Small Slimes" => r(0, true, false),
+        "BoardGame:Cultist and SpikeSlime" => r(1, true, false),
+        "BoardGame:Cultist and Louse" => r(1, false, false),
+        "BoardGame:Fungi Beasts" => r(1, true, false),
+        "BoardGame:Slime Trio" => r(1, false, false),
+        "BoardGame:3 Louse (Hard)" => r(1, false, false),
+        "BoardGame:Large Slime" => r(1, true, false),
+        "BoardGame:Sneaky Gremlin Team" => r(1, true, false),
+        "BoardGame:Angry Gremlin Team" => r(2, false, false),
+        "BoardGame:Blue Slaver" => r(2, false, false),
+        "BoardGame:Red Slaver" => r(1, false, false),
+        "BoardGame:Looter" => r(0, true, false),
+        "BoardGame:Jaw Worm (Medium)" => r(1, false, false),
+        "BoardGame:A7 Looter and Acid Slime" => r(0, true, false),
+        "BoardGame:A7 Jaw Worm and Spike Slime" => r(1, false, false),
+        // Act 1 elites & bosses
+        "BoardGame:Lagavulin" | "BoardGame:Gremlin Nob" | "BoardGame:3 Sentries" => r(2, false, true),
+        "BoardGame:TheGuardian" | "The Guardian"
+        | "BoardGame:Hexaghost" | "Hexaghost"
+        | "BoardGame:SlimeBoss" | "Slime Boss" => r(3, false, false),
+        // Act 2 hallways, elites, bosses
+        "BoardGame:Centurion A" | "BoardGame:3 Byrds" | "BoardGame:SphericGuardian"
+        | "BoardGame:SnakePlant" | "BoardGame:Snecko"
+        | "BoardGame:A7 Spheric Guardian and Sentry A" => r(1, false, false),
+        "BoardGame:Centurion B" | "BoardGame:Chosen and Cultist" => r(1, true, false),
+        "BoardGame:Looter (Hard)" | "BoardGame:Another Looter (Hard)"
+        | "BoardGame:Shelled Parasite"
+        | "BoardGame:A7 Shelled Parasite and Fungi Beast" => r(0, true, false),
+        "BoardGame:Chosen and Byrd" | "BoardGame:3 Cultists" => r(2, false, false),
+        "BoardGame:Book of Stabbing" | "BoardGame:Gremlin Leader" | "BoardGame:Taskmaster" => r(2, false, true),
+        "Automaton" | "Champ" | "Collector" => r(3, false, false),
+        // Act 3 hallways, elites, bosses
+        "BoardGame:Jaw Worms (Hard)" | "BoardGame:Transient" => r(2, false, false),
+        "BoardGame:Spire Growth" => r(1, true, false),
+        "BoardGame:Exploder and Friends" | "BoardGame:Orb Walker v2.3"
+        | "BoardGame:Orb Walker v3.2" | "BoardGame:Maw"
+        | "BoardGame:A7 Exploder and Friends" => r(1, false, false),
+        "BoardGame:Repulsor and Friends" | "BoardGame:Writhing Mass"
+        | "BoardGame:3 Darklings" | "BoardGame:A7 Repulsor and Friends" => r(0, true, false),
+        "BoardGame:Giant Head" | "BoardGame:Nemesis" | "BoardGame:Reptomancer" => r(3, false, true),
+        "BoardGame:Shield and Spear" => r(0, false, true),
+        "Time Eater" | "Awakened One" | "Donu and Deca" | "The Heart" => r(0, false, false),
+        _ => None,
+    }
+}
+
+pub fn is_elite(id: &str) -> bool {
+    ACT1_ELITE.iter().any(|e| e.id == id)
+        || matches!(
+            id,
+            "UNKNOWN_ELITE"
+                | "BoardGame:Book of Stabbing"
+                | "BoardGame:Gremlin Leader"
+                | "BoardGame:Taskmaster"
+                | "BoardGame:Giant Head"
+                | "BoardGame:Nemesis"
+                | "BoardGame:Reptomancer"
+                | "BoardGame:Shield and Spear"
+        )
+        || id.contains("Elite")
+}
+
 pub fn is_boss(id: &str) -> bool {
     ACT1_BOSS.iter().any(|e| e.id == id)
+        || matches!(
+            id,
+            "UNKNOWN_BOSS"
+                | "The Guardian"
+                | "Hexaghost"
+                | "Slime Boss"
+                | "Automaton"
+                | "Champ"
+                | "Collector"
+                | "Time Eater"
+                | "Awakened One"
+                | "Donu and Deca"
+                | "The Heart"
+        )
+        || id.contains("BOSS")
 }
 
 pub fn lookup(id: &str) -> Option<&'static EncounterInfo> {

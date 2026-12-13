@@ -64,7 +64,7 @@ fn play_to_card_reward(seed: u64) -> Option<GameState> {
     let mut state = GameState::new_ironclad_game(seed);
     let mut rng = SmallRng::seed_from_u64(seed);
     for _ in 0..2000 {
-        if let Screen::CombatRewards { rewards } = state.current_screen() {
+        if let Screen::CombatRewards { rewards, .. } = state.current_screen() {
             if rewards.iter().any(|r| r.reward_type.ends_with("CARD")) {
                 return Some(state);
             }
@@ -104,7 +104,7 @@ fn two_card_rewards_state() -> GameState {
 
 fn reward_card_ids(state: &GameState) -> Vec<Vec<String>> {
     match state.current_screen() {
-        Screen::CombatRewards { rewards } => rewards
+        Screen::CombatRewards { rewards, .. } => rewards
             .iter()
             .map(|r| r.cards.iter().map(|c| c.id.clone()).collect())
             .collect(),
@@ -115,7 +115,7 @@ fn reward_card_ids(state: &GameState) -> Vec<Vec<String>> {
 #[test]
 fn combat_card_reward_is_offered_as_flat_card_actions() {
     let state = (0..50).find_map(play_to_card_reward).expect("no seed reached a card reward");
-    let Screen::CombatRewards { rewards } = state.current_screen() else { unreachable!() };
+    let Screen::CombatRewards { rewards, .. } = state.current_screen() else { unreachable!() };
     let card_reward_idx = rewards.iter().position(|r| r.reward_type.ends_with("CARD")).unwrap();
     let offered: Vec<_> = rewards[card_reward_idx].cards.clone();
     assert_eq!(offered.len(), 3, "cards are drawn when the rewards screen is created");

@@ -62,7 +62,10 @@ pub struct GameState {
     #[serde(skip)]
     pub reward_pools: Option<RewardPools>,
     /// Queue of effects waiting to execute. Lives on GameState so it can
+    /// Effect queue used during action resolution; lives on GameState so effects can
     /// be used both inside and outside combat.
+    /// Note: `#[serde(skip)]` means any paused mid-transition queue (including an
+    /// end-turn TargetSelect from a die relic) does not survive a JSON round trip.
     #[serde(skip)]
     pub effect_queue: std::collections::VecDeque<(Effect, ResolvedTarget)>,
     /// `fight_progress()` of the fight the player died in, recorded at death
@@ -258,6 +261,21 @@ impl RewardPools {
     pub fn draw_relic(&mut self) -> Option<String> {
         self.relic_deck.draw()
     }
+
+    /// Draw the next relic suitable for a ShopRoom: if `BGOld Coin` is drawn,
+    /// remove it from the relic deck, set the bool flag so the caller grants
+    /// `BGDiscardedOld Coin` (AbstractBGRelic.AbstractDungeonReturnRelicPatch4),
+    /// and draw the replacement relic.
+    pub fn draw_shop_room_relic(&mut self) -> (Option<String>, bool) {
+        let Some(id) = self.relic_deck.draw() else {
+            return (None, false);
+        };
+        if id == "BGOld Coin" {
+            self.relic_deck.remove("BGOld Coin");
+            return (self.relic_deck.draw(), true);
+        }
+        (Some(id), false)
+    }
 }
 
 impl GameState {
@@ -269,8 +287,19 @@ impl GameState {
         // move cycle (move_index is serialized). States without move_order (e.g. from the
         // translator) get their encounter's order for that slot, else the monster_db order
         // or a draw from the monster's behavior pool.
-        if let Some(Screen::Combat { encounter, monsters, rng, .. }) = find_combat_in(&mut state.screen) {
+        // Ensure combat relic_states is initialized for combat fixtures loaded from JSON.
+        let init_relic_states: Vec<crate::screen::CombatRelicState> = state.relics.iter()
+            .map(|r| crate::screen::CombatRelicState {
+                uses_left: crate::relic_db::combat_initial_uses(&r.id),
+                lost_hp_seen: false,
+                played_power_this_turn: false,
+            })
+            .collect();
+        if let Some(Screen::Combat { encounter, monsters, rng, relic_states, .. }) = find_combat_in(&mut state.screen) {
             fill_missing_patterns(encounter, monsters, rng);
+            if relic_states.len() < init_relic_states.len() {
+                relic_states.extend(init_relic_states.into_iter().skip(relic_states.len()));
+            }
         }
 
         // Build unordered reward pools from observed state if possible
@@ -315,13 +344,22 @@ impl GameState {
             card("BGBash", 2, "ATTACK"),
         ];
 
-        let relics = vec![Relic {
-            id: "BoardGame:BurningBlood".to_string(),
-            name: "Burning Blood".to_string(),
-            counter: -1,
-            clickable: false,
-            pulsing: false,
-        }];
+        let relics = vec![
+            Relic {
+                id: "BoardGame:BGTheDieRelic".to_string(),
+                name: "Loaded Die".to_string(),
+                counter: -1,
+                clickable: false,
+                pulsing: false,
+            },
+            Relic {
+                id: "BoardGame:BurningBlood".to_string(),
+                name: "Burning Blood".to_string(),
+                counter: -1,
+                clickable: false,
+                pulsing: false,
+            },
+        ];
 
         let mut state = GameState {
             hp: 8,
@@ -355,16 +393,29 @@ impl GameState {
     pub fn start_combat(&mut self) {
         let mut shuffled_deck = self.deck.clone();
 
+        let init_relic_states: Vec<crate::screen::CombatRelicState> = self.relics.iter()
+            .map(|r| crate::screen::CombatRelicState {
+                uses_left: crate::relic_db::combat_initial_uses(&r.id),
+                lost_hp_seen: false,
+                played_power_this_turn: false,
+            })
+            .collect();
+
         if let Some(Screen::Combat {
-            encounter, draw_pile, player_energy, turn, monsters, die_roll, rng, ..
+            encounter, draw_pile, player_energy, turn, monsters, die_roll,
+            initial_die_roll, die_locked, took_damage_this_turn, relic_states, rng, ..
         }) = find_combat_in(&mut self.screen)
         {
             // Shuffle the deck using the combat RNG
             rng.shuffle(&mut shuffled_deck);
             *draw_pile = shuffled_deck;
-            *player_energy = 3;
+            *player_energy = 0;
             *turn = 1;
             *die_roll = None;
+            *initial_die_roll = None;
+            *die_locked = true;
+            *took_damage_this_turn = false;
+            *relic_states = init_relic_states;
 
             // Resolve patterns and initial monster intents. Die-roll monsters get
             // their move when RollDie below sets the turn's roll.
@@ -380,6 +431,9 @@ impl GameState {
         }
 
         // Turn-1 order matches the mod (BGTheDieRelic.atTurnStartPostDraw):
+        // 0. Fill base energy before StartOfCombat relics (so Lantern adds on top).
+        self.effect_queue.push_back((Effect::RechargeEnergy, ResolvedTarget::NoTarget));
+
         // 1. Monsters' starting powers (usePreBattleAction)
         if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
             for (i, monster) in monsters.iter().enumerate() {
@@ -391,7 +445,7 @@ impl GameState {
             }
         }
 
-        // 2. Start-of-combat relic triggers (atBattleStart: Anchor, Bag of Preparation, Lantern, ...)
+        // 2. Start-of-combat relic triggers (atBattleStart: Anchor, Bag of Preparation, Lantern, Frozen Core, ...)
         for (effect, target) in crate::relic_db::collect_relic_triggered_effects(
             power_db::Trigger::StartOfCombat, &self.relics,
         ) {
@@ -400,7 +454,8 @@ impl GameState {
 
         // 3. Draw opening hand, then roll the die (atTurnStartPostDraw) so die-modifier
         //    decisions see the drawn hand and starting powers.
-        self.effect_queue.push_back((Effect::Draw(5), ResolvedTarget::NoTarget));
+        let base_draw = self.player_turn_draw();
+        self.effect_queue.push_back((Effect::Draw(base_draw), ResolvedTarget::NoTarget));
         self.effect_queue.push_back((Effect::RollDie, ResolvedTarget::NoTarget));
 
         // One drain for the whole setup.
@@ -441,7 +496,7 @@ impl GameState {
             }
 
             if result.died {
-                self.effect_queue.push_back((Effect::MonsterDeath(monster_idx), target));
+                push_before_turn_barrier(&mut self.effect_queue, (Effect::MonsterDeath(monster_idx), target));
             }
 
             if result.block_broken {
@@ -641,12 +696,209 @@ impl GameState {
         self.relics.iter().any(|r| r.id == id)
     }
 
+    /// True if the player owns `id` with `counter > 0` (e.g. Eggs, Wing Boots).
+    pub fn has_active_relic(&self, id: &str) -> bool {
+        self.relics.iter().any(|r| r.id == id && r.counter > 0)
+    }
+
+    /// Base energy refilled at the start of each player turn (3 + energy boss relics, capped at MAX_ENERGY).
+    pub fn player_max_energy(&self) -> u8 {
+        3u8.min(MAX_ENERGY)
+    }
+
+    /// Number of cards drawn at the start of each turn (5 + BGRing of the Serpent).
+    pub fn player_turn_draw(&self) -> u8 {
+        let extra = self.relics.iter().filter(|r| r.id == "BGRing of the Serpent").count() as u8;
+        5u8.saturating_add(extra)
+    }
+
+    /// True if an active Egg relic (`BGMolten Egg 2` for Attacks, `BGToxic Egg 2` for Skills)
+    /// would upgrade this card when obtained.
+    fn egg_for_card(&self, card: &Card) -> Option<&'static str> {
+        match card_type_of(card) {
+            Some(card_db::CardType::Attack) if self.has_active_relic("BGMolten Egg 2") => {
+                Some("BGMolten Egg 2")
+            }
+            Some(card_db::CardType::Skill) if self.has_active_relic("BGToxic Egg 2") => {
+                Some("BGToxic Egg 2")
+            }
+            _ => None,
+        }
+    }
+
+    /// Preview-upgrade cards offered on rewards/shop when Molten/Toxic Egg has charges > 0
+    /// (BGMoltenEgg2.onPreviewObtainCard / BGToxicEgg2.onPreviewObtainCard).
+    fn apply_egg_previews(&self, cards: &mut [Card]) {
+        for c in cards.iter_mut() {
+            if !c.upgraded && self.egg_for_card(c).is_some() {
+                c.upgraded = true;
+            }
+        }
+    }
+
+    /// Apply active Egg previews to any open reward/shop screens on the stack
+    /// (matching BGMoltenEgg2.onEquip / BGToxicEgg2.onEquip).
+    fn refresh_egg_previews(&mut self) {
+        let molten = self.has_active_relic("BGMolten Egg 2");
+        let toxic = self.has_active_relic("BGToxic Egg 2");
+        if !molten && !toxic {
+            return;
+        }
+        let preview = |c: &mut Card| {
+            if c.upgraded {
+                return;
+            }
+            match card_type_of(c) {
+                Some(card_db::CardType::Attack) if molten => c.upgraded = true,
+                Some(card_db::CardType::Skill) if toxic => c.upgraded = true,
+                _ => {}
+            }
+        };
+        for screen in &mut self.screen {
+            match screen {
+                Screen::CombatRewards { rewards, .. } => {
+                    for r in rewards.iter_mut() {
+                        if r.reward_type != "UPGRADED_CARD" {
+                            for c in &mut r.cards {
+                                preview(c);
+                            }
+                        }
+                    }
+                }
+                Screen::CardReward { cards } => {
+                    for c in cards.iter_mut() {
+                        preview(c);
+                    }
+                }
+                Screen::BossRelic { cards, .. } => {
+                    for c in cards.iter_mut() {
+                        preview(c);
+                    }
+                }
+                Screen::Shop { cards, .. } => {
+                    for sc in cards.iter_mut() {
+                        preview(&mut sc.card);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Reset Egg preview upgrades on open Shop screens when an Egg runs out of charges
+    /// (BGMoltenEgg2.resetCardUpgradesWhenEggsUsedUp only acts in a ShopRoom),
+    /// then re-apply any still-active Egg.
+    fn reset_egg_previews(&mut self) {
+        let mut had_shop = false;
+        for screen in &mut self.screen {
+            if let Screen::Shop { cards, .. } = screen {
+                had_shop = true;
+                for sc in cards.iter_mut() {
+                    sc.card.upgraded = false;
+                }
+            }
+        }
+        if had_shop {
+            let molten = self.has_active_relic("BGMolten Egg 2");
+            let toxic = self.has_active_relic("BGToxic Egg 2");
+            for screen in &mut self.screen {
+                if let Screen::Shop { cards, .. } = screen {
+                    for sc in cards.iter_mut() {
+                        match card_type_of(&sc.card) {
+                            Some(card_db::CardType::Attack) if molten => sc.card.upgraded = true,
+                            Some(card_db::CardType::Skill) if toxic => sc.card.upgraded = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// True if the current room is an Elite combat/reward room (used by Eggs'
+    /// `!(getCurrRoom() instanceof MonsterRoomElite && actNum >= 2)` check).
+    fn current_room_is_elite(&self) -> bool {
+        if self.screen.iter().any(|s| matches!(s, Screen::CombatRewards { from_elite: true, .. })) {
+            return true;
+        }
+        if !matches!(self.current_screen(), Screen::Map { .. }) {
+            for s in self.screen.iter().rev() {
+                if let Screen::Map { current_node, .. } = s {
+                    return self.map.as_ref()
+                        .and_then(|m| m.nodes.get(*current_node))
+                        .is_some_and(|n| n.kind == MapNodeKind::Elite);
+                }
+            }
+        }
+        false
+    }
+
+    /// Compute the reachable map nodes from the Map screen, expanding to every node on the
+    /// next row when BGWingedGreaves has charges > 0 (BGWingBoots.wingedIsConnectedToPatch).
+    fn effective_map_choices(&self, stored: &[crate::screen::MapChoice]) -> Vec<crate::screen::MapChoice> {
+        if self.floor == 0 || stored.is_empty() || !self.has_active_relic("BGWingedGreaves") {
+            return stored.to_vec();
+        }
+        let Some(map) = &self.map else {
+            return stored.to_vec();
+        };
+        let Some(first_dest) = map.nodes.get(stored[0].node_index) else {
+            return stored.to_vec();
+        };
+        let dst_y = first_dest.y;
+        map.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.y == dst_y && n.kind != MapNodeKind::Unknown)
+            .map(|(idx, n)| crate::screen::MapChoice {
+                label: format!("{:?} ({},{})", n.kind, n.x, n.y),
+                kind: n.kind,
+                node_index: idx,
+            })
+            .collect()
+    }
+
+    /// True if the player owns any die-changing relic or Gambler's Brew (regardless of
+    /// whether a relic has uses left this combat), matching
+    /// `LockInRollButton.playerHasAnyDieChangingAbilities()`.
+    fn has_any_die_changing_ability(&self) -> bool {
+        self.has_relic("BGGambling Chip")
+            || self.has_relic("BGTheAbacus")
+            || self.has_relic("BGToolbox")
+            || self.potions.iter().any(|p| p.as_ref().is_some_and(|p| p.id == "BoardGame:BGGamblersBrew"))
+    }
+
+    /// True if the player currently has any usable die modifier in combat
+    /// (Gambling Chip, The Abacus, Toolbox with uses_left > 0, or Gambler's Brew potion).
+    /// Matches TheDie.roll() deciding whether to auto-lock immediately.
+    fn has_any_die_modifier_available(&self) -> bool {
+        if self.potions.iter().any(|p| p.as_ref().is_some_and(|p| p.id == "BoardGame:BGGamblersBrew")) {
+            return true;
+        }
+        if let Some(Screen::Combat { relic_states, .. }) = self.active_combat() {
+            for (i, relic) in self.relics.iter().enumerate() {
+                if matches!(relic.id.as_str(), "BGGambling Chip" | "BGTheAbacus" | "BGToolbox")
+                    && relic_states.get(i).is_some_and(|s| s.uses_left > 0)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Effective numeric counter/charge for the relic at `relic_idx`, used by
     /// the neural network's `relic_scalars` feature. Combat-scoped uses override
     /// the persistent `Relic.counter` during combat without mutating `self.relics`
     /// (keeping `post_combat_key()` invariant).
     pub fn relic_effective_counter(&self, relic_idx: usize) -> f32 {
-        self.relics.get(relic_idx).map_or(-1.0, |r| r.counter as f32)
+        let Some(relic) = self.relics.get(relic_idx) else { return -1.0 };
+        if crate::relic_db::combat_initial_uses(&relic.id) > 0 {
+            if let Some(Screen::Combat { relic_states, .. }) = self.active_combat() {
+                return relic_states.get(relic_idx).map_or(0, |s| s.uses_left) as f32;
+            }
+        }
+        relic.counter as f32
     }
 
     /// Infer the character from starter relics.
@@ -692,6 +944,7 @@ impl GameState {
                             self.set_screen(Screen::Grid {
                                 purpose: "purge".to_string(),
                                 cards,
+                                skippable: false,
                             });
                         }
                         "REMOVE_TWO" => {
@@ -699,6 +952,7 @@ impl GameState {
                             self.set_screen(Screen::Grid {
                                 purpose: "purge".to_string(),
                                 cards,
+                                skippable: false,
                             });
                             // TODO: need to track that 2 cards must be selected
                         }
@@ -707,6 +961,7 @@ impl GameState {
                             self.set_screen(Screen::Grid {
                                 purpose: "transform".to_string(),
                                 cards,
+                                skippable: false,
                             });
                         }
                         "TRANSFORM_TWO_CARDS" => {
@@ -714,6 +969,7 @@ impl GameState {
                             self.set_screen(Screen::Grid {
                                 purpose: "transform".to_string(),
                                 cards,
+                                skippable: false,
                             });
                             // TODO: need to track that 2 cards must be selected
                         }
@@ -722,28 +978,31 @@ impl GameState {
                             self.set_screen(Screen::Grid {
                                 purpose: "upgrade".to_string(),
                                 cards,
+                                skippable: false,
                             });
                         }
                         "UPGRADE_TWO_RANDOM" => effects.push(Effect::UpgradeRandomCards),
                         "CHOOSE_A_CARD" => {
-                            let cards = if let Some(pools) = &mut self.reward_pools {
+                            let mut cards = if let Some(pools) = &mut self.reward_pools {
                                 pools.draw_card_reward(3)
                             } else {
                                 vec![]
                             };
+                            self.apply_egg_previews(&mut cards);
                             self.set_screen(Screen::CardReward { cards });
                         }
                         "CHOOSE_RARE_CARD" => {
                             // TODO: draw from rare deck instead
-                            let cards = if let Some(pools) = &mut self.reward_pools {
+                            let mut cards = if let Some(pools) = &mut self.reward_pools {
                                 pools.draw_card_reward(3)
                             } else {
                                 vec![]
                             };
+                            self.apply_egg_previews(&mut cards);
                             self.set_screen(Screen::CardReward { cards });
                         }
                         "CHOOSE_COLORLESS_CARD" => {
-                            let cards = if let Some(pools) = &mut self.reward_pools {
+                            let mut cards = if let Some(pools) = &mut self.reward_pools {
                                 (0..3).filter_map(|_| {
                                     let id = pools.colorless_deck.draw()?;
                                     Some(Card { id: id.clone(), name: id, cost: 0, card_type: "UNKNOWN".to_string(), upgraded: false })
@@ -751,6 +1010,7 @@ impl GameState {
                             } else {
                                 vec![]
                             };
+                            self.apply_egg_previews(&mut cards);
                             self.set_screen(Screen::CardReward { cards });
                         }
                         "CHOOSE_TWO_CARDS" | "CHOOSE_TWO_COLORLESS_CARDS" | "CARD_GOLD_COMBO" => {
@@ -758,11 +1018,12 @@ impl GameState {
                                 effects.push(Effect::GainGold(5));
                             }
                             // TODO: transition to combat reward screen with card rewards
-                            let cards = if let Some(pools) = &mut self.reward_pools {
+                            let mut cards = if let Some(pools) = &mut self.reward_pools {
                                 pools.draw_card_reward(3)
                             } else {
                                 vec![]
                             };
+                            self.apply_egg_previews(&mut cards);
                             self.set_screen(Screen::CardReward { cards });
                         }
                         "GET_TWO_RANDOM_CARDS" => {
@@ -794,7 +1055,7 @@ impl GameState {
                                     let id = pools.potion_deck.draw()?;
                                     Some(crate::screen::Reward::potion(Potion { id: id.clone(), name: id }))
                                 }).collect();
-                                self.set_screen(Screen::CombatRewards { rewards });
+                                self.set_screen(Screen::CombatRewards { rewards, from_elite: false });
                             }
                         }
                         "RELIC" => effects.push(Effect::GainRandomRelic),
@@ -841,21 +1102,29 @@ impl GameState {
                 }
             }
             Action::TakeReward { choice_index, .. } => {
-                if let Screen::CombatRewards { rewards } = self.current_screen() {
+                if let Screen::CombatRewards { rewards, .. } = self.current_screen() {
                     let idx = *choice_index as usize;
                     if idx < rewards.len() {
                         let reward = rewards[idx].clone();
                         let mut taken = true;
                         match reward.reward_type.as_str() {
                             "GOLD" => {
-                                if let Some(gold) = reward.gold {
-                                    self.gold += gold;
+                                let gold = reward.gold;
+                                self.remove_reward(idx);
+                                taken = false;
+                                if let Some(g) = gold {
+                                    self.effect_queue.push_front((Effect::GainGold(g), ResolvedTarget::NoTarget));
+                                    self.drain_effect_queue();
                                 }
                             }
                             "POTION" => {
                                 if let Some(potion) = &reward.potion {
-                                    if let Some(slot) = self.potions.iter_mut().find(|p| p.is_none()) {
-                                        *slot = Some(potion.clone());
+                                    if self.potions.iter().any(|p| p.is_none()) {
+                                        let p = potion.clone();
+                                        self.remove_reward(idx);
+                                        taken = false;
+                                        self.effect_queue.push_front((Effect::GainPotion(p), ResolvedTarget::NoTarget));
+                                        self.drain_effect_queue();
                                     } else {
                                         taken = false;
                                     }
@@ -885,8 +1154,9 @@ impl GameState {
             }
             Action::TakeRewardCard { card, reward_index, .. } => {
                 // Flattened card reward: take the card straight from the rewards screen.
-                // Only this reward is consumed; other card rewards stay available.
-                if let Screen::CombatRewards { rewards } = self.current_screen() {
+                // Run gain_reward_card BEFORE remove_reward so CombatRewards.from_elite
+                // is still on the stack during Effect::AddCardToDeck (for Egg Act 2+ Elite check).
+                if let Screen::CombatRewards { rewards, .. } = self.current_screen() {
                     let idx = *reward_index as usize;
                     if idx < rewards.len() && rewards[idx].cards.contains(card) {
                         self.gain_reward_card(card);
@@ -895,6 +1165,8 @@ impl GameState {
                 }
             }
             Action::TakeCard { card, .. } => {
+                // Run gain_reward_card BEFORE popping so any underlying CombatRewards.from_elite
+                // is still visible during Effect::AddCardToDeck.
                 self.gain_reward_card(card);
 
                 match self.current_screen() {
@@ -910,7 +1182,7 @@ impl GameState {
                     Screen::CardReward { .. } => {
                         self.pop_screen();
                         // Remove CARD reward from CombatRewards if present underneath
-                        if let Screen::CombatRewards { rewards } = self.current_screen() {
+                        if let Screen::CombatRewards { rewards, .. } = self.current_screen() {
                             if let Some(idx) = rewards.iter().position(|r|
                                 matches!(r.reward_type.as_str(), "CARD" | "UPGRADED_CARD" | "RARE_CARD")
                             ) {
@@ -938,13 +1210,19 @@ impl GameState {
                 }
             }
             Action::Rest { .. } => {
-                // Board game: flat 3 HP heal at rest
+                // Board game: flat 3 HP heal at rest (+3 with BGRegal Pillow), plus optional
+                // card purge if BGPeace Pipe is owned (BGPeacePipe.PeacePipeCampfirePatch).
                 let mut heal: u16 = 3;
                 if self.has_relic("BGRegal Pillow") {
                     heal += 3;
                 }
-                self.hp = (self.hp + heal).min(self.max_hp);
+                let peace_pipe = self.has_relic("BGPeace Pipe");
                 self.pop_screen();
+                self.effect_queue.push_back((Effect::Heal(heal), ResolvedTarget::NoTarget));
+                if peace_pipe {
+                    self.effect_queue.push_back((Effect::PurgeFromDeckOptional, ResolvedTarget::NoTarget));
+                }
+                self.drain_effect_queue();
             }
             Action::Smith { .. } => {
                 // Open grid screen to upgrade a card
@@ -952,54 +1230,60 @@ impl GameState {
                 self.set_screen(Screen::Grid {
                     purpose: "upgrade".to_string(),
                     cards,
+                    skippable: false,
                 });
             }
             Action::BuyCard { card, price, .. } => {
                 if self.gold >= *price {
-                    self.gold -= price;
-                    self.add_card_to_deck(card.clone());
-                    // Remove card from shop
+                    // Remove first matching card from shop
                     if let Screen::Shop { cards, .. } = self.current_screen_mut() {
-                        cards.retain(|c| c.card != *card);
+                        if let Some(pos) = cards.iter().position(|c| c.card == *card) {
+                            cards.remove(pos);
+                        }
                     }
+                    self.effect_queue.push_back((Effect::LoseGold(*price), ResolvedTarget::NoTarget));
+                    self.effect_queue.push_back((Effect::AddCardToDeck(card.clone()), ResolvedTarget::NoTarget));
+                    self.drain_effect_queue();
                 }
             }
             Action::BuyRelic { relic, price, .. } => {
                 if self.gold >= *price {
-                    self.gold -= price;
                     let relic_id = relic.clone();
                     if let Screen::Shop { relics, .. } = self.current_screen_mut() {
-                        relics.retain(|r| r.id != relic_id);
+                        if let Some(pos) = relics.iter().position(|r| r.id == relic_id) {
+                            relics.remove(pos);
+                        }
                     }
-                    self.gain_relic(relic_id);
+                    self.effect_queue.push_back((Effect::LoseGold(*price), ResolvedTarget::NoTarget));
+                    self.effect_queue.push_back((Effect::GainRelic(relic_id), ResolvedTarget::NoTarget));
+                    self.drain_effect_queue();
                 }
             }
             Action::BuyPotion { potion, price, .. } => {
-                if self.gold >= *price {
-                    if let Some(slot) = self.potions.iter_mut().find(|p| p.is_none()) {
-                        self.gold -= price;
-                        *slot = Some(Potion {
-                            id: potion.clone(),
-                            name: potion.clone(),
-                        });
-                    }
+                if self.gold >= *price && self.potions.iter().any(|p| p.is_none()) {
+                    let id = potion.clone();
                     if let Screen::Shop { potions, .. } = self.current_screen_mut() {
-                        potions.retain(|p| p.id != *potion);
+                        if let Some(pos) = potions.iter().position(|p| p.id == id) {
+                            potions.remove(pos);
+                        }
                     }
+                    self.effect_queue.push_back((Effect::LoseGold(*price), ResolvedTarget::NoTarget));
+                    self.effect_queue.push_back((
+                        Effect::GainPotion(Potion { id: id.clone(), name: id }),
+                        ResolvedTarget::NoTarget,
+                    ));
+                    self.drain_effect_queue();
                 }
             }
             Action::Purge { price, .. } => {
                 if self.gold >= *price {
-                    self.gold -= price;
                     // Mark purge as used (set cost to None so it won't be offered again)
                     if let Screen::Shop { purge_cost, .. } = self.current_screen_mut() {
                         *purge_cost = None;
                     }
-                    let cards = self.purgeable_cards();
-                    self.push_screen(Screen::Grid {
-                        purpose: "purge".to_string(),
-                        cards,
-                    });
+                    self.effect_queue.push_back((Effect::LoseGold(*price), ResolvedTarget::NoTarget));
+                    self.effect_queue.push_back((Effect::PurgeFromDeck, ResolvedTarget::NoTarget));
+                    self.drain_effect_queue();
                 }
             }
             Action::LeaveShop => {
@@ -1051,27 +1335,43 @@ impl GameState {
                 }
             }
             Action::TravelTo { kind, choice_index, .. } => {
-                self.floor += 1;
+                let prev_floor = self.floor;
                 let kind = *kind;
                 let choice_idx = *choice_index as usize;
 
-                // Look up the encounter ID, node seed, and node index from the map
-                let (encounter_id, node_seed, node_idx) = if let Screen::Map { available_nodes, .. } = self.current_screen() {
-                    if choice_idx < available_nodes.len() {
-                        let ni = available_nodes[choice_idx].node_index;
-                        if let Some(node) = self.map.as_ref().and_then(|m| m.nodes.get(ni)) {
-                            (node.encounter.clone(), node.seed, ni)
+                // Look up the encounter ID, node seed, node index, and whether this is a
+                // normal map edge or a BGWingedGreaves jump.
+                let (encounter_id, node_seed, node_idx, used_winged_boots) =
+                    if let Screen::Map { available_nodes, .. } = self.current_screen() {
+                        let effective = self.effective_map_choices(available_nodes);
+                        if choice_idx < effective.len() {
+                            let ni = effective[choice_idx].node_index;
+                            let is_normal_edge = prev_floor == 0
+                                || available_nodes.iter().any(|c| c.node_index == ni);
+                            let winged = !is_normal_edge && self.has_active_relic("BGWingedGreaves");
+                            if let Some(node) = self.map.as_ref().and_then(|m| m.nodes.get(ni)) {
+                                (node.encounter.clone(), node.seed, ni, winged)
+                            } else {
+                                (None, 0, 0, winged)
+                            }
                         } else {
-                            (None, 0, 0)
+                            (None, 0, 0, false)
                         }
                     } else {
-                        (None, 0, 0)
-                    }
-                } else {
-                    (None, 0, 0)
-                };
+                        (None, 0, 0, false)
+                    };
 
-                // Compute next choices from the visited node's edges
+                self.floor += 1;
+
+                if used_winged_boots {
+                    self.effect_queue.push_front((
+                        Effect::DecrementRelicCounter("BGWingedGreaves"),
+                        ResolvedTarget::NoTarget,
+                    ));
+                    self.drain_effect_queue();
+                }
+
+                // Compute next choices from the visited node's normal edges
                 let next_choices: Vec<crate::screen::MapChoice> = self.map.as_ref()
                     .map(|map| {
                         map.nodes[node_idx].edges.iter().filter_map(|&edge_idx| {
@@ -1093,6 +1393,13 @@ impl GameState {
                 if let Screen::Map { current_node, available_nodes, .. } = self.current_screen_mut() {
                     *current_node = node_idx;
                     *available_nodes = next_choices;
+                }
+
+                // BGSsserpentHead.onEnterRoom: entering a `?` room (not Act 4) grants 2 Gold
+                // before event gold conditions are evaluated.
+                if kind == MapNodeKind::Event && self.act < 4 && self.has_relic("BGSsserpentHead") {
+                    self.effect_queue.push_front((Effect::GainGold(2), ResolvedTarget::NoTarget));
+                    self.drain_effect_queue();
                 }
 
                 let screen = match kind {
@@ -1179,7 +1486,16 @@ impl GameState {
                     MapNodeKind::Rest => Screen::Rest {
                         options: vec!["rest".to_string(), "smith".to_string()],
                     },
-                    MapNodeKind::Shop => self.generate_shop(),
+                    MapNodeKind::Shop => {
+                        let (shop, discarded_old_coin) = self.generate_shop(true);
+                        if discarded_old_coin {
+                            self.effect_queue.push_back((
+                                Effect::GainRelic("BGDiscardedOld Coin".into()),
+                                ResolvedTarget::NoTarget,
+                            ));
+                        }
+                        shop
+                    }
                     MapNodeKind::Treasure => Screen::Treasure,
                     MapNodeKind::Event => {
                         let event_id = encounter_id.as_deref();
@@ -1212,6 +1528,11 @@ impl GameState {
                 };
                 self.push_screen(screen);
 
+                // Drain any room-entry effects (e.g. BGDiscardedOld Coin from ShopRoom).
+                if !self.effect_queue.is_empty() {
+                    self.drain_effect_queue();
+                }
+
                 // Initialize combat: shuffle deck, roll the die, draw hand, apply starting effects
                 if matches!(kind, MapNodeKind::Monster | MapNodeKind::Elite | MapNodeKind::Boss) {
                     self.start_combat();
@@ -1225,8 +1546,21 @@ impl GameState {
                     None => ResolvedTarget::NoTarget,
                 };
 
+                let (pending_force_lock, had_trigger_any) = if let Some(Screen::Combat {
+                    die_locked, die_roll, player_powers, ..
+                }) = self.screen.last()
+                {
+                    let lock = if !*die_locked { *die_roll } else { None };
+                    let any = player_powers.iter().any(|p| p.id == "BGTriggerAnyDieAbilityPower");
+                    (lock, any)
+                } else {
+                    (None, false)
+                };
+
+                let mut energy_to_spend: u8 = 0;
+                let mut relic_on_play: Vec<(Effect, ResolvedTarget)> = Vec::new();
                 if let Some(Screen::Combat {
-                    hand, player_energy, player_powers, monsters, ..
+                    hand, player_powers, monsters, ..
                 }) = self.screen.last_mut()
                 {
                     if hand_idx >= hand.len() {
@@ -1237,11 +1571,11 @@ impl GameState {
                     let card = hc.card;
                     let info = card_db::lookup(&card.id).unwrap_or_else(|| panic!("card not found in card_db: {}", card.id));
 
-                    // Deduct energy (with cost modification from powers like Corruption)
+                    // Compute energy cost (deducted via Effect::SpendEnergy below)
                     let base_cost = cost_override.unwrap_or_else(|| info.effective_cost(card.upgraded));
                     let cost = power_db::apply_cost_modification(base_cost, info.card_type, player_powers);
                     if cost >= 0 {
-                        *player_energy = player_energy.saturating_sub(cost as u8);
+                        energy_to_spend = cost as u8;
                     }
 
                     let effects = info.effective_effects(card.upgraded);
@@ -1261,116 +1595,76 @@ impl GameState {
                         }, ResolvedTarget::NoTarget));
                     }
 
-                    // Fire card-type triggers (e.g. BGAnger on Skill, SharpHide on Attack)
+                    // Fire card-type power triggers (e.g. BGAnger on Skill, SharpHide on Attack)
                     let triggered = power_db::collect_all_triggered_effects(
                         power_db::Trigger::PlayerOnPlay { card_type: info.card_type },
                         player_powers,
                         monsters,
                     );
                     queue_triggered(&mut self.effect_queue, triggered);
+                    // Collect relic card-type triggers (BGBirdFacedUrn.onUseCard uses addToTop,
+                    // resolving BEFORE card.use() effects like BGJuggernaut).
+                    relic_on_play = crate::relic_db::collect_relic_triggered_effects(
+                        power_db::Trigger::PlayerOnPlay { card_type: info.card_type },
+                        &self.relics,
+                    );
+                }
+
+                // Push front-of-card effects in reverse execution order:
+                // 1. pending_force_lock / had_trigger_any (CardQueueItem constructor)
+                // 2. SpendEnergy (AbstractPlayer.useCard)
+                // 3. BGBirdFacedUrn addToTop (UseCardAction constructor, resolves before card.use())
+                // 4. card.use() effects (already in queue)
+                for (effect, eff_target) in relic_on_play.into_iter().rev() {
+                    self.effect_queue.push_front((effect, eff_target));
+                }
+                if energy_to_spend > 0 {
+                    self.effect_queue.push_front((Effect::SpendEnergy(energy_to_spend), ResolvedTarget::NoTarget));
+                }
+
+                // BGTriggerAnyDieAbilityPower.onAboutToUseCard (patches/BGAboutToUseCard.Patch2):
+                // runs from CardQueueItem constructor so RemoveSpecificPowerAction resolves BEFORE
+                // card.use() — fallback 1 Block is in place before e.g. Body Slam computes damage.
+                if had_trigger_any {
+                    self.effect_queue.push_front((
+                        Effect::RemoveTriggerDiePower {
+                            power_id: "BGTriggerAnyDieAbilityPower",
+                            activate_fallback: true,
+                        },
+                        ResolvedTarget::NoTarget,
+                    ));
+                }
+                // BGTheDieRelic.onAboutToUseCard: force-lock tentative roll (runs at
+                // front of queue after play_card_effects already checked RepeatAttack,
+                // matching BGNecronomicon's delayed DoubleAttack when played before lock-in).
+                if let Some(roll) = pending_force_lock {
+                    self.effect_queue.push_front((
+                        Effect::LockInDieRoll { roll, forced: true },
+                        ResolvedTarget::NoTarget,
+                    ));
                 }
 
                 // Drain the effect queue
                 self.drain_effect_queue();
             }
             Action::EndTurn => {
-                // 1. End-of-turn power triggers (Metallicize, BGCombust, etc.)
-                if let Screen::Combat { player_powers, monsters, .. } = self.current_screen_mut() {
-                    let triggered = power_db::collect_all_triggered_effects(
-                        power_db::Trigger::PlayerEndOfTurn,
-                        player_powers,
-                        monsters,
-                    );
-                    queue_triggered(&mut self.effect_queue, triggered);
+                // BGTheDieRelic.onPlayerEndTurn: queue force-lock ahead of the end-of-turn
+                // phases so even if a targeted die relic (Pen Nib, Red Mask, Stone Calendar,
+                // The Boot) pauses for TargetSelect, the turn still ends right after the pick.
+                let pending_force_lock = if let Screen::Combat { die_locked, die_roll, .. } = self.current_screen() {
+                    if !*die_locked { *die_roll } else { None }
+                } else {
+                    None
+                };
+                if let Some(roll) = pending_force_lock {
+                    self.effect_queue.push_back((
+                        Effect::LockInDieRoll { roll, forced: true },
+                        ResolvedTarget::NoTarget,
+                    ));
                 }
-                // End-of-turn relic triggers (Orichalcum, etc.)
-                for (effect, target) in crate::relic_db::collect_relic_triggered_effects(
-                    power_db::Trigger::PlayerEndOfTurn, &self.relics,
-                ) {
-                    self.effect_queue.push_back((effect, target));
-                }
-
-                // 2. Discard hand (ethereal → exhaust)
-                if let Some(Screen::Combat {
-                    hand, discard_pile, ..
-                }) = self.screen.last_mut()
-                {
-                    let hand_cards: Vec<HandCard> = hand.drain(..).collect();
-                    let hand_size = hand_cards.len();
-                    let mut retained = Vec::new();
-                    for hc in hand_cards {
-                        let info = card_db::lookup(&hc.card.id);
-
-                        // End-of-turn-in-hand effects (e.g. Burn deals damage;
-                        // Pain only with a small hand)
-                        if let Some(effects) = info.and_then(|i| i.on_end_of_turn_in_hand) {
-                            let max_hand = info.and_then(|i| i.end_of_turn_max_hand);
-                            if max_hand.is_none_or(|m| hand_size <= m as usize) {
-                                for effect in effects {
-                                    self.effect_queue.push_back((effect.clone(), ResolvedTarget::Player));
-                                }
-                            }
-                        }
-
-                        if info.is_some_and(|i| i.retain) {
-                            // A cost set for this turn (Liquid Memories) ends with it.
-                            retained.push(HandCard { cost_override: None, ..hc });
-                            continue;
-                        }
-
-                        let is_ethereal = info
-                            .map(|i| i.is_ethereal(hc.card.upgraded))
-                            .unwrap_or(false);
-                        if is_ethereal {
-                            self.effect_queue.push_back((Effect::ExhaustCard { card: hc.card }, ResolvedTarget::NoTarget));
-                        } else {
-                            discard_pile.push(hc.card);
-                        }
-                    }
-                    // Retained cards (Regret) stay in hand for the next turn.
-                    hand.extend(retained);
-                }
-
-                // Drain end-of-turn + exhaust effects (Metallicize, BGCombust,
-                // then FeelNoPain, DarkEmbrace from ethereal exhausts, etc.)
-                self.drain_effect_queue();
-
-                // Monster turns (queues effects, drain handles defeat/victory)
-                self.execute_monster_turns();
-                if !matches!(self.current_screen(), Screen::Combat { .. }) {
-                    return;
-                }
-
-                if let Screen::Combat {
-                    player_block, player_energy, player_powers, turn, ..
-                } = self.current_screen_mut()
-                {
-                    // Start of next turn (matches mod's atStartOfTurn -> draw -> atTurnStartPostDraw):
-                    // 1. Reset energy and block
-                    if !power_db::has_modifier(power_db::PowerModifier::PreventBlockDecay, player_powers) {
-                        *player_block = 0;
-                    }
-                    *player_energy = 3;
-
-                    // 2. Turn += 1
-                    *turn += 1;
-                }
-
-                // 3. Start-of-turn power triggers (DemonForm, clearing prior-turn BGIntangible, etc.)
-                if let Screen::Combat { player_powers, monsters, .. } = self.current_screen_mut() {
-                    let triggered = power_db::collect_all_triggered_effects(
-                        power_db::Trigger::PlayerStartOfTurn,
-                        player_powers,
-                        monsters,
-                    );
-                    queue_triggered(&mut self.effect_queue, triggered);
-                }
-
-                // 4. Draw 5 cards, then roll the die (atTurnStartPostDraw) so die-modifier
-                //    choices see the drawn hand and prior-turn BGIntangible is already cleared.
-                self.effect_queue.push_back((Effect::Draw(5), ResolvedTarget::NoTarget));
-                self.effect_queue.push_back((Effect::RollDie, ResolvedTarget::NoTarget));
-
+                self.effect_queue.push_back((Effect::EndPlayerTurn, ResolvedTarget::NoTarget));
+                self.effect_queue.push_back((Effect::RunMonsterTurns, ResolvedTarget::NoTarget));
+                self.effect_queue.push_back((Effect::StartPlayerTurn, ResolvedTarget::NoTarget));
                 self.drain_effect_queue();
             }
             Action::PickHandCard { choice_index, .. } => {
@@ -1427,13 +1721,19 @@ impl GameState {
                             None => ResolvedTarget::NoTarget,
                         };
                         self.pop_screen();
-                        // Deduct energy
-                        if let Some(Screen::Combat { player_energy, .. }) = find_combat_in(&mut self.screen) {
-                            *player_energy = player_energy.saturating_sub(spend);
-                        }
-                        // Play the resolved effects through play_card_effects
+                        // Play the resolved effects through play_card_effects, preceded by
+                        // SpendEnergy and any addToTop relic PlayerOnPlay triggers.
                         if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
                             play_card_effects(&resolved_effects, card_type, target, player_powers, monsters, &mut self.effect_queue);
+                        }
+                        for (effect, eff_target) in crate::relic_db::collect_relic_triggered_effects(
+                            power_db::Trigger::PlayerOnPlay { card_type },
+                            &self.relics,
+                        ).into_iter().rev() {
+                            self.effect_queue.push_front((effect, eff_target));
+                        }
+                        if spend > 0 {
+                            self.effect_queue.push_front((Effect::SpendEnergy(spend), ResolvedTarget::NoTarget));
                         }
                         self.drain_effect_queue();
                     }
@@ -1461,9 +1761,18 @@ impl GameState {
                         let is_power = info.map(|i| i.card_type == card_db::CardType::Power).unwrap_or(false);
                         let card_type = info.map(|i| i.card_type).unwrap_or(card_db::CardType::Skill);
 
-                        let mut all_effects: Vec<Effect> = info
-                            .map(|i| i.effective_effects(card.upgraded).to_vec())
-                            .unwrap_or_default();
+                        // BGBirdFacedUrn.onUseCard uses addToTop, resolving BEFORE card.use().
+                        let mut all_effects: Vec<Effect> = crate::relic_db::collect_relic_triggered_effects(
+                            power_db::Trigger::PlayerOnPlay { card_type },
+                            &self.relics,
+                        )
+                        .into_iter()
+                        .map(|(effect, _)| effect)
+                        .collect();
+
+                        if let Some(card_effects) = info.map(|i| i.effective_effects(card.upgraded)) {
+                            all_effects.extend(card_effects.iter().cloned());
+                        }
 
                         if card_type == card_db::CardType::Attack {
                             if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
@@ -1552,9 +1861,11 @@ impl GameState {
             Action::Skip => {
                 if matches!(self.current_screen(), Screen::Combat { .. }) {
                     self.finish_combat();
-                }
-                if matches!(self.current_screen(), Screen::HandSelect { .. }) {
+                } else if matches!(self.current_screen(), Screen::HandSelect { .. }) {
                     self.resolve_hand_select();
+                    self.drain_effect_queue();
+                } else if matches!(self.current_screen(), Screen::Grid { skippable: true, .. }) {
+                    self.pop_screen();
                     self.drain_effect_queue();
                 }
             }
@@ -1565,10 +1876,24 @@ impl GameState {
                         .and_then(|p| crate::potion_db::lookup(&p.id));
                     if let Some(info) = info {
                         let effects: Vec<_> = info.effects.to_vec();
-                        self.potions[idx] = None;
+                        let pending_force_lock = if let Some(Screen::Combat { die_locked, die_roll, .. }) = self.active_combat() {
+                            if !*die_locked { *die_roll } else { None }
+                        } else {
+                            None
+                        };
                         if let Some(Screen::Combat { .. }) = find_combat_in(&mut self.screen) {
+                            self.effect_queue.push_back((Effect::ConsumePotionSlot(*slot), ResolvedTarget::NoTarget));
+                            // Vanilla PotionPopUp: AbstractPotion.use() queues potion effects FIRST,
+                            // then AbstractRelic.onUsePotion (BGTheDieRelic.onUsePotion) force-locks
+                            // the die and queues die relic effects AFTER.
                             for effect in effects {
                                 self.effect_queue.push_back((effect, ResolvedTarget::NoTarget));
+                            }
+                            if let Some(roll) = pending_force_lock {
+                                self.effect_queue.push_back((
+                                    Effect::LockInDieRoll { roll, forced: true },
+                                    ResolvedTarget::NoTarget,
+                                ));
                             }
                             self.drain_effect_queue();
                         }
@@ -1576,9 +1901,42 @@ impl GameState {
                 }
             }
             Action::DiscardPotion { slot } => {
-                let idx = *slot as usize;
-                if idx < self.potions.len() {
-                    self.potions[idx] = None;
+                self.effect_queue.push_front((Effect::ConsumePotionSlot(*slot), ResolvedTarget::NoTarget));
+                self.drain_effect_queue();
+            }
+            Action::UseRelic { relic_index, relic_id } => {
+                let idx = *relic_index as usize;
+                if self.relics.get(idx).is_some_and(|r| r.id == *relic_id) {
+                    if let Some(Screen::Combat { die_locked, player_powers, relic_states, .. }) = self.active_combat() {
+                        if !*die_locked && relic_id == "BGGambling Chip"
+                            && relic_states.get(idx).is_some_and(|s| s.uses_left > 0)
+                        {
+                            self.effect_queue.push_front((Effect::RerollDie, ResolvedTarget::NoTarget));
+                            self.drain_effect_queue();
+                        } else if player_powers.iter().any(|p| p.id == "BGTriggerAnyDieAbilityPower")
+                            && relic_id != "BGDollysMirror"
+                            && crate::relic_db::lookup(relic_id).is_some_and(|info| info.die_ability.is_some())
+                        {
+                            self.effect_queue.push_front((
+                                Effect::ActivateDieRelic { relic_index: *relic_index },
+                                ResolvedTarget::NoTarget,
+                            ));
+                            self.drain_effect_queue();
+                        }
+                    }
+                }
+            }
+            Action::LockInDie { roll } => {
+                if self.has_any_die_changing_ability() {
+                    if let Some(Screen::Combat { die_locked, .. }) = self.active_combat() {
+                        if !*die_locked && (1..=6).contains(roll) {
+                            self.effect_queue.push_front((
+                                Effect::LockInDieRoll { roll: *roll, forced: false },
+                                ResolvedTarget::NoTarget,
+                            ));
+                            self.drain_effect_queue();
+                        }
+                    }
                 }
             }
             Action::Proceed => {
@@ -1620,26 +1978,36 @@ impl GameState {
 
     /// Remove a reward by index from the current CombatRewards screen.
     fn remove_reward(&mut self, idx: usize) {
-        if let Screen::CombatRewards { rewards } = self.current_screen() {
+        if let Screen::CombatRewards { rewards, from_elite } = self.current_screen() {
             let mut new_rewards = rewards.clone();
+            let from_elite = *from_elite;
             new_rewards.remove(idx);
             if new_rewards.is_empty() {
                 self.pop_screen();
             } else {
-                self.set_screen(Screen::CombatRewards { rewards: new_rewards });
+                self.set_screen(Screen::CombatRewards { rewards: new_rewards, from_elite });
             }
         }
     }
 
     /// Damage to the player that ignores Strength/Weak/Vulnerable (thorns):
-    /// reduces block first, then HP. No-op outside combat.
+    /// reduces block first, then BGIntangible cap, then HP. No-op outside combat.
     fn apply_fixed_damage_to_player(&mut self, dmg: u16) {
-        if let Some(Screen::Combat { player_block, .. }) = find_combat_in(&mut self.screen) {
+        if let Some(Screen::Combat { player_block, player_powers, took_damage_this_turn, .. }) = find_combat_in(&mut self.screen) {
             if dmg <= *player_block {
                 *player_block -= dmg;
             } else {
-                let remaining = dmg - *player_block;
+                let mut remaining = dmg - *player_block;
                 *player_block = 0;
+                if let Some(intangible) = player_powers.iter_mut().find(|p| p.id == "BGIntangible") {
+                    if remaining > intangible.amount.max(0) as u16 {
+                        remaining = intangible.amount.max(0) as u16;
+                    }
+                    intangible.amount -= remaining as i32;
+                }
+                if remaining > 0 {
+                    *took_damage_this_turn = true;
+                }
                 self.hp = self.hp.saturating_sub(remaining);
             }
         }
@@ -1658,21 +2026,11 @@ impl GameState {
             }
         }
 
-        // Finalize
+        // Finalize: execute_effect already handles BGFairyPotion revives inline
+        // without clearing the queue, so hp == 0 here means true defeat.
         if self.hp == 0 {
-            // Check for Fairy Potion before game over
-            if let Some(slot) = self.potions.iter().position(|p| {
-                p.as_ref().map_or(false, |p| p.id == "BoardGame:BGFairyPotion")
-            }) {
-                self.potions[slot] = None;
-                self.hp = 2;
-            } else {
-                // execute_effect stops the drain as soon as the player hits 0 HP
-                // (clearing any queued CombatOver), so the combat screen is still
-                // here if the player died in combat.
-                self.death_fight_progress = self.fight_progress();
-                self.set_screen(Screen::GameOver { victory: false });
-            }
+            self.death_fight_progress = self.fight_progress();
+            self.set_screen(Screen::GameOver { victory: false });
         }
     }
 
@@ -1682,7 +2040,7 @@ impl GameState {
         match effect {
             Effect::DamageToPlayer { base, monster_index } => {
                 let idx = *monster_index as usize;
-                if let Some(Screen::Combat { monsters, player_powers, player_block, .. }) = find_combat_in(&mut self.screen) {
+                if let Some(Screen::Combat { monsters, player_powers, player_block, took_damage_this_turn, .. }) = find_combat_in(&mut self.screen) {
                     if idx < monsters.len() {
                         let dmg = calculate_damage(*base, &monsters[idx].powers, player_powers);
                         if dmg <= *player_block {
@@ -1697,6 +2055,9 @@ impl GameState {
                                     remaining = intangible.amount.max(0) as u16;
                                 }
                                 intangible.amount -= remaining as i32;
+                            }
+                            if remaining > 0 {
+                                *took_damage_this_turn = true;
                             }
                             self.hp = self.hp.saturating_sub(remaining);
                         }
@@ -1861,7 +2222,22 @@ impl GameState {
                 }
             }
             Effect::ApplyPower { target: effect_target, power_id, amount } => {
-                if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                if let Some(Screen::Combat { player_powers, monsters, took_damage_this_turn, .. }) = find_combat_in(&mut self.screen) {
+                    let took_dmg = *took_damage_this_turn;
+                    let apply_to_player = |powers: &mut Vec<crate::types::Power>| {
+                        if *power_id == "BGIntangible" && *amount != i16::MIN {
+                            // BGInvinciblePlayerPower constructor: amount = 0 if player already
+                            // took damage this turn, else 1; stackPower is a no-op.
+                            if !powers.iter().any(|p| p.id == "BGIntangible") {
+                                powers.push(crate::types::Power {
+                                    id: "BGIntangible".to_string(),
+                                    amount: if took_dmg { 0 } else { 1 },
+                                });
+                            }
+                        } else {
+                            apply_power(powers, power_id, *amount as i32);
+                        }
+                    };
                     match effect_target {
                         EffectTarget::TargetEnemy => {
                             // Player card targeting an enemy monster
@@ -1882,7 +2258,7 @@ impl GameState {
                                     }
                                 }
                                 ResolvedTarget::Player | ResolvedTarget::NoTarget => {
-                                    apply_power(player_powers, power_id, *amount as i32);
+                                    apply_to_player(player_powers);
                                 }
                             }
                         }
@@ -1894,7 +2270,7 @@ impl GameState {
                             }
                         }
                         EffectTarget::Player => {
-                            apply_power(player_powers, power_id, *amount as i32);
+                            apply_to_player(player_powers);
                         }
                     }
                 }
@@ -1913,11 +2289,52 @@ impl GameState {
                     *player_energy = (*player_energy).saturating_add(*amount).min(MAX_ENERGY);
                 }
             }
+            Effect::SpendEnergy(amount) => {
+                if let Some(Screen::Combat { player_energy, .. }) = find_combat_in(&mut self.screen) {
+                    *player_energy = player_energy.saturating_sub(*amount);
+                }
+            }
+            Effect::RechargeEnergy => {
+                let base = self.player_max_energy();
+                let ice_cream = self.has_relic("BGIce Cream");
+                if let Some(Screen::Combat { player_energy, .. }) = find_combat_in(&mut self.screen) {
+                    if ice_cream {
+                        *player_energy = (*player_energy).saturating_add(base).min(MAX_ENERGY);
+                    } else {
+                        *player_energy = base.min(MAX_ENERGY);
+                    }
+                }
+            }
+            Effect::DecayPlayerBlock => {
+                if let Some(Screen::Combat { player_block, player_powers, .. }) = find_combat_in(&mut self.screen) {
+                    if !power_db::has_modifier(power_db::PowerModifier::PreventBlockDecay, player_powers) {
+                        *player_block = 0;
+                    }
+                }
+            }
             Effect::Heal(amount) => {
                 self.hp = (self.hp + amount).min(self.max_hp);
             }
             Effect::LoseHP(amount) => {
-                self.hp = self.hp.saturating_sub(*amount);
+                // BGInvinciblePlayerPower.InvincibleDecrementBlockPatch caps every damage type
+                // including HP_LOSS (LoseHPAction: BGOffering, BGRupture, BGCombust, BGImmolate).
+                let mut actual = *amount;
+                if let Some(Screen::Combat { player_powers, .. }) = find_combat_in(&mut self.screen) {
+                    if let Some(intangible) = player_powers.iter_mut().find(|p| p.id == "BGIntangible") {
+                        let cap = intangible.amount.max(0) as u16;
+                        if actual > cap {
+                            actual = cap;
+                        }
+                        intangible.amount -= actual as i32;
+                    }
+                }
+                let before = self.hp;
+                self.hp = self.hp.saturating_sub(actual);
+                if self.hp < before {
+                    if let Some(Screen::Combat { took_damage_this_turn, .. }) = find_combat_in(&mut self.screen) {
+                        *took_damage_this_turn = true;
+                    }
+                }
             }
             Effect::GainGold(amount) => {
                 self.gold += amount;
@@ -1931,6 +2348,18 @@ impl GameState {
                     self.push_screen(Screen::Grid {
                         purpose: "purge".to_string(),
                         cards,
+                        skippable: false,
+                    });
+                    return EffectResult::Paused;
+                }
+            }
+            Effect::PurgeFromDeckOptional => {
+                let cards = self.purgeable_cards();
+                if !cards.is_empty() {
+                    self.push_screen(Screen::Grid {
+                        purpose: "purge".to_string(),
+                        cards,
+                        skippable: true,
                     });
                     return EffectResult::Paused;
                 }
@@ -1941,18 +2370,50 @@ impl GameState {
                     self.push_screen(Screen::Grid {
                         purpose: "upgrade".to_string(),
                         cards,
+                        skippable: false,
                     });
                     return EffectResult::Paused;
                 }
             }
             Effect::GainRelic(relic_id) => {
+                let info = crate::relic_db::lookup(relic_id);
+                let initial_counter = info.and_then(|i| i.initial_counter).unwrap_or(-1);
+                let initial_uses = info.map_or(0, |i| i.combat_uses);
                 self.relics.push(Relic {
                     id: relic_id.clone(),
                     name: relic_id.clone(),
-                    counter: -1,
+                    counter: initial_counter,
                     clickable: false,
                     pulsing: false,
                 });
+                if let Some(Screen::Combat { relic_states, .. }) = find_combat_in(&mut self.screen) {
+                    relic_states.push(crate::screen::CombatRelicState {
+                        uses_left: initial_uses,
+                        lost_hp_seen: false,
+                        played_power_this_turn: false,
+                    });
+                }
+                if relic_id == "BGMolten Egg 2" || relic_id == "BGToxic Egg 2" {
+                    self.refresh_egg_previews();
+                }
+                if let Some(info) = info {
+                    for effect in info.on_equip.iter().rev() {
+                        self.effect_queue.push_front((effect.clone(), ResolvedTarget::NoTarget));
+                    }
+                }
+            }
+            Effect::DecrementRelicCounter(relic_id) => {
+                let mut became_used_up = false;
+                if let Some(r) = self.relics.iter_mut().find(|r| r.id == *relic_id && r.counter > 0) {
+                    r.counter -= 1;
+                    if r.counter <= 0 {
+                        r.counter = -2;
+                        became_used_up = true;
+                    }
+                }
+                if became_used_up && (*relic_id == "BGMolten Egg 2" || *relic_id == "BGToxic Egg 2") {
+                    self.reset_egg_previews();
+                }
             }
             Effect::GainRandomRelic => {
                 if let Some(pools) = &mut self.reward_pools {
@@ -1989,7 +2450,23 @@ impl GameState {
                 }
             }
             Effect::AddCardToDeck(card) => {
-                self.deck.push(card.clone());
+                // BGOmamori (permanent in BG): cannot gain Curses.
+                if card_type_of(card) == Some(card_db::CardType::Curse) && self.has_relic("BGOmamori") {
+                    return EffectResult::Continue;
+                }
+                let mut card = card.clone();
+                // BGMoltenEgg2.onObtainCard / BGToxicEgg2.onObtainCard: whenever counter > 0 and
+                // type matches, upgrade if needed and decrement UNLESS in Act 2+ MonsterRoomElite.
+                if let Some(egg_id) = self.egg_for_card(&card) {
+                    card.upgraded = true;
+                    if !(self.act >= 2 && self.current_room_is_elite()) {
+                        self.effect_queue.push_front((
+                            Effect::DecrementRelicCounter(egg_id),
+                            ResolvedTarget::NoTarget,
+                        ));
+                    }
+                }
+                self.deck.push(card);
             }
             Effect::RemoveCardFromDeck(card) => {
                 if let Some(idx) = self.deck.iter().position(|c| c == card) {
@@ -2020,6 +2497,7 @@ impl GameState {
                     self.push_screen(Screen::Grid {
                         purpose: "transform".to_string(),
                         cards,
+                        skippable: false,
                     });
                     return EffectResult::Paused;
                 }
@@ -2033,6 +2511,7 @@ impl GameState {
                     self.push_screen(Screen::Grid {
                         purpose: "bonfire".to_string(),
                         cards,
+                        skippable: false,
                     });
                     return EffectResult::Paused;
                 }
@@ -2049,25 +2528,37 @@ impl GameState {
                     }
                 }
             }
+            Effect::GainPotion(potion) => {
+                if let Some(slot) = self.potions.iter_mut().find(|p| p.is_none()) {
+                    *slot = Some(potion.clone());
+                }
+            }
             Effect::GainRandomPotion => {
-                if let Some(slot) = self.potions.iter().position(|p| p.is_none()) {
+                if self.potions.iter().any(|p| p.is_none()) {
                     if let Some(pools) = &mut self.reward_pools {
                         if let Some(id) = pools.potion_deck.draw() {
-                            self.potions[slot] = Some(Potion { id: id.clone(), name: id });
+                            self.effect_queue.push_front((
+                                Effect::GainPotion(Potion { id: id.clone(), name: id }),
+                                ResolvedTarget::NoTarget,
+                            ));
                         }
                     }
                 }
             }
             Effect::HealToMinHP(min_hp) => {
-                if self.hp < *min_hp {
+                if self.hp > 0 && self.hp < *min_hp {
                     self.hp = (*min_hp).min(self.max_hp);
                 }
             }
             Effect::OrichalcumBlock => {
-                if let Some(Screen::Combat { player_block, .. }) = find_combat_in(&mut self.screen) {
-                    if *player_block == 0 {
-                        *player_block += 1;
-                    }
+                // BGOrichalcum.onPlayerEndTurn uses addToTop(GainBlockAction(1)) so
+                // OnGainBlock triggers (BGJuggernaut) fire.
+                let zero_block = matches!(
+                    find_combat_in(&mut self.screen),
+                    Some(Screen::Combat { player_block: 0, .. })
+                );
+                if zero_block {
+                    self.effect_queue.push_front((Effect::Block(1), ResolvedTarget::NoTarget));
                 }
             }
             Effect::UpgradeRandomCards => {
@@ -2081,12 +2572,13 @@ impl GameState {
                 }
             }
             Effect::ChooseCardReward => {
-                let cards = if let Some(pools) = &mut self.reward_pools {
+                let mut cards = if let Some(pools) = &mut self.reward_pools {
                     pools.draw_card_reward(3)
                 } else {
                     vec![]
                 };
                 if !cards.is_empty() {
+                    self.apply_egg_previews(&mut cards);
                     self.push_screen(Screen::CardReward { cards });
                     return EffectResult::Paused;
                 }
@@ -2208,10 +2700,10 @@ impl GameState {
                             if dmg >= 0 {
                                 let hit_count = monster.hits;
                                 for _ in 0..hit_count {
-                                    self.effect_queue.push_back((
-                                        Effect::DamageFixed(*thorns_damage),
-                                        ResolvedTarget::Monster(i as u8),
-                                    ));
+                                    push_before_turn_barrier(
+                                        &mut self.effect_queue,
+                                        (Effect::DamageFixed(*thorns_damage), ResolvedTarget::Monster(i as u8)),
+                                    );
                                 }
                             }
                         }
@@ -2339,6 +2831,7 @@ impl GameState {
                 }
             }
             Effect::DrawOneCard => {
+                let mut drawn_card_type = None;
                 if let Some(Screen::Combat { draw_pile, discard_pile, hand, player_powers, .. }) = find_combat_in(&mut self.screen) {
                     if power_db::has_modifier(power_db::PowerModifier::PreventDraw, player_powers) {
                         return EffectResult::Continue;
@@ -2350,11 +2843,11 @@ impl GameState {
                         return EffectResult::Continue;
                     }
                     if let Some(card) = draw_pile.pop() {
-                        let card_type = card_db::lookup(&card.id)
-                            .map(|info| info.card_type);
+                        let card_type = card_type_of(&card);
                         hand.push(HandCard { card, cost_override: None });
 
                         if let Some(ct) = card_type {
+                            drawn_card_type = Some(ct);
                             let triggered = power_db::collect_triggered_effects(
                                 power_db::Trigger::OnDraw { card_type: ct },
                                 player_powers,
@@ -2364,9 +2857,20 @@ impl GameState {
                         }
                     }
                 }
+                // Fire relic OnDraw triggers via addToTop (BGDuVuDoll.onCardDraw pushes
+                // GainTemporaryStrength to top so it resolves immediately after the draw).
+                if let Some(ct) = drawn_card_type {
+                    for (effect, eff_target) in crate::relic_db::collect_relic_triggered_effects(
+                        power_db::Trigger::OnDraw { card_type: ct },
+                        &self.relics,
+                    ).into_iter().rev() {
+                        self.effect_queue.push_front((effect, eff_target));
+                    }
+                }
             }
             Effect::ShuffleDiscardIntoDraw => {
-                if let Some(Screen::Combat { draw_pile, discard_pile, player_powers, rng, .. }) = find_combat_in(&mut self.screen) {
+                let mut red_skull_procs = 0usize;
+                if let Some(Screen::Combat { draw_pile, discard_pile, player_powers, relic_states, rng, .. }) = find_combat_in(&mut self.screen) {
                     draw_pile.append(discard_pile);
                     rng.shuffle(draw_pile);
 
@@ -2376,6 +2880,28 @@ impl GameState {
                         ResolvedTarget::Player,
                     );
                     queue_triggered(&mut self.effect_queue, triggered);
+
+                    // BGRedSkull.onShuffle: first shuffle per combat grants 1 permanent Strength.
+                    for (i, relic) in self.relics.iter().enumerate() {
+                        if relic.id == "BGRed Skull" {
+                            if let Some(state) = relic_states.get_mut(i) {
+                                if state.uses_left > 0 {
+                                    state.uses_left -= 1;
+                                    red_skull_procs += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                for _ in 0..red_skull_procs {
+                    self.effect_queue.push_front((
+                        Effect::ApplyPower {
+                            target: EffectTarget::Player,
+                            power_id: "Strength",
+                            amount: 1,
+                        },
+                        ResolvedTarget::NoTarget,
+                    ));
                 }
             }
             Effect::DamageFixedAll(amount) => {
@@ -2409,9 +2935,22 @@ impl GameState {
                         .map(|i| i.card_type == card_db::CardType::Attack)
                         .unwrap_or(false);
 
+                    // BGBirdFacedUrn.onUseCard uses addToTop, resolving BEFORE card.use().
                     let mut all_effects: Vec<Effect> = info
-                        .map(|i| i.effective_effects(card.upgraded).to_vec())
+                        .map(|i| {
+                            crate::relic_db::collect_relic_triggered_effects(
+                                power_db::Trigger::PlayerOnPlay { card_type: i.card_type },
+                                &self.relics,
+                            )
+                            .into_iter()
+                            .map(|(effect, _)| effect)
+                            .collect()
+                        })
                         .unwrap_or_default();
+
+                    if let Some(card_effects) = info.map(|i| i.effective_effects(card.upgraded)) {
+                        all_effects.extend(card_effects.iter().cloned());
+                    }
 
                     if is_attack {
                         all_effects.push(make_tick_down_attack_powers_effect(player_powers, monsters));
@@ -2545,26 +3084,275 @@ impl GameState {
                     let spawn_idx = monsters.len() as u8;
                     if let Some(info) = monster_db::lookup(id) {
                         for effect in info.starting_effects {
-                            self.effect_queue.push_back((effect.clone(), ResolvedTarget::Monster(spawn_idx)));
+                            push_before_turn_barrier(
+                                &mut self.effect_queue,
+                                (effect.clone(), ResolvedTarget::Monster(spawn_idx)),
+                            );
                         }
                     }
                     monsters.push(monster);
                 }
             }
             Effect::RollDie => {
-                if let Some(Screen::Combat { die_roll, rng, monsters, .. }) = find_combat_in(&mut self.screen) {
+                let mut rolled = None;
+                if let Some(Screen::Combat {
+                    die_roll, initial_die_roll, die_locked, rng, monsters, ..
+                }) = find_combat_in(&mut self.screen)
+                {
                     let roll = rng.roll_die(6);
                     *die_roll = Some(roll);
+                    *initial_die_roll = Some(roll);
+                    *die_locked = false;
                     set_die_roll_moves(monsters, roll);
+                    rolled = Some(roll);
                 }
-                let has_gamblers_brew = self.potions.iter().any(|p| {
-                    p.as_ref().map_or(false, |p| p.id == "BoardGame:BGGamblersBrew")
-                });
-                if has_gamblers_brew {
-                    if let Some(Screen::Combat { .. }) = find_combat_in(&mut self.screen) {
-                        self.effect_queue.push_front((Effect::ConfirmDieRoll, ResolvedTarget::NoTarget));
+                if let Some(roll) = rolled {
+                    // TheDie.roll(): immediately queue lock-in if no die modifier is available.
+                    if !self.has_any_die_modifier_available() {
+                        self.effect_queue.push_front((
+                            Effect::LockInDieRoll { roll, forced: false },
+                            ResolvedTarget::NoTarget,
+                        ));
                     }
                 }
+            }
+            Effect::RerollDie => {
+                let chip_idx = self.relics.iter().position(|r| r.id == "BGGambling Chip");
+                if let Some(idx) = chip_idx {
+                    if let Some(Screen::Combat { relic_states, .. }) = find_combat_in(&mut self.screen) {
+                        if let Some(st) = relic_states.get_mut(idx) {
+                            st.uses_left = 0;
+                        }
+                    }
+                }
+                self.effect_queue.push_front((Effect::RollDie, ResolvedTarget::NoTarget));
+            }
+            Effect::LockInDieRoll { roll, forced } => {
+                let (already_locked, initial) = if let Some(Screen::Combat {
+                    die_locked, die_roll, initial_die_roll, monsters, ..
+                }) = find_combat_in(&mut self.screen)
+                {
+                    if *die_locked {
+                        (true, *roll)
+                    } else {
+                        let initial = initial_die_roll.or(*die_roll).unwrap_or(*roll);
+                        if *die_roll != Some(*roll) {
+                            *die_roll = Some(*roll);
+                            set_die_roll_moves(monsters, *roll);
+                        }
+                        *die_locked = true;
+                        (false, initial)
+                    }
+                } else {
+                    (true, *roll)
+                };
+                if already_locked {
+                    return EffectResult::Continue;
+                }
+
+                // Exact mod consumption logic (BGTheDieRelic.lockRollAndActivateDieRelics):
+                // Abacus/Toolbox are checked by ownership & target face (without checking
+                // `available`), so a spent Abacus/Toolbox still sets relic_was_used = true
+                // and prevents Gambler's Brew from being consumed on initial +/- 1.
+                let abacus_face = (initial % 6) + 1;
+                let toolbox_face = if initial == 1 { 6 } else { initial - 1 };
+                let mut relic_was_used = false;
+                if let Some(Screen::Combat { relic_states, .. }) = find_combat_in(&mut self.screen) {
+                    for (i, relic) in self.relics.iter().enumerate() {
+                        if relic.id == "BGTheAbacus" && *roll == abacus_face {
+                            if let Some(st) = relic_states.get_mut(i) {
+                                st.uses_left = 0;
+                            }
+                            relic_was_used = true;
+                        }
+                        if relic.id == "BGToolbox" && *roll == toolbox_face {
+                            if let Some(st) = relic_states.get_mut(i) {
+                                st.uses_left = 0;
+                            }
+                            relic_was_used = true;
+                        }
+                    }
+                }
+                let mut to_front: Vec<(Effect, ResolvedTarget)> = Vec::new();
+                if *roll != initial && !relic_was_used {
+                    if let Some(slot) = self.potions.iter().position(|p| {
+                        p.as_ref().is_some_and(|p| p.id == "BoardGame:BGGamblersBrew")
+                    }) {
+                        to_front.push((Effect::ConsumePotionSlot(slot as u8), ResolvedTarget::NoTarget));
+                    }
+                }
+
+                // Fire all owned DieControlledRelics in relic-bar order.
+                for relic in &self.relics {
+                    if let Some(info) = crate::relic_db::lookup(&relic.id) {
+                        if let Some(spec) = &info.die_ability {
+                            if let Some((grant_face, power_id)) = spec.wildcard_grant {
+                                if *roll == grant_face {
+                                    if *forced {
+                                        // BGTriggerAnyDieAbilityPower.onInitialApplication:
+                                        // when forceLockInRoll is true, immediately resolves
+                                        // to onRemove() fallback (Loaded Die's 1 Block).
+                                        if power_id == "BGTriggerAnyDieAbilityPower" {
+                                            to_front.push((Effect::Block(1), ResolvedTarget::NoTarget));
+                                        }
+                                    } else {
+                                        to_front.push((
+                                            Effect::ApplyPower {
+                                                target: EffectTarget::Player,
+                                                power_id,
+                                                amount: 1,
+                                            },
+                                            ResolvedTarget::NoTarget,
+                                        ));
+                                    }
+                                    continue;
+                                }
+                            }
+                            if spec.faces.contains(roll) {
+                                for eff in spec.effects {
+                                    to_front.push((resolve_relic_target_reason(eff, &relic.id), ResolvedTarget::NoTarget));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for item in to_front.into_iter().rev() {
+                    self.effect_queue.push_front(item);
+                }
+            }
+            Effect::ActivateDieRelic { relic_index } => {
+                let idx = *relic_index as usize;
+                let Some(relic_id) = self.relics.get(idx).map(|r| r.id.clone()) else {
+                    return EffectResult::Continue;
+                };
+                if let Some(info) = crate::relic_db::lookup(&relic_id) {
+                    if let Some(spec) = &info.die_ability {
+                        // Consume BGTriggerAnyDieAbilityPower with doNotActivateOnRemove = true
+                        if let Some(Screen::Combat { player_powers, .. }) = find_combat_in(&mut self.screen) {
+                            if let Some(pos) = player_powers.iter().position(|p| p.id == "BGTriggerAnyDieAbilityPower") {
+                                player_powers.remove(pos);
+                            } else {
+                                return EffectResult::Continue;
+                            }
+                        }
+                        for eff in spec.wildcard_effects.iter().rev() {
+                            self.effect_queue.push_front((
+                                resolve_relic_target_reason(eff, &relic_id),
+                                ResolvedTarget::NoTarget,
+                            ));
+                        }
+                    }
+                }
+            }
+            Effect::RemoveTriggerDiePower { power_id, activate_fallback } => {
+                let mut removed = false;
+                if let Some(Screen::Combat { player_powers, .. }) = find_combat_in(&mut self.screen) {
+                    if let Some(pos) = player_powers.iter().position(|p| p.id == *power_id) {
+                        player_powers.remove(pos);
+                        removed = true;
+                    }
+                }
+                if removed && *activate_fallback {
+                    if *power_id == "BGTriggerAnyDieAbilityPower" && self.has_relic("BoardGame:BGTheDieRelic") {
+                        self.effect_queue.push_front((Effect::Block(1), ResolvedTarget::NoTarget));
+                    }
+                }
+            }
+            Effect::EndPlayerTurn => {
+                // 1. End-of-turn relic triggers FIRST (BGOrichalcum runs in onPlayerEndTurn
+                //    before Metallicize/BGFrozenCore's atEndOfTurnPreEndTurnCards, matching mod).
+                for (effect, target) in crate::relic_db::collect_relic_triggered_effects(
+                    power_db::Trigger::PlayerEndOfTurn, &self.relics,
+                ) {
+                    push_before_turn_barrier(&mut self.effect_queue, (effect, target));
+                }
+                // End-of-turn power triggers (Metallicize, BGCombust, BGTriggerAnyDieAbilityPower, etc.)
+                if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                    let triggered = power_db::collect_all_triggered_effects(
+                        power_db::Trigger::PlayerEndOfTurn,
+                        player_powers,
+                        monsters,
+                    );
+                    queue_triggered(&mut self.effect_queue, triggered);
+                }
+
+                // 2. Discard hand (ethereal -> exhaust)
+                if let Some(Screen::Combat { hand, discard_pile, .. }) = find_combat_in(&mut self.screen) {
+                    let hand_cards: Vec<HandCard> = hand.drain(..).collect();
+                    let hand_size = hand_cards.len();
+                    let mut retained = Vec::new();
+                    for hc in hand_cards {
+                        let info = card_db::lookup(&hc.card.id);
+
+                        // End-of-turn-in-hand effects (e.g. Burn deals damage;
+                        // Pain only with a small hand)
+                        if let Some(effects) = info.and_then(|i| i.on_end_of_turn_in_hand) {
+                            let max_hand = info.and_then(|i| i.end_of_turn_max_hand);
+                            if max_hand.is_none_or(|m| hand_size <= m as usize) {
+                                for effect in effects {
+                                    push_before_turn_barrier(&mut self.effect_queue, (effect.clone(), ResolvedTarget::Player));
+                                }
+                            }
+                        }
+
+                        if info.is_some_and(|i| i.retain) {
+                            retained.push(HandCard { cost_override: None, ..hc });
+                            continue;
+                        }
+
+                        let is_ethereal = info
+                            .map(|i| i.is_ethereal(hc.card.upgraded))
+                            .unwrap_or(false);
+                        if is_ethereal {
+                            push_before_turn_barrier(
+                                &mut self.effect_queue,
+                                (Effect::ExhaustCard { card: hc.card }, ResolvedTarget::NoTarget),
+                            );
+                        } else {
+                            discard_pile.push(hc.card);
+                        }
+                    }
+                    hand.extend(retained);
+                }
+            }
+            Effect::RunMonsterTurns => {
+                self.queue_monster_turns();
+            }
+            Effect::StartPlayerTurn => {
+                if let Some(Screen::Combat { turn, took_damage_this_turn, .. }) = find_combat_in(&mut self.screen) {
+                    *took_damage_this_turn = false;
+                    *turn += 1;
+                }
+
+                push_before_turn_barrier(&mut self.effect_queue, (Effect::DecayPlayerBlock, ResolvedTarget::NoTarget));
+                push_before_turn_barrier(&mut self.effect_queue, (Effect::RechargeEnergy, ResolvedTarget::NoTarget));
+
+                if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                    let triggered = power_db::collect_all_triggered_effects(
+                        power_db::Trigger::PlayerStartOfTurn,
+                        player_powers,
+                        monsters,
+                    );
+                    queue_triggered(&mut self.effect_queue, triggered);
+                }
+
+                let base_draw = self.player_turn_draw();
+                push_before_turn_barrier(&mut self.effect_queue, (Effect::Draw(base_draw), ResolvedTarget::NoTarget));
+                push_before_turn_barrier(&mut self.effect_queue, (Effect::RollDie, ResolvedTarget::NoTarget));
+            }
+            Effect::ConsumePotionSlot(slot) => {
+                let idx = *slot as usize;
+                if idx < self.potions.len() {
+                    self.potions[idx] = None;
+                }
+            }
+            Effect::FairyRevive(slot) => {
+                let idx = *slot as usize;
+                if idx < self.potions.len() {
+                    self.potions[idx] = None;
+                }
+                self.hp = 2u16.min(self.max_hp);
             }
             Effect::ConfirmDieRoll => {
                 let current_roll = if let Some(Screen::Combat { die_roll, .. }) = find_combat_in(&mut self.screen) {
@@ -2598,22 +3386,25 @@ impl GameState {
                 }
             }
             Effect::FillPotionSlots => {
-                for slot in self.potions.iter_mut() {
-                    if slot.is_none() {
-                        if let Some(pools) = &mut self.reward_pools {
-                            if let Some(id) = pools.potion_deck.draw() {
-                                *slot = Some(Potion { id: id.clone(), name: id });
-                            }
+                let empty_slots = self.potions.iter().filter(|p| p.is_none()).count();
+                let mut drawn = Vec::new();
+                if let Some(pools) = &mut self.reward_pools {
+                    for _ in 0..empty_slots {
+                        if let Some(id) = pools.potion_deck.draw() {
+                            drawn.push(Potion { id: id.clone(), name: id });
                         }
                     }
+                }
+                for potion in drawn.into_iter().rev() {
+                    self.effect_queue.push_front((Effect::GainPotion(potion), ResolvedTarget::NoTarget));
                 }
             }
             Effect::DistilledChaos => {
                 if let Some(Screen::Combat { .. }) = find_combat_in(&mut self.screen) {
                     for _ in 0..3 {
-                        self.effect_queue.push_back((Effect::DrawOneCard, ResolvedTarget::NoTarget));
+                        push_before_turn_barrier(&mut self.effect_queue, (Effect::DrawOneCard, ResolvedTarget::NoTarget));
                     }
-                    self.effect_queue.push_back((Effect::CollectForAutoPlay, ResolvedTarget::NoTarget));
+                    push_before_turn_barrier(&mut self.effect_queue, (Effect::CollectForAutoPlay, ResolvedTarget::NoTarget));
                 }
             }
             Effect::CollectForAutoPlay => {
@@ -2647,7 +3438,14 @@ impl GameState {
                 }
             }
             Effect::CombatOver => {
-                // Queue end-of-combat relic effects
+                // Queue PreEndOfCombat relic effects FIRST (BGMeatOnTheBone.endBattleMotBPatch
+                // runs before Burning Blood / Black Blood onVictory).
+                for (effect, target) in crate::relic_db::collect_relic_triggered_effects(
+                    power_db::Trigger::PreEndOfCombat, &self.relics,
+                ) {
+                    self.effect_queue.push_back((effect, target));
+                }
+                // Queue EndOfCombat relic effects (Burning Blood, Black Blood, Golden Idol).
                 for (effect, target) in crate::relic_db::collect_relic_triggered_effects(
                     power_db::Trigger::EndOfCombat, &self.relics,
                 ) {
@@ -2670,8 +3468,16 @@ impl GameState {
             }
         }
 
-        // Check for player defeat
+        // Check for player defeat.
+        // BGFairyPotion.BGFairyPotionPlayerDamagePatch revives immediately to 2 HP
+        // without clearing subsequent queued hits, monster turns, or turn transitions.
         if self.hp == 0 {
+            if let Some(slot) = self.potions.iter().position(|p| {
+                p.as_ref().is_some_and(|p| p.id == "BoardGame:BGFairyPotion")
+            }) {
+                self.effect_queue.push_front((Effect::FairyRevive(slot as u8), ResolvedTarget::NoTarget));
+                return EffectResult::Continue;
+            }
             if let Some(Screen::Combat { .. }) = find_combat_in(&mut self.screen) {
                 self.effect_queue.clear();
             }
@@ -2711,7 +3517,7 @@ impl GameState {
         }
     }
 
-    fn execute_monster_turns(&mut self) {
+    fn queue_monster_turns(&mut self) {
         // A DeadPendingSummon monster's move this turn is its summon (Slime Boss's split):
         // queue its on-death triggers (spawns, then MonsterEscape → Dead). Spawned monsters
         // join after this turn's moves are queued, so they first act next turn. A monster
@@ -2742,7 +3548,7 @@ impl GameState {
 
                 if let Some(info) = monster_db::lookup(&monster.id) {
                     // 1. Decay monster block at start of turn
-                    self.effect_queue.push_back((Effect::DecayMonsterBlock, ResolvedTarget::Monster(monster_idx)));
+                    push_before_turn_barrier(&mut self.effect_queue, (Effect::DecayMonsterBlock, ResolvedTarget::Monster(monster_idx)));
 
                     // 2. Queue current move effects
                     let move_idx = monster_db::resolve_move_index(info.pattern, monster.move_index) as usize;
@@ -2756,23 +3562,22 @@ impl GameState {
                         for effect in monster_move.effects {
                             match effect {
                                 Effect::Damage(base) => {
-                                    self.effect_queue.push_back((
-                                        Effect::DamageToPlayer { base: *base, monster_index: monster_idx },
-                                        ResolvedTarget::Player,
-                                    ));
+                                    push_before_turn_barrier(
+                                        &mut self.effect_queue,
+                                        (Effect::DamageToPlayer { base: *base, monster_index: monster_idx }, ResolvedTarget::Player),
+                                    );
                                 }
                                 Effect::MonsterBlock(_) | Effect::ApplyPower { .. } => {
-                                    self.effect_queue.push_back((effect.clone(), ResolvedTarget::Monster(monster_idx)));
+                                    push_before_turn_barrier(&mut self.effect_queue, (effect.clone(), ResolvedTarget::Monster(monster_idx)));
                                 }
                                 Effect::AddCardToPile { .. } => {
-                                    // Adds status cards to player's piles
-                                    self.effect_queue.push_back((effect.clone(), ResolvedTarget::NoTarget));
+                                    push_before_turn_barrier(&mut self.effect_queue, (effect.clone(), ResolvedTarget::NoTarget));
                                 }
                                 Effect::MonsterEscape => {
-                                    self.effect_queue.push_back((effect.clone(), ResolvedTarget::Monster(monster_idx)));
+                                    push_before_turn_barrier(&mut self.effect_queue, (effect.clone(), ResolvedTarget::Monster(monster_idx)));
                                 }
                                 Effect::StealGold(_) | Effect::SpawnMonster { .. } => {
-                                    self.effect_queue.push_back((effect.clone(), ResolvedTarget::NoTarget));
+                                    push_before_turn_barrier(&mut self.effect_queue, (effect.clone(), ResolvedTarget::NoTarget));
                                 }
                                 _ => {
                                     panic!("Unexpected effect in monster move: {:?}", effect);
@@ -2782,10 +3587,10 @@ impl GameState {
 
                         // Tick down Weak/Vuln after monster attack
                         if is_attack {
-                            self.effect_queue.push_back((
-                                Effect::TickDownMonsterAttackPowers { monster_had_weak, player_had_vuln },
-                                ResolvedTarget::Monster(monster_idx),
-                            ));
+                            push_before_turn_barrier(
+                                &mut self.effect_queue,
+                                (Effect::TickDownMonsterAttackPowers { monster_had_weak, player_had_vuln }, ResolvedTarget::Monster(monster_idx)),
+                            );
                         }
                     }
 
@@ -2797,7 +3602,7 @@ impl GameState {
                     );
                     queue_triggered(&mut self.effect_queue, triggered);
 
-                    // 3. Determine next move
+                    // 4. Determine next move
                     let next_idx = monster_db::next_move(monster.pattern, roll, current_turn + 1, monster.move_index);
                     monster.move_index = next_idx;
                     let actual_move = monster_db::resolve_move_index(monster.pattern, next_idx);
@@ -2805,9 +3610,6 @@ impl GameState {
                 }
             }
         }
-
-        // Drain all queued effects (damage, block, powers, defeat check all happen here)
-        self.drain_effect_queue();
     }
 
     fn finish_combat(&mut self) {
@@ -2824,14 +3626,15 @@ impl GameState {
                 self.set_screen(Screen::GameOver { victory: true });
                 return;
             }
-            if encounter.contains("BOSS") {
+            if encounter_db::is_boss(&encounter) {
                 let boss_relic_screen = self.generate_boss_relic_screen();
                 self.push_screen(boss_relic_screen);
                 if !rewards.is_empty() {
-                    self.push_screen(Screen::CombatRewards { rewards });
+                    self.push_screen(Screen::CombatRewards { rewards, from_elite: false });
                 }
             } else {
-                self.push_screen(Screen::CombatRewards { rewards });
+                let from_elite = encounter_db::is_elite(&encounter);
+                self.push_screen(Screen::CombatRewards { rewards, from_elite });
             }
         }
     }
@@ -2839,6 +3642,8 @@ impl GameState {
     fn generate_combat_rewards(&mut self, encounter: &str) -> Vec<crate::screen::Reward> {
         use crate::screen::Reward;
         let mut rewards = Vec::new();
+        let is_elite = encounter_db::is_elite(encounter);
+        let is_boss = encounter_db::is_boss(encounter);
 
         match encounter {
             "UNKNOWN_MONSTER" => {
@@ -2851,8 +3656,12 @@ impl GameState {
                 rewards.push(Reward::card(self.draw_reward_cards("CARD")));
             }
             "UNKNOWN_ELITE" => {
-                rewards.push(Reward::gold(1));
-                rewards.push(Reward::upgraded_card(self.draw_reward_cards("UPGRADED_CARD")));
+                rewards.push(Reward::gold(2));
+                if self.act >= 2 {
+                    rewards.push(Reward::upgraded_card(self.draw_reward_cards("UPGRADED_CARD")));
+                } else {
+                    rewards.push(Reward::card(self.draw_reward_cards("CARD")));
+                }
                 if let Some(pools) = &mut self.reward_pools {
                     if let Some(id) = pools.draw_relic() {
                         rewards.push(Reward::relic(Relic {
@@ -2866,11 +3675,30 @@ impl GameState {
                 rewards.push(Reward::gold(3));
             }
             other => {
-                // Default rewards based on encounter pool
-                let is_elite = other.contains("Elite") || other.contains("Nob") || other.contains("Lagavulin") || other.contains("Sentries");
-                if is_elite {
-                    rewards.push(Reward::gold(1));
-                    rewards.push(Reward::upgraded_card(self.draw_reward_cards("UPGRADED_CARD")));
+                // Follow MonsterGroupRewardsList.java for exact gold (0..=3), potion, and relic.
+                if let Some(spec) = encounter_db::rewards_for(other) {
+                    if spec.gold > 0 {
+                        rewards.push(Reward::gold(spec.gold));
+                    }
+                    if spec.potion {
+                        if let Some(pools) = &mut self.reward_pools {
+                            if let Some(id) = pools.potion_deck.draw() {
+                                rewards.push(Reward::potion(Potion { id: id.clone(), name: id }));
+                            }
+                        }
+                    }
+                    if spec.relic {
+                        if let Some(pools) = &mut self.reward_pools {
+                            if let Some(id) = pools.draw_relic() {
+                                rewards.push(Reward::relic(Relic {
+                                    id: id.clone(), name: id,
+                                    counter: -1, clickable: false, pulsing: false,
+                                }));
+                            }
+                        }
+                    }
+                } else if is_elite {
+                    rewards.push(Reward::gold(2));
                     if let Some(pools) = &mut self.reward_pools {
                         if let Some(id) = pools.draw_relic() {
                             rewards.push(Reward::relic(Relic {
@@ -2879,14 +3707,31 @@ impl GameState {
                             }));
                         }
                     }
+                } else if is_boss {
+                    rewards.push(Reward::gold(3));
                 } else {
                     rewards.push(Reward::gold(1));
-                    if let Some(pools) = &mut self.reward_pools {
-                        if let Some(id) = pools.potion_deck.draw() {
-                            rewards.push(Reward::potion(Potion { id: id.clone(), name: id }));
-                        }
+                }
+
+                // AbstractBGDungeon.getRewardCardsPatch: Act 2+ Elites drop upgraded cards;
+                // Act 1 Elites and normal fights drop un-upgraded cards (with Egg preview).
+                if !is_boss {
+                    if is_elite && self.act >= 2 {
+                        rewards.push(Reward::upgraded_card(self.draw_reward_cards("UPGRADED_CARD")));
+                    } else {
+                        rewards.push(Reward::card(self.draw_reward_cards("CARD")));
                     }
-                    rewards.push(Reward::card(self.draw_reward_cards("CARD")));
+                }
+            }
+        }
+
+        // BGWhite Beast Statue (AbstractBGDungeon.addPotionToRewardsPatch):
+        // ALWAYS draws from the potion deck and adds a potion reward (even with BGSozu;
+        // Sozu discards it on claim so the potion deck advances identically).
+        if self.has_relic("BGWhite Beast Statue") {
+            if let Some(pools) = &mut self.reward_pools {
+                if let Some(id) = pools.potion_deck.draw() {
+                    rewards.push(Reward::potion(Potion { id: id.clone(), name: id }));
                 }
             }
         }
@@ -2897,17 +3742,25 @@ impl GameState {
     /// Cards for a combat card reward, drawn up front so the offer is fixed.
     /// Empty when there are no reward pools (e.g. states translated from the live game).
     fn draw_reward_cards(&mut self, reward_type: &str) -> Vec<Card> {
-        self.reward_pools
+        let mut cards = self.reward_pools
             .as_mut()
             .map(|pools| pools.draw_card_reward_of_type(reward_type))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if reward_type != "UPGRADED_CARD" {
+            self.apply_egg_previews(&mut cards);
+        }
+        cards
     }
 
-    fn generate_shop(&mut self) -> Screen {
+    /// Build a Shop screen. When `in_shop_room` is true (ShopRoom), drawing `BGOld Coin`
+    /// discards it and flags `true` so the caller grants `BGDiscardedOld Coin`
+    /// (AbstractBGRelic.AbstractDungeonReturnRelicPatch4).
+    fn generate_shop(&mut self, in_shop_room: bool) -> (Screen, bool) {
         use crate::screen::{ShopCard, ShopRelic, ShopPotion};
         let mut cards = Vec::new();
         let mut relics = Vec::new();
         let mut potions = Vec::new();
+        let mut discarded_old_coin = false;
 
         if let Some(pools) = &mut self.reward_pools {
             // 5 cards for sale
@@ -2917,7 +3770,16 @@ impl GameState {
             }
             // 3 relics
             for price in [7, 7, 8] {
-                if let Some(id) = pools.draw_relic() {
+                let drawn = if in_shop_room {
+                    let (id, discarded) = pools.draw_shop_room_relic();
+                    if discarded {
+                        discarded_old_coin = true;
+                    }
+                    id
+                } else {
+                    pools.draw_relic()
+                };
+                if let Some(id) = drawn {
                     relics.push(ShopRelic { id: id.clone(), name: id, price: Some(price) });
                 }
             }
@@ -2929,7 +3791,13 @@ impl GameState {
             }
         }
 
-        Screen::Shop { cards, relics, potions, purge_cost: Some(3) }
+        for sc in &mut cards {
+            if !sc.card.upgraded && self.egg_for_card(&sc.card).is_some() {
+                sc.card.upgraded = true;
+            }
+        }
+
+        (Screen::Shop { cards, relics, potions, purge_cost: Some(3) }, discarded_old_coin)
     }
 
     fn generate_boss_relic_screen(&mut self) -> Screen {
@@ -2954,6 +3822,7 @@ impl GameState {
                 }
             }
         }
+        self.apply_egg_previews(&mut cards);
         Screen::BossRelic { relics, cards }
     }
 
@@ -2981,10 +3850,13 @@ impl GameState {
         let mut actions = match self.current_screen() {
             Screen::Neow { options } => neow_actions(options),
             Screen::Event { options, .. } => event_actions(options),
-            Screen::Map { available_nodes, .. } => map_actions(available_nodes),
+            Screen::Map { available_nodes, .. } => {
+                let choices = self.effective_map_choices(available_nodes);
+                map_actions(&choices)
+            }
             Screen::CardReward { cards } => card_reward_actions(cards),
-            Screen::CombatRewards { rewards } => combat_reward_actions(rewards),
-            Screen::Grid { cards, .. } => grid_actions(cards),
+            Screen::CombatRewards { rewards, .. } => combat_reward_actions(rewards),
+            Screen::Grid { cards, skippable, .. } => grid_actions(cards, *skippable),
             Screen::Rest { options } => rest_actions(options),
             Screen::Shop { cards, relics, potions, purge_cost } => {
                 let has_potion_slot = self.potions.iter().any(|p| p.is_none());
@@ -3046,12 +3918,67 @@ impl GameState {
             _ => vec![],
         };
 
-        // Potion use available during combat
-        if matches!(self.current_screen(), Screen::Combat { .. }) {
+        // Potion use + die modifier / wildcard relic actions available during combat
+        if let Screen::Combat {
+            die_locked, die_roll, initial_die_roll, player_powers, relic_states, ..
+        } = self.current_screen()
+        {
             for (i, potion) in self.potions.iter().enumerate() {
                 if let Some(p) = potion {
                     if crate::potion_db::lookup(&p.id).is_some() {
                         actions.push(Action::UsePotion { slot: i as u8, label: p.name.clone() });
+                    }
+                }
+            }
+
+            // Tentative die phase (TheDie.roll() left die unlocked because a modifier was available).
+            // LockInRollButton.update() hides the button unless playerHasAnyDieChangingAbilities(),
+            // so if the player discarded their only Gambler's Brew, no voluntary LockInDie is offered.
+            if !*die_locked && self.has_any_die_changing_ability() {
+                if let Some(initial) = initial_die_roll.or(*die_roll) {
+                    let has_brew = self.potions.iter().any(|p| {
+                        p.as_ref().is_some_and(|p| p.id == "BoardGame:BGGamblersBrew")
+                    });
+                    let mut abacus_ok = false;
+                    let mut toolbox_ok = false;
+                    for (i, relic) in self.relics.iter().enumerate() {
+                        let uses = relic_states.get(i).map_or(0, |s| s.uses_left);
+                        if relic.id == "BGGambling Chip" && uses > 0 {
+                            actions.push(Action::UseRelic {
+                                relic_index: i as u8,
+                                relic_id: relic.id.clone(),
+                            });
+                        } else if relic.id == "BGTheAbacus" && uses > 0 {
+                            abacus_ok = true;
+                        } else if relic.id == "BGToolbox" && uses > 0 {
+                            toolbox_ok = true;
+                        }
+                    }
+                    let abacus_face = (initial % 6) + 1;
+                    let toolbox_face = if initial == 1 { 6 } else { initial - 1 };
+                    for roll in 1..=6u8 {
+                        let reachable = roll == initial
+                            || (abacus_ok && roll == abacus_face)
+                            || (toolbox_ok && roll == toolbox_face)
+                            || has_brew;
+                        if reachable {
+                            actions.push(Action::LockInDie { roll });
+                        }
+                    }
+                }
+            }
+
+            // Wildcard die trigger power (BGTriggerAnyDieAbilityPower): every owned
+            // DieControlledRelic except BGDollysMirror can be right-clicked.
+            if player_powers.iter().any(|p| p.id == "BGTriggerAnyDieAbilityPower") {
+                for (i, relic) in self.relics.iter().enumerate() {
+                    if relic.id != "BGDollysMirror"
+                        && crate::relic_db::lookup(&relic.id).is_some_and(|info| info.die_ability.is_some())
+                    {
+                        actions.push(Action::UseRelic {
+                            relic_index: i as u8,
+                            relic_id: relic.id.clone(),
+                        });
                     }
                 }
             }
@@ -3114,6 +4041,18 @@ impl GameState {
             };
             seen.insert(key)
         }).collect()
+    }
+}
+
+fn resolve_relic_target_reason(effect: &Effect, relic_id: &str) -> Effect {
+    match effect {
+        Effect::DamageFixedTargetSelect { amount, reason: TargetReason::Pending } => {
+            Effect::DamageFixedTargetSelect {
+                amount: *amount,
+                reason: TargetReason::Relic(relic_id.to_string()),
+            }
+        }
+        other => other.clone(),
     }
 }
 
@@ -3280,15 +4219,33 @@ fn boss_relic_actions(relics: &[crate::types::Relic], cards: &[Card]) -> Vec<Act
     actions
 }
 
-fn grid_actions(cards: &[Card]) -> Vec<Action> {
-    cards
+fn grid_actions(cards: &[Card], skippable: bool) -> Vec<Action> {
+    let mut actions: Vec<Action> = cards
         .iter()
         .enumerate()
         .map(|(i, card)| Action::PickGridCard {
             card: card.clone(),
             choice_index: i as u8,
         })
-        .collect()
+        .collect();
+    if skippable {
+        actions.push(Action::Skip);
+    }
+    actions
+}
+
+fn card_type_of(card: &Card) -> Option<card_db::CardType> {
+    if let Some(info) = card_db::lookup(&card.id) {
+        return Some(info.card_type);
+    }
+    match card.card_type.as_str() {
+        "ATTACK" => Some(card_db::CardType::Attack),
+        "SKILL" => Some(card_db::CardType::Skill),
+        "POWER" => Some(card_db::CardType::Power),
+        "STATUS" => Some(card_db::CardType::Status),
+        "CURSE" => Some(card_db::CardType::Curse),
+        _ => None,
+    }
 }
 
 fn combat_actions(hand: &[HandCard], monsters: &[Monster], energy: u8, draw_pile: &[Card], player_powers: &[crate::types::Power]) -> Vec<Action> {
@@ -3361,16 +4318,33 @@ enum EffectResult {
 }
 
 /// Deal damage to a monster, accounting for its block.
+/// Insert `item` before the first turn-phase barrier (EndPlayerTurn / RunMonsterTurns /
+/// StartPlayerTurn) if one is queued, otherwise append to the back. This ensures reactive
+/// triggers (FeelNoPain, Juggernaut, etc.) resolve within their current phase.
+fn push_before_turn_barrier(
+    queue: &mut std::collections::VecDeque<(Effect, ResolvedTarget)>,
+    item: (Effect, ResolvedTarget),
+) {
+    if let Some(pos) = queue.iter().position(|(e, _)| {
+        matches!(e, Effect::EndPlayerTurn | Effect::RunMonsterTurns | Effect::StartPlayerTurn)
+    }) {
+        queue.insert(pos, item);
+    } else {
+        queue.push_back(item);
+    }
+}
+
 /// Queue triggered effects, applying power self-removals immediately to prevent
 /// double-triggering on multi-hit attacks (e.g. CurlUp should only fire once).
-/// Queue triggered effects: back effects go to the back of the queue,
-/// front effects go to the front (for immediate execution before next trigger).
+/// Queue triggered effects: back effects go to the back of the queue (ahead of any
+/// pending turn-phase barrier), front effects go to the front (for immediate execution
+/// before next trigger).
 fn queue_triggered(
     effect_queue: &mut std::collections::VecDeque<(Effect, ResolvedTarget)>,
     triggered: power_db::TriggeredEffects,
 ) {
     for entry in triggered.back {
-        effect_queue.push_back(entry);
+        push_before_turn_barrier(effect_queue, entry);
     }
     for entry in triggered.front.into_iter().rev() {
         effect_queue.push_front(entry);

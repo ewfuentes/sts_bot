@@ -8,59 +8,26 @@ use sts_simulator::{pools, relic_db, Action, Card, GameState, HandCard, Screen};
 /// that do not yet have `relic_db::RELICS` entries (or are handled outside `relic_db`
 /// like `BGRegal Pillow` in Action::Rest). Shrinks with every batch until empty.
 const UNIMPLEMENTED_RELICS: &[&str] = &[
-    // Starter
-    "BoardGame:BGTheDieRelic",
-    // Regular pool
+    // Regular pool (remaining after Batch 1)
     "BGAkabeko",
-    "BGBird Faced Urn",
     "BGBlue Candle",
     "BGCalipers",
-    "BGCaptainsWheel",
     "BGCentennialPuzzle",
     "BGCharonsAshes",
     "BGDead Branch",
     "BGDollysMirror",
-    "BGDu-Vu Doll",
     "BGDuality",
-    "BGGambling Chip",
     "BGGoldenEye",
     "BGGremlin Horn",
-    "BGHappy Flower",
-    "BGHornCleat",
-    "BGIce Cream",
-    "BGIncense Burner",
-    "BGInkBottle",
-    "BGMercury Hourglass",
-    "BGMolten Egg 2",
     "BGMummified Hand",
-    "BGNecronomicon",
     "BGNilry's Codex",
     "BGNinjaScroll",
-    "BGOddly Smooth Stone",
-    "BGOld Coin",
-    "BGOmamori",
-    "BGPeace Pipe",
-    "BGPen Nib",
-    "BGPocketwatch",
-    "BGRedMask",
-    "BGRed Skull",
-    "BGRegal Pillow",
     "BGRunic Pyramid",
     "BGSelf Forming Clay",
-    "BGSsserpentHead",
-    "BGStoneCalendar",
     "BGStrikeDummy",
-    "BGSundial",
-    "BGTheAbacus",
-    "BGTheBoot",
     "BGTheCourier",
-    "BGToolbox",
-    "BGToxic Egg 2",
-    "BGTungstenRod",
-    "BGVajra",
     "BGWar Paint",
     "BGWhetstone",
-    "BGWingedGreaves",
     // Boss pool
     "BGAstrolabe",
     "BGCalling Bell",
@@ -69,35 +36,34 @@ const UNIMPLEMENTED_RELICS: &[&str] = &[
     "BGEctoplasm",
     "BGEmpty Cage",
     "BGEnchiridion",
-    "BGFrozenCore",
     "BGFusion Hammer",
     "BGHolyWater",
     "BGMarkOfPain",
     "BGOrrery",
     "BGPandora's Box",
-    "BGRing of the Serpent",
     "BGSnecko Eye",
     "BGSozu",
     "BGTiny House",
-    "BGWhite Beast Statue",
     "BGWristBlade",
 ];
 
 #[test]
 fn every_pool_and_starter_relic_is_accounted_for_with_canonical_ids() {
     // Mod pool sizes: 58 regular relics, 20 boss relics (BGEternalFeather removed
-    // in AbstractBGRelic.initializeBossRelics), 2 starters = 80 unique IDs.
+    // in AbstractBGRelic.initializeBossRelics), 2 starters, 1 special (BGDiscardedOld Coin) = 81 unique IDs.
     assert_eq!(pools::RELICS.len(), 58);
     assert_eq!(pools::BOSS_RELICS.len(), 20);
     assert_eq!(relic_db::STARTER_RELICS.len(), 2);
+    assert_eq!(relic_db::SPECIAL_RELICS.len(), 1);
     assert!(!pools::BOSS_RELICS.contains(&"BGEternalFeather"));
     assert!(!pools::BOSS_RELICS.contains(&"BGEternal Feather"));
 
     let all_pool_and_starter: HashSet<&str> = pools::RELICS.iter().copied()
         .chain(pools::BOSS_RELICS.iter().copied())
         .chain(relic_db::STARTER_RELICS.iter().copied())
+        .chain(relic_db::SPECIAL_RELICS.iter().copied())
         .collect();
-    assert_eq!(all_pool_and_starter.len(), 80);
+    assert_eq!(all_pool_and_starter.len(), 81);
 
     let implemented: HashSet<&str> = relic_db::implemented_relic_ids().into_iter().collect();
     let unimplemented: HashSet<&str> = UNIMPLEMENTED_RELICS.iter().copied().collect();
@@ -300,11 +266,10 @@ fn turn_two_runs_start_of_turn_powers_and_draw_before_die_roll() {
     let mut state = GameState::from_json(&json.to_string()).unwrap();
     state.apply(&Action::EndTurn);
 
-    assert!(matches!(state.current_screen(), Screen::ChoiceSelect { .. }),
-        "expected Gambler's Brew choice screen");
-    let Some(Screen::Combat { hand, player_powers, .. }) = state.screen.iter().rev().nth(1) else {
-        panic!("expected Combat under ChoiceSelect");
+    let Screen::Combat { hand, player_powers, die_locked, .. } = state.current_screen() else {
+        panic!("expected unlocked Combat screen, got {:?}", state.current_screen());
     };
+    assert!(!*die_locked, "Gambler's Brew leaves die unlocked");
     assert_eq!(hand.len(), 5, "turn-2 hand must be drawn before die-roll choice");
     assert_eq!(player_powers.iter().find(|p| p.id == "Strength").map(|p| p.amount), Some(1),
         "DemonForm fires before die roll");
