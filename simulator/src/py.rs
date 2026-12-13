@@ -966,7 +966,7 @@ struct TokenData {
     /// Per action, padded with 0 to (batch, max_actions) and flattened, row-major
     /// (batch * max_actions * 6 values):
     /// [kind, object type, object index, hand pointer, potion pointer, target pointer].
-    /// Kinds: `action_kind_index`. Object types: ACTION_OBJ_*; the index is into
+    /// Kinds: `action_kind_index`. Object types: `ActionObject`; the index is into
     /// the card/potion/relic ID lists, `map_kind_index`, or a label hash bucket.
     /// Pointers are 1 + the position among this state's hand cards (the first
     /// pile tokens), held potions, or encoded monsters; 0 for none.
@@ -974,12 +974,19 @@ struct TokenData {
     action_features: Vec<u32>,
 }
 
-const ACTION_OBJ_NONE: u32 = 0;
-const ACTION_OBJ_CARD: u32 = 1;
-const ACTION_OBJ_POTION: u32 = 2;
-const ACTION_OBJ_RELIC: u32 = 3;
-const ACTION_OBJ_MAP: u32 = 4;
-const ACTION_OBJ_LABEL: u32 = 5;
+/// Object type of an action in `TokenData.action_features` (the second value),
+/// exported to Python as `ActionObject` so the network reads the same values.
+#[pyclass(eq, eq_int, frozen)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ActionObject {
+    NoObject = 0,
+    Card = 1,
+    Potion = 2,
+    Relic = 3,
+    Map = 4,
+    Label = 5,
+}
+
 /// Number of hash buckets for option labels (events, Neow, choices, rewards).
 const NUM_LABEL_BUCKETS: u32 = 256;
 const NUM_ACTION_KINDS: u32 = 31;
@@ -1048,12 +1055,12 @@ fn extract_action_features(
     relic_id_map: &std::collections::HashMap<&str, u32>,
 ) -> Vec<[u32; 6]> {
     let card = |c: &crate::types::Card| card_id_map.get(c.id.as_str())
-        .map_or((ACTION_OBJ_NONE, 0), |&i| (ACTION_OBJ_CARD, i));
+        .map_or((ActionObject::NoObject, 0), |&i| (ActionObject::Card, i));
     let potion = |id: &str| potion_id_map.get(id)
-        .map_or((ACTION_OBJ_NONE, 0), |&i| (ACTION_OBJ_POTION, i));
+        .map_or((ActionObject::NoObject, 0), |&i| (ActionObject::Potion, i));
     let relic = |id: &str| relic_id_map.get(id)
-        .map_or((ACTION_OBJ_NONE, 0), |&i| (ACTION_OBJ_RELIC, i));
-    let label = |l: &str| (ACTION_OBJ_LABEL, label_bucket(l));
+        .map_or((ActionObject::NoObject, 0), |&i| (ActionObject::Relic, i));
+    let label = |l: &str| (ActionObject::Label, label_bucket(l));
 
     // Monster index -> 1 + position among encoded monsters (the network's monster tokens).
     let mut target_ptr_of = [0u32; 4];
@@ -1077,9 +1084,9 @@ fn extract_action_features(
     };
 
     s.available_actions().iter().map(|a| {
-        let (mut obj, mut hand, mut pot, mut target) = ((ACTION_OBJ_NONE, 0), 0, 0, 0);
+        let (mut obj, mut hand, mut pot, mut target) = ((ActionObject::NoObject, 0), 0, 0, 0);
         match a {
-            Action::TravelTo { kind, .. } => obj = (ACTION_OBJ_MAP, map_kind_index(*kind)),
+            Action::TravelTo { kind, .. } => obj = (ActionObject::Map, map_kind_index(*kind)),
             Action::PickNeowBlessing { label: l, .. }
             | Action::PickEventOption { label: l, .. }
             | Action::PickChoice { label: l, .. }
@@ -1120,7 +1127,7 @@ fn extract_action_features(
             Action::UsePotion { slot, .. } | Action::DiscardPotion { slot } => pot = potion_ptr(*slot),
             _ => {}
         }
-        [action_kind_index(a), obj.0, obj.1, hand, pot, target]
+        [action_kind_index(a), obj.0 as u32, obj.1, hand, pot, target]
     }).collect()
 }
 
@@ -1449,6 +1456,7 @@ pub fn sts_simulator(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyGameState>()?;
     m.add_class::<MctsWorker>()?;
     m.add_class::<TokenData>()?;
+    m.add_class::<ActionObject>()?;
     m.add_function(wrap_pyfunction!(all_card_ids, m)?)?;
     m.add_function(wrap_pyfunction!(all_monster_ids, m)?)?;
     m.add_function(wrap_pyfunction!(all_power_ids, m)?)?;

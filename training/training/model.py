@@ -79,9 +79,6 @@ NUM_OUTCOMES = MAX_FLOOR + 2
 # Auxiliary HP head: classification over HP at the end of the current floor.
 HP_CLASSES = 32
 
-# Action object types in TokenData.action_features (ACTION_OBJ_* in py.rs).
-ACTION_OBJ_CARD, ACTION_OBJ_POTION, ACTION_OBJ_RELIC, ACTION_OBJ_MAP, ACTION_OBJ_LABEL = 1, 2, 3, 4, 5
-
 # Readout tokens: the run heads read RUN_READOUT, the combat heads COMBAT_READOUT.
 RUN_READOUT, COMBAT_READOUT = 0, 1
 NUM_READOUTS = 2
@@ -462,12 +459,13 @@ class StateEncoder(nn.Module):
         kind, obj_type, obj_idx, hand_ptr, potion_ptr = feats.unbind(-1)[:5]
         tokens = _embed(self.action_kind_embedding, kind)
         for obj, table in [
-            (ACTION_OBJ_CARD, self.card_id_embedding),
-            (ACTION_OBJ_POTION, self.id_embeddings["potion"]),
-            (ACTION_OBJ_RELIC, self.id_embeddings["relic"]),
-            (ACTION_OBJ_MAP, self.action_map_embedding),
-            (ACTION_OBJ_LABEL, self.action_label_embedding),
+            (sts.ActionObject.Card, self.card_id_embedding),
+            (sts.ActionObject.Potion, self.id_embeddings["potion"]),
+            (sts.ActionObject.Relic, self.id_embeddings["relic"]),
+            (sts.ActionObject.Map, self.action_map_embedding),
+            (sts.ActionObject.Label, self.action_label_embedding),
         ]:
+            obj = int(obj)
             is_obj = (obj_type == obj).unsqueeze(-1)
             idx = torch.where(obj_type == obj, obj_idx, 0)
             tokens = tokens + is_obj * _embed(table, idx)

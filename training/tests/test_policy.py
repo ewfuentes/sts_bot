@@ -53,14 +53,18 @@ def test_action_features_follow_available_actions():
     states = _decision_states()
     td, features = _token_data(states)
     num_kinds, _, _ = sts.action_vocab_sizes()
+    obj = sts.ActionObject
+    object_types = {int(o) for o in (obj.NoObject, obj.Card, obj.Potion, obj.Relic, obj.Map, obj.Label)}
     for i, s in enumerate(states):
         actions = json.loads(s.available_actions_json())
         assert td.action_counts[i] == len(actions)
-        for a, (kind, _, _, hand, potion, target) in zip(actions, features[i]):
+        for a, (kind, obj_type, _, hand, potion, target) in zip(actions, features[i]):
             assert 0 <= kind < num_kinds
+            assert obj_type in object_types
             if a["type"] == "play_card":
                 assert hand == a["hand_index"] + 1
                 assert (target > 0) == (a.get("target_index") is not None)
+                assert obj_type == int(obj.NoObject)  # the hand pointer identifies the card
             else:
                 assert hand == 0
             assert potion == 0  # no potions in these games
