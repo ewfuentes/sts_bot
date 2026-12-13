@@ -49,6 +49,17 @@ class StateEncoderConfig(msgspec.Struct):
     # with this default, so it can't be the current vocabulary. New models
     # should pass card_ids=sts.all_card_ids(), or new cards read as stand-ins.
     card_ids: list[str] | None = None
+    # Relic vocabulary: id_embeddings["relic"]'s row order. None means LEGACY_RELIC_IDS
+    # (pre-canonicalization 86-entry vocab) so existing checkpoints keep loading.
+    relic_ids: list[str] | None = None
+    # Power vocabulary: power_id_embedding's row order. None means LEGACY_POWER_IDS.
+    power_ids: list[str] | None = None
+    # Policy action_kind_embedding rows. None means LEGACY_NUM_ACTION_KINDS (31).
+    num_action_kinds: int | None = None
+    # Encode relic counters/charges via Fourier features added to relic tokens
+    # (mirrors power amounts). Defaults to False so older checkpoints keep exact outputs.
+    relic_state_features: bool = False
+
 
 
 VALUE_HEADS = ("gaussian", "outcome")
@@ -62,6 +73,84 @@ CARD_STAND_INS = {
 }
 # The card vocabulary before it was recorded in checkpoints.
 LEGACY_CARD_IDS = sorted(set(sts.all_card_ids()) - set(CARD_STAND_INS))
+
+# Relic vocabulary before ID canonicalization (commit 5056419, 86 entries).
+LEGACY_RELIC_IDS = [
+    "BGAkabeko", "BGAnchor", "BGAstrolabe", "BGBag of Preparation", "BGBagOfPreparation",
+    "BGBirdFacedUrn", "BGBlack Blood", "BGBlackBlood", "BGBlood Vial", "BGBloodVial",
+    "BGBlueCandle", "BGCalipers", "BGCallingBell", "BGCaptainsWheel", "BGCentennialPuzzle",
+    "BGCharonsAshes", "BGCoffeeDripper", "BGCursedKey", "BGDeadBranch", "BGDollysMirror",
+    "BGDuVuDoll", "BGDuality", "BGEctoplasm", "BGEmptyCage", "BGEnchiridion",
+    "BGEternalFeather", "BGFrozenCore", "BGFusionHammer", "BGGamblingChip", "BGGolden Idol",
+    "BGGoldenEye", "BGGoldenIdol", "BGGremlinHorn", "BGHappyFlower", "BGHolyWater",
+    "BGHornCleat", "BGIceCream", "BGIncenseBurner", "BGInkBottle", "BGLantern",
+    "BGMarkOfPain", "BGMeat on the Bone", "BGMeatOnTheBone", "BGMercuryHourglass", "BGMoltenEgg2",
+    "BGMummifiedHand", "BGMutagenic Strength", "BGMutagenicStrength", "BGNecronomicon",
+    "BGNilrysCodex", "BGNinjaScroll", "BGOddlySmoothStone", "BGOldCoin", "BGOmamori",
+    "BGOrichalcum", "BGOrrery", "BGPandorasBox", "BGPeacePipe", "BGPenNib",
+    "BGPocketwatch", "BGRedMask", "BGRedSkull", "BGRegalPillow", "BGRingOfTheSerpent",
+    "BGRunicPyramid", "BGSelfFormingClay", "BGSneckoEye", "BGSozu", "BGSsserpentHead",
+    "BGStoneCalendar", "BGStrikeDummy", "BGSundial", "BGTheAbacus", "BGTheBoot",
+    "BGTheCourier", "BGTinyHouse", "BGToolbox", "BGToxicEgg2", "BGTungstenRod",
+    "BGVajra", "BGWarPaint", "BGWhetstone", "BGWhiteBeast", "BGWingBoots",
+    "BGWristBlade", "BoardGame:BurningBlood",
+]
+
+# Canonical mod relic IDs missing from LEGACY_RELIC_IDS mapped to their old pool ID
+# (or a neutral stand-in for BoardGame:BGTheDieRelic).
+RELIC_STAND_INS = {
+    "BGBird Faced Urn": "BGBirdFacedUrn",
+    "BGBlue Candle": "BGBlueCandle",
+    "BGDead Branch": "BGDeadBranch",
+    "BGDu-Vu Doll": "BGDuVuDoll",
+    "BGGambling Chip": "BGGamblingChip",
+    "BGGremlin Horn": "BGGremlinHorn",
+    "BGHappy Flower": "BGHappyFlower",
+    "BGIce Cream": "BGIceCream",
+    "BGIncense Burner": "BGIncenseBurner",
+    "BGMercury Hourglass": "BGMercuryHourglass",
+    "BGMolten Egg 2": "BGMoltenEgg2",
+    "BGMummified Hand": "BGMummifiedHand",
+    "BGNilry's Codex": "BGNilrysCodex",
+    "BGOddly Smooth Stone": "BGOddlySmoothStone",
+    "BGOld Coin": "BGOldCoin",
+    "BGPeace Pipe": "BGPeacePipe",
+    "BGPen Nib": "BGPenNib",
+    "BGRed Skull": "BGRedSkull",
+    "BGRegal Pillow": "BGRegalPillow",
+    "BGRunic Pyramid": "BGRunicPyramid",
+    "BGSelf Forming Clay": "BGSelfFormingClay",
+    "BGToxic Egg 2": "BGToxicEgg2",
+    "BGWar Paint": "BGWarPaint",
+    "BGWingedGreaves": "BGWingBoots",
+    "BGCalling Bell": "BGCallingBell",
+    "BGCoffee Dripper": "BGCoffeeDripper",
+    "BGCursed Key": "BGCursedKey",
+    "BGEmpty Cage": "BGEmptyCage",
+    "BGFusion Hammer": "BGFusionHammer",
+    "BGPandora's Box": "BGPandorasBox",
+    "BGRing of the Serpent": "BGRingOfTheSerpent",
+    "BGSnecko Eye": "BGSneckoEye",
+    "BGTiny House": "BGTinyHouse",
+    "BGWhite Beast Statue": "BGWhiteBeast",
+    # Every Ironclad run already holds BurningBlood, so mapping Loaded Die to it
+    # adds no false block/effect signal for legacy checkpoints.
+    "BoardGame:BGTheDieRelic": "BoardGame:BurningBlood",
+}
+
+# Power vocabulary before it was recorded in checkpoints (commit 5056419, 24 entries).
+LEGACY_POWER_IDS = [
+    "Angry", "BGAnger", "BGBerserk", "BGBurst", "BGCombust", "BGCorruption",
+    "BGCurlUp", "BGDarkEmbrace", "BGDoubleAttack", "BGIntangible", "BGJuggernaut",
+    "BGSharpHide", "BGSplit", "BGSporeCloud", "BGWeakened", "Barricade",
+    "DemonForm", "Evolve", "FeelNoPain", "FireBreathing", "LoseStrength",
+    "Metallicize", "NoDrawPower", "Ritual",
+]
+
+# Powers added after LEGACY_POWER_IDS, mapped to a stand-in in LEGACY_POWER_IDS.
+POWER_STAND_INS: dict[str, str] = {}
+
+LEGACY_NUM_ACTION_KINDS = 31
 
 
 def _device(embedding: nn.Embedding) -> torch.device:
@@ -227,11 +316,18 @@ class StateEncoder(nn.Module):
         self.idx_from_monster_id = {x: i for i, x in enumerate(sts.all_monster_ids())}
         self.monster_id_embedding = nn.Embedding(len(self.idx_from_monster_id), self.model_dim)
 
-        self.idx_from_power_id = {x: i for i, x in enumerate(sts.all_power_ids())}
+        power_ids = config.power_ids if config.power_ids is not None else LEGACY_POWER_IDS
+        self.idx_from_power_id = {x: i for i, x in enumerate(power_ids)}
         self.power_id_embedding = nn.Embedding(len(self.idx_from_power_id), self.model_dim)
+        self.power_aliases = {power: stand_in for power, stand_in in POWER_STAND_INS.items()
+                              if power not in self.idx_from_power_id and stand_in in self.idx_from_power_id}
 
         self.idx_from_potion_id = {x: i for i, x in enumerate(sts.all_potion_ids())}
-        self.idx_from_relic_id = {x: i for i, x in enumerate(sts.all_relic_ids())}
+        relic_ids = config.relic_ids if config.relic_ids is not None else LEGACY_RELIC_IDS
+        self.idx_from_relic_id = {x: i for i, x in enumerate(relic_ids)}
+        self.relic_aliases = {relic: stand_in for relic, stand_in in RELIC_STAND_INS.items()
+                              if relic not in self.idx_from_relic_id and stand_in in self.idx_from_relic_id}
+        self.relic_state_features = config.relic_state_features
         self.id_embeddings = nn.ModuleDict({
             "potion": nn.Embedding(len(self.idx_from_potion_id), self.model_dim),
             "relic": nn.Embedding(len(self.idx_from_relic_id), self.model_dim),
@@ -245,9 +341,11 @@ class StateEncoder(nn.Module):
         # playing a card or using/discarding a potion points at that card's or
         # potion's token instead.
         self.has_policy_head = config.policy_head
+        self.num_action_kinds = (config.num_action_kinds if config.num_action_kinds is not None
+                                 else LEGACY_NUM_ACTION_KINDS)
         if config.policy_head:
-            num_kinds, num_labels, num_map_kinds = sts.action_vocab_sizes()
-            self.action_kind_embedding = nn.Embedding(num_kinds, self.model_dim)
+            _, num_labels, num_map_kinds = sts.action_vocab_sizes()
+            self.action_kind_embedding = nn.Embedding(self.num_action_kinds, self.model_dim)
             self.action_label_embedding = nn.Embedding(num_labels, self.model_dim)
             self.action_map_embedding = nn.Embedding(num_map_kinds, self.model_dim)
             self.policy_head = mlp_head(1)
@@ -290,6 +388,21 @@ class StateEncoder(nn.Module):
             return None
         tokens = _embed(self.id_embeddings[token_type], indices) + self._type_embed(token_type)
         mask = _padding_mask(lengths, indices.shape[1], dev)
+        return tokens, mask
+
+    def _featurize_relics(self, td: sts.TokenData) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Relic tokens: ID + type embedding, plus Fourier-encoded counter/charge when enabled."""
+        if not self.relic_state_features:
+            return self._featurize_id_set(td.relic_indices, td.relic_lengths, "relic")
+        dev = self.device
+        indices = torch.tensor(td.relic_indices, dtype=torch.long)
+        if indices.ndim < 2 or indices.shape[1] == 0:
+            return None
+        scalars = torch.tensor(td.relic_scalars, device=dev)
+        tokens = (fourier_encode(scalars, self.model_dim // 2)
+                  + _embed(self.id_embeddings["relic"], indices)
+                  + self._type_embed("relic"))
+        mask = _padding_mask(td.relic_lengths, indices.shape[1], dev)
         return tokens, mask
 
     def _featurize_deck(self, td: sts.TokenData, batch: int) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -426,7 +539,10 @@ class StateEncoder(nn.Module):
                                     list(self.idx_from_potion_id.keys()),
                                     list(self.idx_from_relic_id.keys()),
                                     with_actions=self.has_policy_head,
-                                    card_aliases=self.card_aliases)
+                                    card_aliases=self.card_aliases,
+                                    relic_aliases=self.relic_aliases,
+                                    power_aliases=self.power_aliases,
+                                    num_action_kinds=self.num_action_kinds)
         batch = len(states)
         all_tokens = []
         all_masks = []
@@ -445,7 +561,7 @@ class StateEncoder(nn.Module):
         add("player", self._featurize_player_scalars(td, batch))
         add("deck", self._featurize_deck(td, batch))
         add("potion", self._featurize_id_set(td.potion_indices, td.potion_lengths, "potion"))
-        add("relic", self._featurize_id_set(td.relic_indices, td.relic_lengths, "relic"))
+        add("relic", self._featurize_relics(td))
         add("combat", self._featurize_combat_scalars(td, batch))
         add("piles", self._featurize_card_piles(td, batch))  # hand cards first
         add("monsters", self._featurize_monsters(td, batch))

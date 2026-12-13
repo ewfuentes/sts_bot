@@ -10,11 +10,15 @@ pub struct Card {
     pub upgraded: bool,
 }
 
+fn default_relic_counter() -> i32 {
+    -1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Relic {
     pub id: String,
     pub name: String,
-    #[serde(default)]
+    #[serde(default = "default_relic_counter")]
     pub counter: i32,
     #[serde(default)]
     pub clickable: bool,

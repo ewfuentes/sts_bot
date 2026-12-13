@@ -153,7 +153,10 @@ def _extract_persistent(game):
         "act": game.get("act"),
         "ascension": game.get("ascension_level"),
         "deck": [_translate_card(c) for c in game.get("deck", [])],
-        "relics": [{"id": r["id"], "name": r["name"]} for r in game.get("relics", [])],
+        "relics": [
+            {"id": r["id"], "name": r["name"], "counter": r.get("counter", -1)}
+            for r in game.get("relics", [])
+        ],
         "potions": [
             None if p["id"] == "Potion Slot" else {"id": p["id"], "name": p["name"]}
             for p in game.get("potions", [])

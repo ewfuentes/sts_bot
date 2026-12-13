@@ -13,8 +13,8 @@ fn make_boss_relic_state() -> GameState {
             "type": "boss_relic",
             "relics": [
                 {"id": "BGBlackStar", "name": "Black Star", "counter": -1, "clickable": false, "pulsing": false},
-                {"id": "BGSneckoEye", "name": "Snecko Eye", "counter": -1, "clickable": false, "pulsing": false},
-                {"id": "BGTinyHouse", "name": "Tiny House", "counter": -1, "clickable": false, "pulsing": false},
+                {"id": "BGSnecko Eye", "name": "Snecko Eye", "counter": -1, "clickable": false, "pulsing": false},
+                {"id": "BGTiny House", "name": "Tiny House", "counter": -1, "clickable": false, "pulsing": false},
             ]
         }
     });
@@ -39,7 +39,7 @@ fn pick_boss_relic_adds_to_relics() {
     state.apply(&Action::PickBossRelic { choice_index: 1 });
 
     assert_eq!(state.relics.len(), 1);
-    assert_eq!(state.relics[0].id, "BGSneckoEye");
+    assert_eq!(state.relics[0].id, "BGSnecko Eye");
     assert!(matches!(state.current_screen(), Screen::Complete));
 }
 
