@@ -46,22 +46,22 @@ Arena-based tree (`Vec<MctsNode>` with index references). Polynomial UCB bonus p
 - 66 Ironclad cards with rarities (Basic/Common/Uncommon/Rare)
 - 21 Act 1 monsters (all encounters including bosses)
 - 21 potions (all Act 1)
-- 12 Act 1 events (5 easy, 4 medium, 3 die-roll)
-- 11 relics with trigger system
-- Act 1 board game map with branching paths
-- Shop, Rest, Treasure rooms
-- Reward system (cards, relics, potions, gold)
+- 12 Act 1 events (5 easy, 4 medium, 3 die-roll with die-modifier relic & Red Mask support)
+- All 81 Board Game relics (2 starters, 58 regular pool, 20 boss relics — passive triggers, counter/charge tracking, die-controlled & wildcard relics, combat & out-of-combat clickables, energy boss relics, damage bonuses, consumable boss relics, Scry via Golden Eye, The Courier)
+- Act 1 board game map with branching paths (including Wing Boots non-edge travel)
+- Neow's Blessing at run start (guaranteed starter card reward + Board Game Neow blessing cards)
+- Shop (with mod relic & potion prices), Rest, Treasure rooms
+- Reward system (cards, relics, potions, gold, multi-pick Grid)
 - Golden Ticket mechanic
-- Gambler's Brew die-roll modification phase
+- Board Game die-roll & lock-in phase (Loaded Die, Gambling Chip, The Abacus, Toolbox, Gambler's Brew)
 - `GameState::new_ironclad_game(seed)` for fresh games
 
 ## What's Missing
-- ~67 relics (die-controlled, clickable, boss relics with energy)
-- Neow blessings
-- Damage bonus relics (Strike Dummy, Wrist Blade) — needs per-card bonus in damage pipeline
+- Colorless cards (`BGColorless` — shop's 3 colorless slots and the 6 colorless-unlock Neow cards are omitted until colorless cards are implemented)
+- Neow post-blessing Quick Start options (`BGNeowEvent` / `BGNeowQuickStart`, skip to Act 2/3/4 — omitted since only Act 1 exists)
 - A3+ events
 - Other characters (Silent, Defect, Watcher)
-- RL training infrastructure
+- Acts 2–4 content (Act 2/3 monsters, events, bosses)
 
 ## Conventions
 - Use Edit tool for changes so user can review (no batch scripts)

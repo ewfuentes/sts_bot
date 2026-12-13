@@ -70,6 +70,9 @@ def to_commod_command(action, raw_state):
         return f"choose {action['choice_index']}"
 
     if atype == "proceed":
+        avail = raw_state.get("available_commands", []) if isinstance(raw_state, dict) else []
+        if "confirm" in avail and "proceed" not in avail:
+            return "confirm"
         return "proceed"
 
     if atype == "skip":
@@ -252,6 +255,9 @@ def _clickable_relic_usable(relic, game):
         return pulsing and bool(hand)
     if rid == "BGGoldenEye":
         return pulsing and bool(draw_pile)
+    if rid == "BGTheCourier":
+        # BGTheCourier.onRightClick only checks !usedThisTurn && isPlayerTurn.
+        return pulsing
     return pulsing or counter > 0
 
 
@@ -359,7 +365,7 @@ def _translate_screen(game, available_commands=None):
         return _translate_chest(game, available_commands)
 
     if screen_type == "GRID":
-        return _translate_grid(screen_state, game)
+        return _translate_grid(screen_state, game, available_commands)
 
     if screen_type == "HAND_SELECT":
         return _translate_hand_select(screen_state, choice_list, available_commands)
@@ -653,15 +659,53 @@ def _translate_chest(game, available_commands):
     return {"type": "treasure"}, actions
 
 
-def _translate_grid(screen_state, game):
+def _translate_grid(screen_state, game, available_commands=None):
     cards = screen_state.get("cards", [])
     for_purge = screen_state.get("for_purge", False)
     for_upgrade = screen_state.get("for_upgrade", False)
     for_transform = screen_state.get("for_transform", False)
+    any_number = screen_state.get("any_number", False)
     confirm_up = screen_state.get("confirm_up", False)
+    if available_commands is None:
+        available_commands = game.get("available_commands", [])
 
     if confirm_up:
         return {"type": "grid_confirm"}, [{"type": "proceed"}]
+
+    # Scry (ScryAction opens GridCardSelectScreen with any_number=True and no purge/upgrade/transform).
+    # Canonical increasing order: only offer cards strictly after the last selected index, using
+    # each card's original 0-based grid index so `choose {i}` matches CommunicationMod's live grid.
+    if any_number and not for_purge and not for_upgrade and not for_transform:
+        selected = screen_state.get("selected_cards", [])
+        translated = [_translate_card(c) for c in cards]
+        selected_indices = set()
+        cursor = 0
+        for sel in selected:
+            sel_t = _translate_card(sel)
+            for idx in range(cursor, len(translated)):
+                if translated[idx] == sel_t and idx not in selected_indices:
+                    selected_indices.add(idx)
+                    cursor = idx + 1
+                    break
+        start_idx = (max(selected_indices) + 1) if selected_indices else 0
+        remaining = [[i, translated[i]] for i in range(start_idx, len(translated))]
+        kept = [translated[i] for i in range(0, start_idx) if i not in selected_indices]
+        actions = [
+            {
+                "type": "pick_grid_card",
+                "card": card,
+                "choice_index": orig_idx,
+            }
+            for orig_idx, card in remaining
+        ]
+        if "confirm" in available_commands or "proceed" in available_commands:
+            actions.append({"type": "proceed"})
+        screen = {
+            "type": "scry_select",
+            "cards": remaining,
+            "kept": kept,
+        }
+        return screen, actions
 
     if for_purge:
         purpose = "purge"
@@ -681,7 +725,7 @@ def _translate_grid(screen_state, game):
         for i, card in enumerate(cards)
     ]
     # Grid select screens typically allow cancelling
-    if "return" in game.get("available_commands", []) or "cancel" in game.get("available_commands", []):
+    if "return" in available_commands or "cancel" in available_commands:
         actions.append({"type": "skip"})
 
     screen = {

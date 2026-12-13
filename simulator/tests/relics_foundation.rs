@@ -7,11 +7,7 @@ use sts_simulator::{pools, relic_db, Action, Card, GameState, HandCard, Screen};
 /// Relics in `pools::RELICS`, `pools::BOSS_RELICS`, or `relic_db::STARTER_RELICS`
 /// that do not yet have `relic_db::RELICS` entries (or are handled outside `relic_db`
 /// like `BGRegal Pillow` in Action::Rest). Shrinks with every batch until empty.
-const UNIMPLEMENTED_RELICS: &[&str] = &[
-    // Regular pool (remaining after Batch 5)
-    "BGGoldenEye",
-    "BGTheCourier",
-];
+const UNIMPLEMENTED_RELICS: &[&str] = &[];
 
 #[test]
 fn every_pool_and_starter_relic_is_accounted_for_with_canonical_ids() {

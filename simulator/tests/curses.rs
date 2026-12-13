@@ -162,10 +162,11 @@ fn removing_parasite_from_the_deck_costs_two_hp() {
 
 #[test]
 fn parasite_costs_two_hp_however_it_leaves_the_deck() {
-    // Purge, transform and Bonfire all remove it through
-    // Effect::RemoveCardFromDeck, which applies its on-remove effect.
+    // Purge and Bonfire remove Parasite through Effect::RemoveCardFromDeck, which applies its
+    // on-remove effect. TransformPatch.getTransformableCards excludes Curses, so TransformFromDeck
+    // must NOT offer Parasite.
     use sts_simulator::effects::{Effect, ResolvedTarget};
-    for opener in [Effect::PurgeFromDeck, Effect::TransformFromDeck, Effect::BonfireOffer] {
+    for opener in [Effect::PurgeFromDeck, Effect::BonfireOffer] {
         let mut state = GameState::new_ironclad_game(1);
         state.deck.push(card("BGParasite"));
         let hp = state.hp;
@@ -183,6 +184,18 @@ fn parasite_costs_two_hp_however_it_leaves_the_deck() {
         let bonfire_extra = if opener == Effect::BonfireOffer { 1 } else { 0 };
         assert_eq!(state.hp + 2 + bonfire_extra, hp, "{opener:?}");
     }
+
+    // TransformPatch.getTransformableCards: Curses cannot be transformed.
+    let mut state = GameState::new_ironclad_game(1);
+    state.deck.push(card("BGParasite"));
+    state.effect_queue.push_back((Effect::TransformFromDeck, ResolvedTarget::NoTarget));
+    state.push_screen(Screen::ChoiceSelect {
+        choices: vec![("Go".to_string(), vec![])], target_index: None });
+    state.apply(&Action::PickChoice { label: "Go".into(), choice_index: 0 });
+    assert!(
+        !state.available_actions().iter().any(|a| matches!(a, Action::PickGridCard { card, .. } if card.id == "BGParasite")),
+        "TransformFromDeck must exclude Curses (TransformPatch.getTransformableCards)"
+    );
 }
 
 #[test]

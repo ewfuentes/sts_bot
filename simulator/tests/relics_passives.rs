@@ -530,6 +530,7 @@ fn combat_rewards_follow_monster_group_rewards_list_and_white_beast_statue_adds_
 fn peace_pipe_and_regal_pillow_on_rest_with_optional_skip() {
     // BGRegalPillow (+3 HP => 6 total) + BGPeacePipe (optional skippable card purge on Rest).
     let mut state = GameState::new_ironclad_game(30);
+    state.screen.truncate(1);
     state.relics.push(make_relic("BGRegal Pillow", -1));
     state.relics.push(make_relic("BGPeace Pipe", -1));
     state.hp = 1;

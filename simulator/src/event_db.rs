@@ -9,6 +9,7 @@ pub struct EventInfo {
 #[derive(Debug, Clone, Copy)]
 pub enum EventCondition {
     MinGold(u16),
+    HasRelic(&'static str),
 }
 
 pub struct EventOptionInfo {
@@ -108,10 +109,13 @@ static ACT1_EVENTS: &[EventInfo] = &[
             },
             EventOptionInfo {
                 label: "Rummage (Roll for relic)",
-                effects: &[Effect::EventDieRoll { seed: 0, outcomes: &[
-                    DieOutcome { min: 1, max: 3, effects: &[Effect::GainRandomRelic, Effect::GainRandomCurse] },
-                    DieOutcome { min: 4, max: 6, effects: &[Effect::GainRandomRelic] },
-                ] }],
+                effects: &[
+                    Effect::GainRandomRelic,
+                    Effect::EventDieRoll { seed: 0, auto_apply_relics: true, outcomes: &[
+                        DieOutcome { min: 1, max: 3, effects: &[Effect::GainRandomCurse] },
+                        DieOutcome { min: 4, max: 6, effects: &[] },
+                    ] },
+                ],
                 condition: None,
             },
             EventOptionInfo { label: "Leave", effects: &[], condition: None },
@@ -123,7 +127,7 @@ static ACT1_EVENTS: &[EventInfo] = &[
         options: &[
             EventOptionInfo {
                 label: "Spin the Wheel",
-                effects: &[Effect::EventDieRoll { seed: 0, outcomes: &[
+                effects: &[Effect::EventDieRoll { seed: 0, auto_apply_relics: false, outcomes: &[
                     DieOutcome { min: 1, max: 1, effects: &[Effect::GainGold(4)] },
                     DieOutcome { min: 2, max: 2, effects: &[Effect::GainRandomRelic] },
                     DieOutcome { min: 3, max: 3, effects: &[Effect::FullHeal] },
@@ -141,7 +145,7 @@ static ACT1_EVENTS: &[EventInfo] = &[
         options: &[
             EventOptionInfo {
                 label: "Search",
-                effects: &[Effect::EventDieRoll { seed: 0, outcomes: &[
+                effects: &[Effect::EventDieRoll { seed: 0, auto_apply_relics: true, outcomes: &[
                     DieOutcome { min: 1, max: 3, effects: &[Effect::GainRandomPotion] },
                     DieOutcome { min: 4, max: 6, effects: &[Effect::GainRandomPotion, Effect::GainRandomPotion] },
                 ] }],
@@ -151,8 +155,29 @@ static ACT1_EVENTS: &[EventInfo] = &[
     },
 ];
 
+static OTHER_EVENTS: &[EventInfo] = &[
+    // BGTombRedMask.java (Act 3 event): wearing BGRedMask grants 6 Gold; paying all gold grants a random relic.
+    EventInfo {
+        id: "BGTombRedMask",
+        name: "Tomb of Lord Red Mask",
+        options: &[
+            EventOptionInfo {
+                label: "Pay all Gold (Gain Relic)",
+                effects: &[Effect::LoseAllGold, Effect::GainRandomRelic],
+                condition: None,
+            },
+            EventOptionInfo {
+                label: "Don the Red Mask (Gain 6 Gold)",
+                effects: &[Effect::GainGold(6)],
+                condition: Some(EventCondition::HasRelic("BGRedMask")),
+            },
+            EventOptionInfo { label: "Leave", effects: &[], condition: None },
+        ],
+    },
+];
+
 pub fn lookup(id: &str) -> Option<&'static EventInfo> {
-    ACT1_EVENTS.iter().find(|e| e.id == id)
+    ACT1_EVENTS.iter().chain(OTHER_EVENTS.iter()).find(|e| e.id == id)
 }
 
 /// Get all Act 1 event IDs.

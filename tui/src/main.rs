@@ -8,7 +8,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, Paragraph},
 };
-use sts_simulator::{Action, GameState, MapChoice, MapNodeKind, Screen};
+use sts_simulator::{Action, GameState, MapNodeKind, Screen};
 
 mod model_eval;
 
@@ -158,51 +158,7 @@ impl App {
 }
 
 fn make_initial_state(seed: u64) -> GameState {
-    let mut rng = sts_simulator::Rng::from_seed(seed);
-    let (map, start_node) = sts_simulator::dungeon::generate_act1_map(&mut rng);
-
-    // Build the initial map choices — the starting node is the only choice
-    let start = &map.nodes[start_node];
-    let initial_choices = vec![MapChoice {
-        label: format!("{:?} ({},{})", start.kind, start.x, start.y),
-        kind: start.kind,
-        node_index: start_node,
-    }];
-
-    let json = serde_json::json!({
-        "hp": 8, "max_hp": 8, "gold": 5, "floor": 0, "act": 1, "ascension": 0,
-        "deck": [
-            {"id": "BGStrike_R", "name": "Strike", "cost": 1, "type": "ATTACK", "upgraded": false},
-            {"id": "BGStrike_R", "name": "Strike", "cost": 1, "type": "ATTACK", "upgraded": false},
-            {"id": "BGStrike_R", "name": "Strike", "cost": 1, "type": "ATTACK", "upgraded": false},
-            {"id": "BGStrike_R", "name": "Strike", "cost": 1, "type": "ATTACK", "upgraded": false},
-            {"id": "BGStrike_R", "name": "Strike", "cost": 1, "type": "ATTACK", "upgraded": false},
-            {"id": "BGDefend_R", "name": "Defend", "cost": 1, "type": "SKILL", "upgraded": false},
-            {"id": "BGDefend_R", "name": "Defend", "cost": 1, "type": "SKILL", "upgraded": false},
-            {"id": "BGDefend_R", "name": "Defend", "cost": 1, "type": "SKILL", "upgraded": false},
-            {"id": "BGDefend_R", "name": "Defend", "cost": 1, "type": "SKILL", "upgraded": false},
-            {"id": "BGBash", "name": "Bash", "cost": 2, "type": "ATTACK", "upgraded": false},
-
-        ],
-        "relics": [
-            {"id": "BoardGame:BGTheDieRelic", "name": "Loaded Die", "counter": -1},
-            {"id": "BoardGame:BurningBlood", "name": "Burning Blood", "counter": -1},
-        ],
-        "potions": [null, null],
-        "actions": [],
-        "screen": {
-            "type": "map",
-            "available_nodes": initial_choices.iter().map(|c| serde_json::json!({
-                "label": c.label,
-                "kind": c.kind,
-                "node_index": c.node_index,
-            })).collect::<Vec<_>>(),
-        }
-    });
-    let mut state = GameState::from_json(&json.to_string()).unwrap();
-    state.map = Some(map);
-    state.determinize(seed);
-    state
+    GameState::new_ironclad_game(seed)
 }
 
 fn parse_arg(args: &[String], flag: &str) -> Option<String> {
@@ -663,6 +619,9 @@ fn format_screen_name(screen: &Screen) -> String {
         }
         Screen::ExhaustSelect { cards, .. } => {
             format!("Select from exhaust ({} cards)", cards.len())
+        }
+        Screen::ScrySelect { cards, .. } => {
+            format!("Scry: discard or proceed ({} cards)", cards.len())
         }
         Screen::TargetSelect { reason, .. } => {
             let reason_str = match reason {

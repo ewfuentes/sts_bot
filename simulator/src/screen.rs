@@ -25,6 +25,10 @@ pub struct CombatRelicState {
     /// Per-relic power-played-this-turn tracker (BGMummified Hand).
     #[serde(default)]
     pub played_power_this_turn: bool,
+    /// True for a `BGLantern` obtained mid-combat (`firstTurn = true` in constructor),
+    /// granting +1 Energy at the start of the next player turn (`BGLantern.atTurnStart`).
+    #[serde(default)]
+    pub lantern_ready: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -152,6 +156,15 @@ pub enum Screen {
     },
     ExhaustSelect {
         cards: Vec<(u8, Card)>,
+    },
+    /// Scry screen (`BGGoldenEye` / `ScryAction(3)`): player chooses cards to discard
+    /// in canonical increasing order via `PickGridCard` (using each card's original
+    /// 0-based grid index to match CommunicationMod's live GRID), or `Proceed` to keep
+    /// the rest on top of the draw pile in their original relative order.
+    ScrySelect {
+        cards: Vec<(u8, Card)>,
+        #[serde(default)]
+        kept: Vec<Card>,
     },
     TargetSelect {
         reason: TargetReason,

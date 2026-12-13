@@ -78,6 +78,9 @@ pub struct GameState {
     /// the boss easier for curriculum training.
     #[serde(default = "default_boss_hp_scale")]
     pub boss_hp_scale: f32,
+    /// Out-of-combat RNG (used for `UpgradeRandomCards` / `BGNeowReward.upgradeTwoCards`).
+    #[serde(skip)]
+    pub misc_rng: crate::rng::Rng,
 }
 
 fn default_boss_hp_scale() -> f32 {
@@ -257,20 +260,19 @@ impl RewardPools {
         }
     }
 
-    /// Draw up to `count` distinct Rare cards from the rare deck (BGEnchiridion).
+    /// Draw `count` Rare cards from the rare deck (`BGEnchiridion` draws 5 objects without
+    /// ID deduplication, so repeats are possible if fewer than 5 remain in `rare_deck`).
     pub fn draw_rare_reward(&mut self, count: usize) -> Vec<Card> {
         let mut cards = Vec::with_capacity(count);
         for _ in 0..count {
             let Some(id) = self.rare_deck.draw() else { break };
-            if !cards.iter().any(|c: &Card| c.id == id) {
-                cards.push(Card {
-                    id: id.clone(),
-                    name: id,
-                    cost: 0,
-                    card_type: "UNKNOWN".to_string(),
-                    upgraded: false,
-                });
-            }
+            cards.push(Card {
+                id: id.clone(),
+                name: id,
+                cost: 0,
+                card_type: "UNKNOWN".to_string(),
+                upgraded: false,
+            });
         }
         cards
     }
@@ -280,16 +282,16 @@ impl RewardPools {
         self.relic_deck.draw()
     }
 
-    /// Draw the next relic suitable for a ShopRoom: if `BGOld Coin` is drawn,
-    /// remove it from the relic deck, set the bool flag so the caller grants
-    /// `BGDiscardedOld Coin` (AbstractBGRelic.AbstractDungeonReturnRelicPatch4),
+    /// Draw the next relic suitable for a ShopRoom / Courier: if `BGOld Coin` is drawn,
+    /// cycle it back into `relic_deck` (`AbstractBGRelic.drawFromRelicDeck` does `remove(0)`
+    /// + `add(copy)`), set the bool flag so the caller grants `BGDiscardedOld Coin`
+    /// (`AbstractBGRelic.AbstractDungeonReturnRelicPatch4` / `BGTheCourierRelic`),
     /// and draw the replacement relic.
     pub fn draw_shop_room_relic(&mut self) -> (Option<String>, bool) {
         let Some(id) = self.relic_deck.draw() else {
             return (None, false);
         };
         if id == "BGOld Coin" {
-            self.relic_deck.remove("BGOld Coin");
             return (self.relic_deck.draw(), true);
         }
         (Some(id), false)
@@ -332,6 +334,7 @@ impl GameState {
                     uses_left,
                     lost_hp_seen,
                     played_power_this_turn,
+                    lantern_ready: false,
                 }
             })
             .collect();
@@ -418,12 +421,20 @@ impl GameState {
             effect_queue: std::collections::VecDeque::new(),
             death_fight_progress: 0.0,
             boss_hp_scale: 1.0,
+            misc_rng: crate::rng::Rng::from_seed(seed.wrapping_add(0x5EED_CAFE)),
         };
 
         state.reward_pools = Some(RewardPools::new(
             reward_deck::Character::Ironclad, seed,
         ));
         state.determinize(seed);
+
+        // BGNeowEvent: every Act 1 run starts with a guaranteed "Choose a Card" reward
+        // followed by 1 of 3 options from a randomly drawn Neow Blessing card, before Act 1 Map.
+        let neow_screen = generate_neow_screen(&mut rng);
+        state.screen.push(neow_screen);
+        state.effect_queue.push_back((Effect::ChooseCardReward, ResolvedTarget::NoTarget));
+        state.drain_effect_queue();
         state
     }
 
@@ -438,6 +449,7 @@ impl GameState {
                 uses_left: crate::relic_db::combat_initial_uses(&r.id),
                 lost_hp_seen: false,
                 played_power_this_turn: false,
+                lantern_ready: false,
             })
             .collect();
 
@@ -730,6 +742,7 @@ impl GameState {
                 rng.shuffle(items);
             });
         }
+        self.misc_rng = crate::rng::Rng::from_seed(seed.wrapping_add(0x5EED_CAFE));
     }
 
     pub fn has_relic(&self, id: &str) -> bool {
@@ -1005,163 +1018,113 @@ impl GameState {
         match action {
             Action::PickNeowBlessing { drawback, reward_type, .. }
             | Action::PickEventOption { drawback, reward_type, .. } => {
-                // Changes to HP, gold, the deck and relics go through effects,
-                // queued here and run at the end of this action.
+                // Pop the Neow screen only for PickNeowBlessing or options carrying a Neow
+                // reward_type. Bare live-translated Screen::Event options (reward_type: None)
+                // keep the Event screen intact as before.
+                if matches!(action, Action::PickNeowBlessing { .. }) || reward_type.is_some() {
+                    self.pop_screen();
+                }
+
+                // Changes to HP, gold, the deck, relics and modal reward screens all go through
+                // effects, queued here and drained at the end of this action.
                 let mut effects: Vec<Effect> = Vec::new();
-                // Apply drawback
+                let mut curse_drawback = false;
                 if let Some(db) = drawback {
                     match db.as_str() {
                         "LOSE_HP" => effects.push(Effect::LoseHP(2)),
                         "LOSE_3_HP" => effects.push(Effect::LoseHP(3)),
                         "LOSE_GOLD" => effects.push(Effect::LoseGold(3)),
-                        "CURSE" => effects.push(Effect::GainRandomCurse),
+                        "CURSE" => curse_drawback = true,
                         "NONE" | _ => {}
                     }
                 }
-                // Apply reward
-                if let Some(rt) = reward_type {
-                    match rt.as_str() {
-                        "FOUR_GOLD" => effects.push(Effect::GainGold(4)),
-                        "FIVE_GOLD" => effects.push(Effect::GainGold(5)),
-                        "EIGHT_GOLD" => effects.push(Effect::GainGold(8)),
-                        "TEN_GOLD" => effects.push(Effect::GainGold(10)),
-                        "REMOVE_CARD" => {
-                            let cards = self.purgeable_cards();
-                            self.set_screen(Screen::Grid {
-                                purpose: "purge".to_string(),
-                                cards,
-                                skippable: false,
-                                remaining: 1,
-                                picked: vec![],
-                            });
-                        }
-                        "REMOVE_TWO" => {
-                            let cards = self.purgeable_cards();
-                            self.set_screen(Screen::Grid {
-                                purpose: "purge".to_string(),
-                                cards,
-                                skippable: false,
-                                remaining: 2,
-                                picked: vec![],
-                            });
-                        }
-                        "TRANSFORM_CARD" => {
-                            let cards = self.transformable_cards();
-                            self.set_screen(Screen::Grid {
-                                purpose: "transform".to_string(),
-                                cards,
-                                skippable: false,
-                                remaining: 1,
-                                picked: vec![],
-                            });
-                        }
-                        "TRANSFORM_TWO_CARDS" => {
-                            let cards = self.transformable_cards();
-                            self.set_screen(Screen::Grid {
-                                purpose: "transform".to_string(),
-                                cards,
-                                skippable: false,
-                                remaining: 2,
-                                picked: vec![],
-                            });
-                        }
-                        "UPGRADE_CARD" => {
-                            let cards = self.upgradeable_cards();
-                            self.set_screen(Screen::Grid {
-                                purpose: "upgrade".to_string(),
-                                cards,
-                                skippable: false,
-                                remaining: 1,
-                                picked: vec![],
-                            });
-                        }
-                        "UPGRADE_TWO_RANDOM" => effects.push(Effect::UpgradeRandomCards),
-                        "CHOOSE_A_CARD" => {
-                            let mut cards = if let Some(pools) = &mut self.reward_pools {
-                                pools.draw_card_reward(3)
-                            } else {
-                                vec![]
-                            };
-                            self.apply_egg_previews(&mut cards);
-                            self.set_screen(Screen::CardReward { cards, skippable: true });
-                        }
-                        "CHOOSE_RARE_CARD" => {
-                            // TODO: draw from rare deck instead
-                            let mut cards = if let Some(pools) = &mut self.reward_pools {
-                                pools.draw_card_reward(3)
-                            } else {
-                                vec![]
-                            };
-                            self.apply_egg_previews(&mut cards);
-                            self.set_screen(Screen::CardReward { cards, skippable: true });
-                        }
-                        "CHOOSE_COLORLESS_CARD" => {
-                            let mut cards = if let Some(pools) = &mut self.reward_pools {
-                                (0..3).filter_map(|_| {
-                                    let id = pools.colorless_deck.draw()?;
-                                    Some(Card { id: id.clone(), name: id, cost: 0, card_type: "UNKNOWN".to_string(), upgraded: false })
-                                }).collect()
-                            } else {
-                                vec![]
-                            };
-                            self.apply_egg_previews(&mut cards);
-                            self.set_screen(Screen::CardReward { cards, skippable: true });
-                        }
-                        "CHOOSE_TWO_CARDS" | "CHOOSE_TWO_COLORLESS_CARDS" | "CARD_GOLD_COMBO" => {
-                            if rt.as_str() == "CARD_GOLD_COMBO" {
-                                effects.push(Effect::GainGold(5));
-                            }
-                            // TODO: transition to combat reward screen with card rewards
-                            let mut cards = if let Some(pools) = &mut self.reward_pools {
-                                pools.draw_card_reward(3)
-                            } else {
-                                vec![]
-                            };
-                            self.apply_egg_previews(&mut cards);
-                            self.set_screen(Screen::CardReward { cards, skippable: true });
-                        }
-                        "GET_TWO_RANDOM_CARDS" => {
-                            if let Some(pools) = &mut self.reward_pools {
-                                let c1 = pools.draw_card_reward(1).pop();
-                                let c2 = pools.draw_card_reward(1).pop();
-                                effects.extend(c1.into_iter().chain(c2).map(Effect::AddCardToDeck));
-                            }
-                        }
-                        "GET_TWO_RANDOM_COLORLESS_CARDS" => {
-                            if let Some(pools) = &mut self.reward_pools {
-                                for _ in 0..2 {
-                                    if let Some(id) = pools.colorless_deck.draw() {
-                                        effects.push(Effect::AddCardToDeck(Card { id: id.clone(), name: id, cost: 0, card_type: "UNKNOWN".to_string(), upgraded: false }));
-                                    }
-                                }
-                            }
-                        }
-                        "RANDOM_RARE_CARD" => {
-                            if let Some(pools) = &mut self.reward_pools {
-                                if let Some(id) = pools.rare_deck.draw() {
-                                    effects.push(Effect::AddCardToDeck(Card { id: id.clone(), name: id, cost: 0, card_type: "UNKNOWN".to_string(), upgraded: false }));
-                                }
-                            }
-                        }
-                        "THREE_POTIONS" => {
-                            if let Some(pools) = &mut self.reward_pools {
-                                let rewards: Vec<crate::screen::Reward> = (0..3).filter_map(|_| {
-                                    let id = pools.potion_deck.draw()?;
-                                    Some(crate::screen::Reward::potion(Potion { id: id.clone(), name: id }))
-                                }).collect();
-                                self.set_screen(Screen::CombatRewards { rewards, from_elite: false, curse_on_close: false });
-                            }
-                        }
-                        "RELIC" => effects.push(Effect::GainRandomRelic),
-                        _ => {}
-                    }
+
+                let rt_str = reward_type.as_deref().unwrap_or("");
+                let pauses_for_modal = matches!(
+                    rt_str,
+                    "REMOVE_CARD"
+                        | "REMOVE_TWO"
+                        | "TRANSFORM_CARD"
+                        | "TRANSFORM_TWO_CARDS"
+                        | "UPGRADE_CARD"
+                        | "CHOOSE_A_CARD"
+                        | "CHOOSE_RARE_CARD"
+                        | "CHOOSE_COLORLESS_CARD"
+                        | "CHOOSE_TWO_CARDS"
+                        | "CHOOSE_TWO_COLORLESS_CARDS"
+                        | "CARD_GOLD_COMBO"
+                        | "THREE_POTIONS"
+                );
+                // BGNeowReward.activate() sets `this.cursed = true` and update() adds the Curse
+                // on the very next frame — AFTER immediate rewards (so C% equipping BGOmamori
+                // blocks the Curse) and immediately alongside modal reward screens (so C!/CW/CT
+                // show the Curse right away, and curses are excluded from transformable_cards).
+                if curse_drawback && pauses_for_modal {
+                    effects.push(Effect::GainRandomCurse);
                 }
+
+                match rt_str {
+                    "FOUR_GOLD" => effects.push(Effect::GainGold(4)),
+                    "FIVE_GOLD" => effects.push(Effect::GainGold(5)),
+                    "EIGHT_GOLD" => effects.push(Effect::GainGold(8)),
+                    "TEN_GOLD" => effects.push(Effect::GainGold(10)),
+                    "REMOVE_CARD" => effects.push(Effect::PurgeFromDeck),
+                    "REMOVE_TWO" => effects.push(Effect::PurgeFromDeckCount(2)),
+                    "TRANSFORM_CARD" => effects.push(Effect::TransformFromDeck),
+                    "TRANSFORM_TWO_CARDS" => effects.push(Effect::TransformFromDeckCount(2)),
+                    "UPGRADE_CARD" => effects.push(Effect::UpgradeFromDeck),
+                    "UPGRADE_TWO_RANDOM" => effects.push(Effect::UpgradeRandomCards),
+                    "CHOOSE_A_CARD" => effects.push(Effect::ChooseCardReward),
+                    "CHOOSE_RARE_CARD" => effects.push(Effect::ChooseRareCardReward),
+                    "CHOOSE_COLORLESS_CARD" => effects.push(Effect::ChooseColorlessCardReward),
+                    "CHOOSE_TWO_CARDS" => effects.push(Effect::OpenNeowCardRewards { count: 2, colorless: false }),
+                    "CHOOSE_TWO_COLORLESS_CARDS" => effects.push(Effect::OpenNeowCardRewards { count: 2, colorless: true }),
+                    "CARD_GOLD_COMBO" => {
+                        effects.push(Effect::GainGold(5));
+                        effects.push(Effect::OpenNeowCardRewards { count: 1, colorless: false });
+                    }
+                    "GET_TWO_RANDOM_CARDS" => effects.push(Effect::GainRandomCards(2)),
+                    "GET_TWO_RANDOM_COLORLESS_CARDS" => effects.push(Effect::GainRandomColorlessCards(2)),
+                    "RANDOM_RARE_CARD" => effects.push(Effect::GainRandomRareCard),
+                    "THREE_POTIONS" => effects.push(Effect::OpenThreePotionsReward),
+                    "RELIC" => effects.push(Effect::GainRandomRelic),
+                    _ => {}
+                }
+
+                if curse_drawback && !pauses_for_modal {
+                    effects.push(Effect::GainRandomCurse);
+                }
+
                 for effect in effects {
                     self.effect_queue.push_back((effect, ResolvedTarget::NoTarget));
                 }
                 self.drain_effect_queue();
             }
             Action::PickGridCard { card, choice_index } => {
+                if matches!(self.current_screen(), Screen::ScrySelect { .. }) {
+                    let target_orig = *choice_index;
+                    let mut discarded: Option<Card> = None;
+                    let mut finish_kept: Option<Vec<Card>> = None;
+                    if let Screen::ScrySelect { cards, kept } = self.current_screen_mut() {
+                        if let Some(pos) = cards.iter().position(|(oi, _)| *oi == target_orig) {
+                            // Canonical increasing order: earlier cards are kept on top of draw pile.
+                            kept.extend(cards.drain(..pos).map(|(_, c)| c));
+                            discarded = Some(cards.remove(0).1);
+                            if cards.is_empty() {
+                                finish_kept = Some(std::mem::take(kept));
+                            }
+                        }
+                    }
+                    if let Some(kept) = finish_kept {
+                        self.pop_screen();
+                        self.effect_queue.push_front((Effect::ScryFinish { kept }, ResolvedTarget::NoTarget));
+                    }
+                    if let Some(disc) = discarded {
+                        self.effect_queue.push_front((Effect::ScryDiscard(disc), ResolvedTarget::NoTarget));
+                    }
+                    self.drain_effect_queue();
+                    return;
+                }
                 let mut done_picks: Option<(String, Vec<Card>)> = None;
                 if let Screen::Grid { purpose, cards, remaining, picked, .. } = self.current_screen_mut() {
                     let idx = *choice_index as usize;
@@ -1453,12 +1416,8 @@ impl GameState {
                     let relics = relics.clone();
                     if idx < relics.len() {
                         let chosen_id = relics[idx].id.clone();
-                        // Remove all offered boss relics from the pool
-                        if let Some(pools) = &mut self.reward_pools {
-                            for r in &relics {
-                                pools.boss_relic_deck.remove(&r.id);
-                            }
-                        }
+                        // AbstractBGRelic.drawFromBossRelicDeck cycles boss relics to the back
+                        // without removing them from boss_relic_deck.
                         // Clear relics from screen (and pop if done) before running
                         // on_equip effects, so screens pushed by Astrolabe/Empty Cage/etc.
                         // sit on top of the underlying Map/BossRelic screen cleanly.
@@ -1473,15 +1432,7 @@ impl GameState {
                 }
             }
             Action::SkipBossRelic => {
-                // Remove all offered boss relics from the pool even if skipped
-                if let Screen::BossRelic { relics, .. } = self.current_screen() {
-                    let relics = relics.clone();
-                    if let Some(pools) = &mut self.reward_pools {
-                        for r in &relics {
-                            pools.boss_relic_deck.remove(&r.id);
-                        }
-                    }
-                }
+                // AbstractBGRelic.drawFromBossRelicDeck already cycled offered relics to the back.
                 self.pop_screen();
             }
             Action::OpenChest { .. } => {
@@ -1669,12 +1620,13 @@ impl GameState {
                                 match o.condition {
                                     None => true,
                                     Some(crate::event_db::EventCondition::MinGold(g)) => self.gold >= g,
+                                    Some(crate::event_db::EventCondition::HasRelic(id)) => self.has_relic(id),
                                 }
                             }).map(|o| {
                                 let effects: Vec<Effect> = o.effects.iter().map(|e| {
                                     match e {
-                                        Effect::EventDieRoll { outcomes, .. } => {
-                                            Effect::EventDieRoll { seed: node_seed, outcomes }
+                                        Effect::EventDieRoll { outcomes, auto_apply_relics, .. } => {
+                                            Effect::EventDieRoll { seed: node_seed, outcomes, auto_apply_relics: *auto_apply_relics }
                                         }
                                         other => other.clone(),
                                     }
@@ -2161,6 +2113,17 @@ impl GameState {
                     Screen::CombatRewards { curse_on_close: true, .. } => {
                         self.pop_screen();
                         self.effect_queue.push_back((Effect::GainRandomCurse, ResolvedTarget::NoTarget));
+                        self.drain_effect_queue();
+                    }
+                    Screen::ScrySelect { .. } => {
+                        let kept = if let Screen::ScrySelect { cards, kept } = self.current_screen_mut() {
+                            kept.extend(cards.drain(..).map(|(_, c)| c));
+                            std::mem::take(kept)
+                        } else {
+                            vec![]
+                        };
+                        self.pop_screen();
+                        self.effect_queue.push_front((Effect::ScryFinish { kept }, ResolvedTarget::NoTarget));
                         self.drain_effect_queue();
                     }
                     _ => {
@@ -2652,6 +2615,9 @@ impl GameState {
             Effect::LoseGold(amount) => {
                 self.gold = self.gold.saturating_sub(*amount);
             }
+            Effect::LoseAllGold => {
+                self.gold = 0;
+            }
             Effect::PurgeFromDeck => {
                 let cards = self.purgeable_cards();
                 if !cards.is_empty() {
@@ -2666,7 +2632,7 @@ impl GameState {
                 }
             }
             Effect::PurgeFromDeckCount(count) => {
-                let cards = self.purgeable_cards();
+                let mut cards = self.purgeable_cards();
                 if cards.is_empty() || *count == 0 {
                     return EffectResult::Continue;
                 }
@@ -2675,6 +2641,8 @@ impl GameState {
                         self.effect_queue.push_front((Effect::RemoveCardFromDeck(c), ResolvedTarget::NoTarget));
                     }
                 } else {
+                    // Sort so identical cards are contiguous for canonical increasing-index dedup.
+                    cards.sort_by(|a, b| a.id.cmp(&b.id).then(a.upgraded.cmp(&b.upgraded)));
                     self.push_screen(Screen::Grid {
                         purpose: "purge".to_string(),
                         cards,
@@ -2712,7 +2680,7 @@ impl GameState {
                 }
             }
             Effect::UpgradeFromDeckCount(count) => {
-                let cards = self.upgradeable_cards();
+                let mut cards = self.upgradeable_cards();
                 if cards.is_empty() || *count == 0 {
                     return EffectResult::Continue;
                 }
@@ -2721,6 +2689,7 @@ impl GameState {
                         self.effect_queue.push_front((Effect::UpgradeDeckCard(c), ResolvedTarget::NoTarget));
                     }
                 } else {
+                    cards.sort_by(|a, b| a.id.cmp(&b.id).then(a.upgraded.cmp(&b.upgraded)));
                     self.push_screen(Screen::Grid {
                         purpose: "upgrade".to_string(),
                         cards,
@@ -2792,11 +2761,8 @@ impl GameState {
                 }
             }
             Effect::TransformFromDeckCount(count) => {
-                // BGPandorasBox.java -> TransformPatch.getTransformableCards() excludes all BG_CURSE cards.
-                let cards: Vec<Card> = self.deck.iter()
-                    .filter(|c| c.card_type != "CURSE" && card_type_of(c) != Some(card_db::CardType::Curse))
-                    .cloned()
-                    .collect();
+                // BGPandorasBox.java / BGNeowReward -> TransformPatch.getTransformableCards()
+                let mut cards = self.transformable_cards();
                 if cards.is_empty() || *count == 0 {
                     return EffectResult::Continue;
                 }
@@ -2805,6 +2771,7 @@ impl GameState {
                         self.effect_queue.push_front((Effect::TransformDeckCard(c), ResolvedTarget::NoTarget));
                     }
                 } else {
+                    cards.sort_by(|a, b| a.id.cmp(&b.id).then(a.upgraded.cmp(&b.upgraded)));
                     self.push_screen(Screen::Grid {
                         purpose: "transform".to_string(),
                         cards,
@@ -2816,7 +2783,7 @@ impl GameState {
                 }
             }
             Effect::OpenEnchiridionReward => {
-                // BGEnchiridion.onEquip: draw 5 distinct Rare cards with Egg preview, non-skippable pick 1.
+                // BGEnchiridion.onEquip: draw 5 Rare cards with Egg preview, non-skippable pick 1.
                 let mut cards = if let Some(pools) = &mut self.reward_pools {
                     pools.draw_rare_reward(5)
                 } else {
@@ -2829,9 +2796,10 @@ impl GameState {
                 }
             }
             Effect::OpenOrreryRewards => {
-                // BGOrrery.onEquip: CombatRewards with 3 card packs.
+                // BGOrrery.onEquip adds 3 card packs, then combatRewardScreen.open() in
+                // TreasureRoomBoss appends a 4th via setupItemReward (relic text: "x4").
                 let mut rewards = Vec::new();
-                for _ in 0..3 {
+                for _ in 0..4 {
                     let mut cards = if let Some(pools) = &mut self.reward_pools {
                         pools.draw_card_reward(3)
                     } else {
@@ -2852,22 +2820,21 @@ impl GameState {
                 }
             }
             Effect::OpenCallingBellRewards => {
-                // BGCallingBell.onEquip + update: 3 relic rewards; closing grants 1 random Curse.
+                // BGCallingBell.onEquip calls combatRewardScreen.open() (which draws and discards
+                // a default 3-card pack, advancing card_deck by 3) then adds 3 relics; closing
+                // grants 1 random Curse.
                 let mut rewards = Vec::new();
-                let mut drawn_ids = Vec::new();
                 if let Some(pools) = &mut self.reward_pools {
+                    let _ = pools.draw_card_reward(3);
                     for _ in 0..3 {
                         if let Some(id) = pools.draw_relic() {
-                            if !drawn_ids.contains(&id) {
-                                drawn_ids.push(id.clone());
-                                rewards.push(crate::screen::Reward::relic(Relic {
-                                    id: id.clone(),
-                                    name: id,
-                                    counter: -1,
-                                    clickable: false,
-                                    pulsing: false,
-                                }));
-                            }
+                            rewards.push(crate::screen::Reward::relic(Relic {
+                                id: id.clone(),
+                                name: id,
+                                counter: -1,
+                                clickable: false,
+                                pulsing: false,
+                            }));
                         }
                     }
                 }
@@ -2883,9 +2850,11 @@ impl GameState {
                 }
             }
             Effect::OpenTinyHouseRewards => {
-                // BGTinyHouse.onEquip: Card + Random Potion + 3 Gold + Upgrade 1 Card.
+                // BGTinyHouse.onEquip calls combatRewardScreen.open() (advancing card_deck by 3
+                // for the discarded default pack) before adding Card + Potion + 3 Gold + Upgrade 1.
                 let mut rewards = Vec::new();
                 let mut cards = if let Some(pools) = &mut self.reward_pools {
+                    let _ = pools.draw_card_reward(3);
                     pools.draw_card_reward(3)
                 } else {
                     vec![]
@@ -2909,10 +2878,8 @@ impl GameState {
                 return EffectResult::Paused;
             }
             Effect::GainRelic(relic_id) => {
-                if let Some(pools) = &mut self.reward_pools {
-                    pools.relic_deck.remove(relic_id);
-                    pools.boss_relic_deck.remove(relic_id);
-                }
+                // AbstractBGRelic.drawFromRelicDeck / drawFromBossRelicDeck cycles relics without
+                // removing obtained relics from the decks.
                 let info = crate::relic_db::lookup(relic_id);
                 let initial_counter = info.and_then(|i| i.initial_counter).unwrap_or(-1);
                 let initial_uses = info.map_or(0, |i| i.combat_uses);
@@ -2924,10 +2891,20 @@ impl GameState {
                     pulsing: false,
                 });
                 if let Some(Screen::Combat { relic_states, .. }) = find_combat_in(&mut self.screen) {
+                    // AbstractBGRelic.setupObtainedDuringCombat only re-runs atPreBattle() for
+                    // ClickableRelics. Non-clickable die modifiers (BGTheAbacus, BGToolbox,
+                    // BGGambling Chip) start with available = false and stay unusable for this
+                    // combat. BGLantern starts with firstTurn = true and fires at next atTurnStart().
+                    let mid_combat_uses = if crate::relic_db::is_clickable_relic_in_mod(relic_id) {
+                        initial_uses
+                    } else {
+                        0
+                    };
                     relic_states.push(crate::screen::CombatRelicState {
-                        uses_left: initial_uses,
+                        uses_left: mid_combat_uses,
                         lost_hp_seen: false,
                         played_power_this_turn: false,
+                        lantern_ready: relic_id == "BGLantern",
                     });
                 }
                 if relic_id == "BGMolten Egg 2" || relic_id == "BGToxic Egg 2" {
@@ -3027,8 +3004,14 @@ impl GameState {
                 }
             }
             Effect::TransformDeckCard(card) => {
-                // Remove the card, then add a random card from the reward pool.
-                let new_card = self.reward_pools.as_mut().and_then(|p| p.draw_card_reward(1).pop());
+                // AbstractBGDungeon.getTransformedCardPatch: draw from reward deck and remove
+                // the produced card from the reward deck, then remove old and add new card.
+                let new_card = self.reward_pools.as_mut().and_then(|p| {
+                    let c = p.draw_card_reward(1).pop()?;
+                    p.card_deck.remove(&c.id);
+                    p.rare_deck.remove(&c.id);
+                    Some(c)
+                });
                 if let Some(new_card) = new_card {
                     self.effect_queue.push_front((Effect::AddCardToDeck(new_card), ResolvedTarget::NoTarget));
                 }
@@ -3063,17 +3046,134 @@ impl GameState {
                     return EffectResult::Paused;
                 }
             }
-            Effect::EventDieRoll { seed, outcomes } => {
-                let mut rng = crate::rng::Rng::from_seed(*seed);
-                let roll = rng.roll_die(6);
-                for outcome in outcomes.iter() {
-                    if roll >= outcome.min && roll <= outcome.max {
-                        for effect in outcome.effects {
-                            self.effect_queue.push_back((effect.clone(), ResolvedTarget::NoTarget));
+            Effect::EventDieRoll { seed, outcomes, auto_apply_relics } => {
+                if self.execute_event_die_roll(*seed, outcomes, *auto_apply_relics, true) {
+                    return EffectResult::Paused;
+                }
+            }
+            Effect::EventDieRollReroll { seed, outcomes } => {
+                if self.execute_event_die_roll(*seed, outcomes, false, false) {
+                    return EffectResult::Paused;
+                }
+            }
+            Effect::EventDieRollGamblersBrew { outcomes } => {
+                // BGGremlinWheelGame CUR_SCREEN.POTION: pick any of the 6 results.
+                let choices: Vec<(String, Vec<Effect>)> = outcomes
+                    .iter()
+                    .map(|o| (format!("Gambler's Brew -> {}", o.min), o.effects.to_vec()))
+                    .collect();
+                if !choices.is_empty() {
+                    self.push_screen(Screen::ChoiceSelect { choices, target_index: None });
+                    return EffectResult::Paused;
+                }
+            }
+            Effect::Scry(count) => {
+                let mut scried = Vec::new();
+                if let Some(Screen::Combat { draw_pile, .. }) = find_combat_in(&mut self.screen) {
+                    let n = (*count as usize).min(draw_pile.len());
+                    for i in 0..n {
+                        if let Some(c) = draw_pile.pop() {
+                            scried.push((i as u8, c));
                         }
-                        break;
                     }
                 }
+                if !scried.is_empty() {
+                    self.push_screen(Screen::ScrySelect { cards: scried, kept: vec![] });
+                    return EffectResult::Paused;
+                }
+            }
+            Effect::ScryDiscard(card) => {
+                if let Some(Screen::Combat { discard_pile, .. }) = find_combat_in(&mut self.screen) {
+                    discard_pile.push(card.clone());
+                }
+            }
+            Effect::ScryFinish { kept } => {
+                // Push kept cards back in reverse order so kept[0] stays on top of draw_pile.
+                if let Some(Screen::Combat { draw_pile, .. }) = find_combat_in(&mut self.screen) {
+                    for c in kept.iter().rev() {
+                        draw_pile.push(c.clone());
+                    }
+                }
+            }
+            Effect::OpenCourierChoice => {
+                // BGTheCourier.onRightClick: always offers Potion (omitted only with BGSozu)
+                // and Relic, regardless of gold or whether potion slots are full.
+                let mut choices: Vec<(String, Vec<Effect>)> = Vec::new();
+                if !self.has_relic("BGSozu") {
+                    choices.push(("Courier: Potion".into(), vec![Effect::CourierRevealPotion]));
+                }
+                choices.push(("Courier: Relic".into(), vec![Effect::CourierRevealRelic]));
+                if choices.len() == 1 {
+                    let effs = choices.remove(0).1;
+                    for eff in effs.into_iter().rev() {
+                        self.effect_queue.push_front((eff, ResolvedTarget::NoTarget));
+                    }
+                } else {
+                    self.push_screen(Screen::ChoiceSelect { choices, target_index: None });
+                    return EffectResult::Paused;
+                }
+            }
+            Effect::CourierRevealRelic => {
+                // BGTheCourierRelic.onChoseThisOption: draw top relic (cycling BGOld Coin ->
+                // BGDiscardedOld Coin + redraw); offer Buy (if affordable) or Discard.
+                let (drawn, discarded_old_coin) = if let Some(pools) = &mut self.reward_pools {
+                    pools.draw_shop_room_relic()
+                } else {
+                    (None, false)
+                };
+                if discarded_old_coin {
+                    self.execute_effect(
+                        &Effect::GainRelic("BGDiscardedOld Coin".into()),
+                        ResolvedTarget::NoTarget,
+                    );
+                }
+                if let Some(relic_id) = drawn {
+                    let price = crate::relic_db::price_of(&relic_id);
+                    if self.gold >= price {
+                        let choices = vec![
+                            (
+                                format!("Buy {} ({}g)", relic_id, price),
+                                vec![Effect::LoseGold(price), Effect::GainRelic(relic_id.clone())],
+                            ),
+                            (format!("Discard {}", relic_id), vec![]),
+                        ];
+                        self.push_screen(Screen::ChoiceSelect { choices, target_index: None });
+                        return EffectResult::Paused;
+                    }
+                }
+            }
+            Effect::CourierRevealPotion => {
+                // BGTheCourierPotion.onChoseThisOption + BGTheCourierConfirmPurchase.onChoseThisOption:
+                // draw top potion; if affordable, Buy takes gold and grants potion immediately if a
+                // slot is open, or opens a pending claim (EntropicBrewPotionButton) when slots are full.
+                let drawn = self.reward_pools.as_mut().and_then(|p| p.potion_deck.draw());
+                if let Some(potion_id) = drawn {
+                    let price = crate::potion_db::price_of(&potion_id);
+                    if self.gold >= price {
+                        let potion = Potion { id: potion_id.clone(), name: potion_id.clone() };
+                        let buy_effects = if self.potions.iter().any(|p| p.is_none()) {
+                            vec![Effect::LoseGold(price), Effect::GainPotion(potion)]
+                        } else {
+                            vec![Effect::LoseGold(price), Effect::PendingCourierPotion(potion)]
+                        };
+                        let choices = vec![
+                            (format!("Buy {} ({}g)", potion_id, price), buy_effects),
+                            (format!("Discard {}", potion_id), vec![]),
+                        ];
+                        self.push_screen(Screen::ChoiceSelect { choices, target_index: None });
+                        return EffectResult::Paused;
+                    }
+                }
+            }
+            Effect::PendingCourierPotion(potion) => {
+                // EntropicBrewPotionButton.SetupButton(potion, false): hold the bought potion
+                // above combat so the player can use or discard an existing potion and claim it.
+                self.push_screen(Screen::CombatRewards {
+                    rewards: vec![crate::screen::Reward::potion(potion.clone())],
+                    from_elite: false,
+                    curse_on_close: false,
+                });
+                return EffectResult::Paused;
             }
             Effect::GainPotion(potion) => {
                 // BGSozu: cannot gain potions from any source.
@@ -3113,12 +3213,10 @@ impl GameState {
                 }
             }
             Effect::UpgradeRandomCards => {
-                let upgradeable: Vec<Card> = self.deck.iter()
-                    .filter(|c| !c.upgraded && c.card_type != "CURSE" && c.card_type != "STATUS")
-                    .take(2)
-                    .cloned()
-                    .collect();
-                for card in upgradeable.into_iter().rev() {
+                // BGNeowReward.upgradeTwoCards / BGShiningLight: shuffle upgradable cards and upgrade up to 2.
+                let mut upgradeable: Vec<Card> = self.upgradeable_cards();
+                self.misc_rng.shuffle(&mut upgradeable);
+                for card in upgradeable.into_iter().take(2).collect::<Vec<_>>().into_iter().rev() {
                     self.effect_queue.push_front((Effect::UpgradeDeckCard(card), ResolvedTarget::NoTarget));
                 }
             }
@@ -3128,9 +3226,134 @@ impl GameState {
                 } else {
                     vec![]
                 };
+                // Keep `reward_pools.is_none()` fallback for live/un-determinized Neow
+                // CHOOSE_A_CARD transitions (`apply_card_reward::neow_choose_card_opens_card_reward`).
+                if !cards.is_empty() || self.reward_pools.is_none() {
+                    self.apply_egg_previews(&mut cards);
+                    self.push_screen(Screen::CardReward { cards, skippable: true });
+                    return EffectResult::Paused;
+                }
+            }
+            Effect::ChooseRareCardReward => {
+                // BGNeowReward CHOOSE_RARE_CARD: forceRareRewards = true, open 3-card skippable reward.
+                let mut cards = if let Some(pools) = &mut self.reward_pools {
+                    pools.draw_rare_reward(3)
+                } else {
+                    vec![]
+                };
                 if !cards.is_empty() {
                     self.apply_egg_previews(&mut cards);
                     self.push_screen(Screen::CardReward { cards, skippable: true });
+                    return EffectResult::Paused;
+                }
+            }
+            Effect::ChooseColorlessCardReward => {
+                let mut cards = if let Some(pools) = &mut self.reward_pools {
+                    (0..3).filter_map(|_| {
+                        let id = pools.colorless_deck.draw()?;
+                        Some(Card { id: id.clone(), name: id, cost: 0, card_type: "UNKNOWN".to_string(), upgraded: false })
+                    }).collect()
+                } else {
+                    vec![]
+                };
+                if !cards.is_empty() {
+                    self.apply_egg_previews(&mut cards);
+                    self.push_screen(Screen::CardReward { cards, skippable: true });
+                    return EffectResult::Paused;
+                }
+            }
+            Effect::OpenNeowCardRewards { count, colorless } => {
+                // BGNeowReward CHOOSE_TWO_CARDS / CHOOSE_TWO_COLORLESS_CARDS / CARD_GOLD_COMBO:
+                // sets `event.noCardsInRewards = true` so combatRewardScreen.open() does not add an
+                // extra pack, then opens CombatRewards with `count` 3-card packs.
+                let mut rewards = Vec::new();
+                for _ in 0..*count {
+                    let mut cards = if let Some(pools) = &mut self.reward_pools {
+                        if *colorless {
+                            (0..3).filter_map(|_| {
+                                let id = pools.colorless_deck.draw()?;
+                                Some(Card { id: id.clone(), name: id, cost: 0, card_type: "UNKNOWN".to_string(), upgraded: false })
+                            }).collect()
+                        } else {
+                            pools.draw_card_reward(3)
+                        }
+                    } else {
+                        vec![]
+                    };
+                    if !cards.is_empty() {
+                        self.apply_egg_previews(&mut cards);
+                        rewards.push(crate::screen::Reward::card(cards));
+                    }
+                }
+                if !rewards.is_empty() {
+                    self.push_screen(Screen::CombatRewards {
+                        rewards,
+                        from_elite: false,
+                        curse_on_close: false,
+                    });
+                    return EffectResult::Paused;
+                }
+            }
+            Effect::GainRandomCards(count) => {
+                // BGNeowReward GET_TWO_RANDOM_CARDS: draw from reward deck and remove each drawn card.
+                let mut drawn = Vec::new();
+                if let Some(pools) = &mut self.reward_pools {
+                    for _ in 0..*count {
+                        if let Some(card) = pools.draw_card_reward(1).pop() {
+                            pools.card_deck.remove(&card.id);
+                            pools.rare_deck.remove(&card.id);
+                            drawn.push(card);
+                        }
+                    }
+                }
+                for card in drawn.into_iter().rev() {
+                    self.effect_queue.push_front((Effect::AddCardToDeck(card), ResolvedTarget::NoTarget));
+                }
+            }
+            Effect::GainRandomColorlessCards(count) => {
+                // BGNeowReward GET_TWO_RANDOM_COLORLESS_CARDS: draw from colorless deck and remove each.
+                let mut drawn = Vec::new();
+                if let Some(pools) = &mut self.reward_pools {
+                    for _ in 0..*count {
+                        if let Some(id) = pools.colorless_deck.draw() {
+                            pools.colorless_deck.remove(&id);
+                            drawn.push(Card { id: id.clone(), name: id, cost: 0, card_type: "UNKNOWN".to_string(), upgraded: false });
+                        }
+                    }
+                }
+                for card in drawn.into_iter().rev() {
+                    self.effect_queue.push_front((Effect::AddCardToDeck(card), ResolvedTarget::NoTarget));
+                }
+            }
+            Effect::GainRandomRareCard => {
+                // BGNeowReward RANDOM_RARE_CARD: draw from rare deck and remove from rare deck.
+                let drawn = self.reward_pools.as_mut().and_then(|pools| {
+                    let id = pools.rare_deck.draw()?;
+                    pools.rare_deck.remove(&id);
+                    Some(Card { id: id.clone(), name: id, cost: 0, card_type: "UNKNOWN".to_string(), upgraded: false })
+                });
+                if let Some(card) = drawn {
+                    self.effect_queue.push_front((Effect::AddCardToDeck(card), ResolvedTarget::NoTarget));
+                }
+            }
+            Effect::OpenThreePotionsReward => {
+                // BGNeowReward THREE_POTIONS: adds 3 potions, calls combatRewardScreen.open()
+                // (which draws and then discards a default 3-card reward pack, advancing card_deck by 3).
+                let rewards: Vec<crate::screen::Reward> = if let Some(pools) = &mut self.reward_pools {
+                    let _ = pools.draw_card_reward(3);
+                    (0..3).filter_map(|_| {
+                        let id = pools.potion_deck.draw()?;
+                        Some(crate::screen::Reward::potion(Potion { id: id.clone(), name: id }))
+                    }).collect()
+                } else {
+                    vec![]
+                };
+                if !rewards.is_empty() {
+                    self.push_screen(Screen::CombatRewards {
+                        rewards,
+                        from_elite: false,
+                        curse_on_close: false,
+                    });
                     return EffectResult::Paused;
                 }
             }
@@ -4033,33 +4256,48 @@ impl GameState {
                 if !consumed {
                     return EffectResult::Continue;
                 }
-                let effects: &[Effect] = match relic_id.as_str() {
-                    "BGAkabeko" => &[Effect::ApplyAkabeko],
-                    "BGBlue Candle" => &[Effect::SelectFromHand {
+                let mut to_front: Vec<Effect> = match relic_id.as_str() {
+                    "BGAkabeko" => vec![Effect::ApplyAkabeko],
+                    "BGBlue Candle" => vec![Effect::SelectFromHand {
                         min: 1,
                         max: 2,
                         action: HandSelectAction::Exhaust,
                     }],
-                    "BGCalipers" => &[Effect::ApplyPower {
+                    "BGCalipers" => vec![Effect::ApplyPower {
                         target: EffectTarget::Player,
                         power_id: "Blur",
                         amount: 1,
                     }],
-                    "BGCentennialPuzzle" => &[Effect::Draw(3)],
-                    "BGDead Branch" => &[Effect::DrawPerExhausted],
-                    "BGHolyWater" => &[Effect::GainEnergy(1)],
-                    "BGMummified Hand" => &[Effect::GainEnergy(2)],
-                    "BGNinjaScroll" => &[Effect::ShivTargetSelect, Effect::ShivTargetSelect],
-                    "BGRunic Pyramid" => &[Effect::ApplyPower {
+                    "BGCentennialPuzzle" => vec![Effect::Draw(3)],
+                    "BGDead Branch" => vec![Effect::DrawPerExhausted],
+                    "BGGoldenEye" => vec![Effect::Scry(3)],
+                    "BGHolyWater" => vec![Effect::GainEnergy(1)],
+                    "BGMummified Hand" => vec![Effect::GainEnergy(2)],
+                    "BGNinjaScroll" => vec![Effect::ShivTargetSelect, Effect::ShivTargetSelect],
+                    "BGRunic Pyramid" => vec![Effect::ApplyPower {
                         target: EffectTarget::Player,
                         power_id: "BGOneTurnRetain Cards",
                         amount: 1,
                     }],
-                    "BGSelf Forming Clay" => &[Effect::Block(3)],
-                    _ => &[],
+                    "BGSelf Forming Clay" => vec![Effect::Block(3)],
+                    "BGTheCourier" => {
+                        // BGTheCourier.onRightClick: force-locks the combat die roll FIRST
+                        // before opening Courier's Potion-vs-Relic choice.
+                        let mut v = Vec::new();
+                        if let Some(Screen::Combat { die_locked, die_roll, .. }) = self.active_combat() {
+                            if !*die_locked {
+                                if let Some(roll) = *die_roll {
+                                    v.push(Effect::LockInDieRoll { roll, forced: true });
+                                }
+                            }
+                        }
+                        v.push(Effect::OpenCourierChoice);
+                        v
+                    }
+                    _ => vec![],
                 };
-                for eff in effects.iter().rev() {
-                    self.effect_queue.push_front((eff.clone(), ResolvedTarget::NoTarget));
+                for eff in to_front.drain(..).rev() {
+                    self.effect_queue.push_front((eff, ResolvedTarget::NoTarget));
                 }
             }
             Effect::ApplyAkabeko => {
@@ -4113,13 +4351,25 @@ impl GameState {
                 self.queue_monster_turns();
             }
             Effect::StartPlayerTurn => {
-                if let Some(Screen::Combat { turn, took_damage_this_turn, .. }) = find_combat_in(&mut self.screen) {
+                let mut lantern_triggers: usize = 0;
+                if let Some(Screen::Combat { turn, took_damage_this_turn, relic_states, .. }) = find_combat_in(&mut self.screen) {
                     *took_damage_this_turn = false;
                     *turn += 1;
+                    // BGLantern bought mid-combat starts with firstTurn = true and triggers +1 Energy
+                    // on the next atTurnStart().
+                    for (r, rs) in self.relics.iter().zip(relic_states.iter_mut()) {
+                        if r.id == "BGLantern" && rs.lantern_ready {
+                            rs.lantern_ready = false;
+                            lantern_triggers += 1;
+                        }
+                    }
                 }
 
                 push_before_turn_barrier(&mut self.effect_queue, (Effect::DecayPlayerBlock, ResolvedTarget::NoTarget));
                 push_before_turn_barrier(&mut self.effect_queue, (Effect::RechargeEnergy, ResolvedTarget::NoTarget));
+                for _ in 0..lantern_triggers {
+                    push_before_turn_barrier(&mut self.effect_queue, (Effect::GainEnergy(1), ResolvedTarget::NoTarget));
+                }
 
                 if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
                     let triggered = power_db::collect_all_triggered_effects(
@@ -4312,6 +4562,129 @@ impl GameState {
         }
     }
 
+    /// Resolve an event die roll matching the mod:
+    /// - `auto_apply_relics == true` (`BGLab.buttonEffect`, `BGAccursedBlacksmith.getReward`):
+    ///   `BGTheAbacus` (3 -> win), `BGToolbox` (1 -> win), and `BGGambling Chip` (reroll on
+    ///   loss, then Abacus/Toolbox) apply automatically; on a remaining loss, `BGGamblersBrew`
+    ///   is offered to force a win.
+    /// - `auto_apply_relics == false` (`BGGremlinWheelGame.preApplyResult`, etc.):
+    ///   offers Gambling Chip reroll (once), Keep roll, Abacus (+1), Toolbox (-1), and
+    ///   Gambler's Brew (consume potion to choose any outcome).
+    /// Returns `true` if a `ChoiceSelect` screen was pushed (caller should pause).
+    fn execute_event_die_roll(
+        &mut self,
+        seed: u64,
+        outcomes: &'static [crate::effects::DieOutcome],
+        auto_apply_relics: bool,
+        can_reroll: bool,
+    ) -> bool {
+        let mut rng = crate::rng::Rng::from_seed(seed);
+        let roll = rng.roll_die(6);
+        let has_abacus = self.has_relic("BGTheAbacus");
+        let has_toolbox = self.has_relic("BGToolbox");
+        let has_chip = can_reroll && self.has_relic("BGGambling Chip");
+        let brew_slot = self.potions.iter().position(|p| {
+            p.as_ref().is_some_and(|p| p.id == "BoardGame:BGGamblersBrew")
+        });
+
+        // Auto-apply events (BGLab / BGAccursedBlacksmith): relics apply automatically!
+        if auto_apply_relics && outcomes.len() == 2 {
+            let eval_win = |r: u8| -> bool {
+                r >= 4 || (r == 3 && has_abacus) || (r == 1 && has_toolbox)
+            };
+            let mut win = eval_win(roll);
+            if !win && has_chip {
+                let reroll = rng.roll_die(6);
+                win = eval_win(reroll);
+            }
+            if win {
+                for effect in outcomes[1].effects {
+                    self.effect_queue.push_back((effect.clone(), ResolvedTarget::NoTarget));
+                }
+                return false;
+            }
+            if let Some(slot) = brew_slot {
+                let mut force_win = vec![Effect::ConsumePotionSlot(slot as u8)];
+                force_win.extend(outcomes[1].effects.iter().cloned());
+                let choices = vec![
+                    ("Accept loss".to_string(), outcomes[0].effects.to_vec()),
+                    ("Use Gambler's Brew (force win)".to_string(), force_win),
+                ];
+                self.push_screen(Screen::ChoiceSelect { choices, target_index: None });
+                return true;
+            }
+            for effect in outcomes[0].effects {
+                self.effect_queue.push_back((effect.clone(), ResolvedTarget::NoTarget));
+            }
+            return false;
+        }
+
+        // Multi-outcome event (BGGremlinWheelGame.preApplyResult).
+        let find_outcome = |r: u8| -> Option<usize> {
+            outcomes.iter().position(|o| r >= o.min && r <= o.max)
+        };
+        if !has_abacus && !has_toolbox && !has_chip && brew_slot.is_none() {
+            if let Some(idx) = find_outcome(roll) {
+                for effect in outcomes[idx].effects {
+                    self.effect_queue.push_back((effect.clone(), ResolvedTarget::NoTarget));
+                }
+            }
+            return false;
+        }
+
+        let mut seen_outcomes: Vec<usize> = Vec::new();
+        let mut choices: Vec<(String, Vec<Effect>)> = Vec::new();
+        if has_chip {
+            choices.push((
+                "Reroll (Gambling Chip)".to_string(),
+                vec![Effect::EventDieRollReroll { seed: seed.wrapping_add(1), outcomes }],
+            ));
+        }
+        if let Some(idx) = find_outcome(roll) {
+            seen_outcomes.push(idx);
+            choices.push((format!("Keep roll {}", roll), outcomes[idx].effects.to_vec()));
+        }
+        if has_abacus {
+            let abacus_roll = (roll % 6) + 1;
+            if let Some(idx) = find_outcome(abacus_roll) {
+                if !seen_outcomes.contains(&idx) {
+                    seen_outcomes.push(idx);
+                    choices.push((format!("Abacus -> {}", abacus_roll), outcomes[idx].effects.to_vec()));
+                }
+            }
+        }
+        if has_toolbox {
+            let toolbox_roll = if roll == 1 { 6 } else { roll - 1 };
+            if let Some(idx) = find_outcome(toolbox_roll) {
+                if !seen_outcomes.contains(&idx) {
+                    seen_outcomes.push(idx);
+                    choices.push((format!("Toolbox -> {}", toolbox_roll), outcomes[idx].effects.to_vec()));
+                }
+            }
+        }
+        if let Some(slot) = brew_slot {
+            choices.push((
+                "Use Gambler's Brew".to_string(),
+                vec![
+                    Effect::ConsumePotionSlot(slot as u8),
+                    Effect::EventDieRollGamblersBrew { outcomes },
+                ],
+            ));
+        }
+
+        if choices.len() <= 1 {
+            if let Some((_, effs)) = choices.into_iter().next() {
+                for effect in effs {
+                    self.effect_queue.push_back((effect, ResolvedTarget::NoTarget));
+                }
+            }
+            false
+        } else {
+            self.push_screen(Screen::ChoiceSelect { choices, target_index: None });
+            true
+        }
+    }
+
     /// True if the combat clickable relic at `relic_idx` has remaining uses and
     /// clicking it would change game state (no no-op clicks).
     fn is_combat_clickable_usable(&self, relic_idx: usize, relic_id: &str) -> bool {
@@ -4347,6 +4720,7 @@ impl GameState {
             "BGCalipers" => !has_power("Barricade") && !has_power("Blur"),
             "BGCentennialPuzzle" => rs.lost_hp_seen && can_draw,
             "BGDead Branch" => !exhaust_pile.is_empty() && can_draw,
+            "BGGoldenEye" => !draw_pile.is_empty(),
             "BGHolyWater" => *player_energy < MAX_ENERGY,
             "BGMummified Hand" => rs.played_power_this_turn && *player_energy < MAX_ENERGY,
             "BGNinjaScroll" => monsters.iter().any(|m| m.state == MonsterState::Alive),
@@ -4355,6 +4729,9 @@ impl GameState {
                     && (!hand.is_empty() || !draw_pile.is_empty() || !discard_pile.is_empty())
             }
             "BGSelf Forming Clay" => rs.lost_hp_seen && *player_block < MAX_BLOCK,
+            // BGTheCourier.onRightClick only checks !usedThisTurn && isPlayerTurn;
+            // clicking force-locks the die and cycles the chosen deck even at 0 gold.
+            "BGTheCourier" => true,
             _ => false,
         }
     }
@@ -4494,13 +4871,25 @@ impl GameState {
     }
 
     fn finish_combat(&mut self) {
-        // Pop any sub-screens (AutoPlaySelect, TargetSelect, etc.) on top of combat
+        // Pop any sub-screens (AutoPlaySelect, TargetSelect, pending Courier potion
+        // CombatRewards, etc.) on top of combat. EntropicBrewPotionButton survives combat
+        // victory (only cleared on nextRoomTransition or non-potion die lock-in), so carry
+        // any pending Courier potion rewards into the post-combat CombatRewards screen.
+        let mut carried_potions: Vec<crate::screen::Reward> = Vec::new();
         while !self.screen.is_empty() && !matches!(self.current_screen(), Screen::Combat { .. }) {
+            if let Screen::CombatRewards { rewards, .. } = self.current_screen() {
+                for r in rewards {
+                    if r.reward_type == "POTION" && r.potion.is_some() {
+                        carried_potions.push(r.clone());
+                    }
+                }
+            }
             self.pop_screen();
         }
         if let Screen::Combat { encounter, .. } = self.current_screen() {
             let encounter = encounter.clone();
-            let rewards = self.generate_combat_rewards(&encounter);
+            let mut rewards = self.generate_combat_rewards(&encounter);
+            rewards.extend(carried_potions);
             self.pop_screen();
             // If there's no map underneath (combat-only), victory
             if matches!(self.current_screen(), Screen::Complete) {
@@ -4633,9 +5022,10 @@ impl GameState {
         cards
     }
 
-    /// Build a Shop screen. When `in_shop_room` is true (ShopRoom), drawing `BGOld Coin`
-    /// discards it and flags `true` so the caller grants `BGDiscardedOld Coin`
-    /// (AbstractBGRelic.AbstractDungeonReturnRelicPatch4).
+    /// Build a Shop screen matching `BGMerchant.MerchantConstructorPatch`, `BGShopScreen`,
+    /// `AbstractBGCard.AbstractCardGetPricePatch`, and vanilla `ShopScreen.initRelics`/`initPotions`.
+    /// When `in_shop_room` is true (ShopRoom), drawing `BGOld Coin` cycles it back into `relic_deck`,
+    /// flags `true` so the caller grants `BGDiscardedOld Coin`, and draws a replacement relic.
     fn generate_shop(&mut self, in_shop_room: bool) -> (Screen, bool) {
         use crate::screen::{ShopCard, ShopRelic, ShopPotion};
         let mut cards = Vec::new();
@@ -4643,14 +5033,30 @@ impl GameState {
         let mut potions = Vec::new();
         let mut discarded_old_coin = false;
 
+        let jitter_price = |base: u16, rng: &mut crate::rng::Rng| -> u16 {
+            // Vanilla ShopScreen.initRelics/initPotions: MathUtils.round(price * merchantRng.random(0.95F, 1.05F))
+            let u = (rng.next_u64() as f64) / ((u64::MAX as f64) + 1.0);
+            let mult = 0.95 + 0.10 * u;
+            ((base as f64) * mult + 0.5).floor() as u16
+        };
+
         if let Some(pools) = &mut self.reward_pools {
-            // 5 cards for sale
-            let shop_cards = pools.draw_card_reward(5);
-            for (card, price) in shop_cards.into_iter().zip([2, 2, 3, 3, 3]) {
+            // BGMerchant.MerchantConstructorPatch: 3 colored cards from reward deck (Golden Ticket -> rare).
+            // The 3 colorless card slots are omitted while BGColorless cards are unimplemented (see CLAUDE.md).
+            let shop_cards = pools.draw_card_reward(3);
+            for card in shop_cards {
+                // AbstractBGCard.AbstractCardGetPricePatch: Common=2, Uncommon=3, Rare=6, else=9999.
+                let price = card_db::lookup(&card.id).map_or(9999, |info| match info.rarity {
+                    card_db::CardRarity::Common => 2,
+                    card_db::CardRarity::Uncommon => 3,
+                    card_db::CardRarity::Rare => 6,
+                    card_db::CardRarity::Basic => 9999,
+                });
                 cards.push(ShopCard { card, price: Some(price) });
             }
-            // 3 relics
-            for price in [7, 7, 8] {
+            // 3 relics: mod getPrice() with vanilla 0.95-1.05 jitter, then first relic -1
+            // (BGShopScreen.ShopScreenInitRelicsPatch).
+            for _ in 0..3 {
                 let drawn = if in_shop_room {
                     let (id, discarded) = pools.draw_shop_room_relic();
                     if discarded {
@@ -4661,12 +5067,19 @@ impl GameState {
                     pools.draw_relic()
                 };
                 if let Some(id) = drawn {
+                    let base = crate::relic_db::price_of(&id);
+                    let price = jitter_price(base, &mut self.misc_rng);
                     relics.push(ShopRelic { id: id.clone(), name: id, price: Some(price) });
                 }
             }
-            // 3 potions
-            for price in [2, 2, 3] {
+            if let Some(first) = relics.first_mut() {
+                first.price = first.price.map(|p| p.saturating_sub(1));
+            }
+            // 3 potions: mod getPrice() with vanilla 0.95-1.05 jitter.
+            for _ in 0..3 {
                 if let Some(id) = pools.potion_deck.draw() {
+                    let base = crate::potion_db::price_of(&id);
+                    let price = jitter_price(base, &mut self.misc_rng);
                     potions.push(ShopPotion { id: id.clone(), name: id, price: Some(price) });
                 }
             }
@@ -4678,7 +5091,8 @@ impl GameState {
             }
         }
 
-        (Screen::Shop { cards, relics, potions, purge_cost: Some(3) }, discarded_old_coin)
+        let purge_cost = if self.ascension < 8 { 3 } else { 4 };
+        (Screen::Shop { cards, relics, potions, purge_cost: Some(purge_cost) }, discarded_old_coin)
     }
 
     fn generate_boss_relic_screen(&mut self) -> Screen {
@@ -4712,13 +5126,17 @@ impl GameState {
     fn purgeable_cards(&self) -> Vec<Card> {
         self.deck
             .iter()
-            .filter(|c| c.card_type != "CURSE" || c.id != "AscendersBane")
+            .filter(|c| !matches!(c.id.as_str(), "AscendersBane" | "BGAscendersBane"))
             .cloned()
             .collect()
     }
 
     fn transformable_cards(&self) -> Vec<Card> {
+        // TransformPatch.getTransformableCards: excludes non-purgeable cards and all Curses.
         self.purgeable_cards()
+            .into_iter()
+            .filter(|c| card_type_of(c) != Some(card_db::CardType::Curse))
+            .collect()
     }
 
     fn upgradeable_cards(&self) -> Vec<Card> {
@@ -4744,6 +5162,7 @@ impl GameState {
                 | Screen::Treasure
                 | Screen::ShopRoom
                 | Screen::Event { .. }
+                | Screen::Neow { .. }
                 | Screen::Complete
         );
         if !screen_ok {
@@ -4771,7 +5190,10 @@ impl GameState {
                 map_actions(&choices)
             }
             Screen::CardReward { cards, skippable } => card_reward_actions(cards, *skippable),
-            Screen::CombatRewards { rewards, .. } => combat_reward_actions(rewards),
+            Screen::CombatRewards { rewards, .. } => {
+                let can_claim_potion = self.has_relic("BGSozu") || self.potions.iter().any(|p| p.is_none());
+                combat_reward_actions(rewards, can_claim_potion)
+            }
             Screen::Grid { cards, skippable, remaining, .. } => grid_actions(cards, *skippable, *remaining),
             Screen::Rest { options } => {
                 let no_rest = self.has_relic("BGCoffee Dripper");
@@ -4799,6 +5221,13 @@ impl GameState {
                 cards.iter().enumerate().map(|(i, (_, card))| {
                     Action::PickExhaust { card: card.clone(), choice_index: i as u8 }
                 }).collect()
+            }
+            Screen::ScrySelect { cards, .. } => {
+                let mut acts: Vec<Action> = cards.iter().map(|(orig_idx, card)| {
+                    Action::PickGridCard { card: card.clone(), choice_index: *orig_idx }
+                }).collect();
+                acts.push(Action::Proceed);
+                acts
             }
             Screen::TargetSelect { reason, .. } => {
                 // Generate one PickTarget per live monster
@@ -4837,6 +5266,18 @@ impl GameState {
             Screen::Treasure => vec![Action::OpenChest { choice_index: 0 }],
             _ => vec![],
         };
+
+        // Mid-combat pending Courier potion (EntropicBrewPotionButton): allow using an
+        // existing combat potion to open a slot before claiming the bought potion.
+        if matches!(self.current_screen(), Screen::CombatRewards { .. }) && self.active_combat().is_some() {
+            for (i, potion) in self.potions.iter().enumerate() {
+                if let Some(p) = potion {
+                    if crate::potion_db::lookup(&p.id).is_some() {
+                        actions.push(Action::UsePotion { slot: i as u8, label: p.name.clone() });
+                    }
+                }
+            }
+        }
 
         // Potion use + die modifier / wildcard relic actions available during combat
         if let Screen::Combat {
@@ -4994,7 +5435,14 @@ impl GameState {
                 }
                 Action::PickDiscard { card, .. } => (2, card.clone(), None, None),
                 Action::PickExhaust { card, .. } => (3, card.clone(), None, None),
-                Action::PickGridCard { card, .. } => (4, card.clone(), None, None),
+                Action::PickGridCard { card, choice_index } => {
+                    // On ScrySelect, each index is a distinct draw-pile position (order matters).
+                    if matches!(self.current_screen(), Screen::ScrySelect { .. }) {
+                        return true;
+                    }
+                    let _ = choice_index;
+                    (4, card.clone(), None, None)
+                }
                 Action::PickAutoPlay { card, .. } => (5, card.clone(), None, None),
                 Action::TakeCard { card, .. } => (6, card.clone(), None, None),
                 _ => return true,
@@ -5075,9 +5523,13 @@ fn card_reward_actions(cards: &[Card], skippable: bool) -> Vec<Action> {
     actions
 }
 
-fn combat_reward_actions(rewards: &[crate::screen::Reward]) -> Vec<Action> {
+fn combat_reward_actions(rewards: &[crate::screen::Reward], can_claim_potion: bool) -> Vec<Action> {
     let mut actions = Vec::new();
     for (i, reward) in rewards.iter().enumerate() {
+        if reward.reward_type == "POTION" && !can_claim_potion {
+            // Full potion slots without BGSozu: claiming does nothing (player can DiscardPotion first).
+            continue;
+        }
         if reward.cards.is_empty() {
             // Gold/potion/relic, or a card reward whose offer is unknown (states
             // translated from the live game): open it the usual way.
@@ -5713,5 +6165,94 @@ fn exhaust_card(
 
 fn find_combat_in(screen: &mut Vec<Screen>) -> Option<&mut Screen> {
     screen.iter_mut().rev().find(|s| matches!(s, Screen::Combat { .. }))
+}
+
+/// All 20 Board Game Neow Blessing cards (`BGNeowEvent.blessing()`).
+/// Each entry has 3 space-separated 2-char option codes `<drawback><reward>`.
+pub const NEOW_CARDS: &[&str] = &[
+    "-= -t DX", // colorless
+    "-u -r DX",
+    "-u -? CX",
+    "-= -r D!", // colorless
+    "-u -P C!",
+    "-5 -? G!",
+    "-= -? G%", // colorless
+    "-u -5 C%",
+    "-P -c G%",
+    "-r -t D%",
+    "-= -u GR", // colorless
+    "-t -5 GR",
+    "-? -c DR",
+    "-? -t CU",
+    "-r -5 GU",
+    "-u -P DU",
+    "-= -P CT", // colorless
+    "-r -t 3T",
+    "-t -5 C)", // colorless
+    "-r -P CW",
+];
+
+fn neow_option_from_code(code: &str) -> EventOption {
+    let mut chars = code.chars();
+    let db_char = chars.next().unwrap_or('-');
+    let rt_char = chars.next().unwrap_or('5');
+
+    let (drawback, db_label) = match db_char {
+        '-' => ("NONE", ""),
+        'D' => ("LOSE_HP", "Take 2 damage "),
+        '3' => ("LOSE_3_HP", "Take 3 damage "),
+        'G' => ("LOSE_GOLD", "Lose 3 Gold "),
+        'C' => ("CURSE", "Obtain a Curse "),
+        _ => ("NONE", ""),
+    };
+
+    let (reward_type, rt_label) = match rt_char {
+        '4' => ("FOUR_GOLD", "Obtain 4 Gold"),
+        '5' => ("FIVE_GOLD", "Obtain 5 Gold"),
+        '8' => ("EIGHT_GOLD", "Gain 8 Gold"),
+        'X' => ("TEN_GOLD", "Gain 10 Gold"),
+        'r' => ("REMOVE_CARD", "Remove a Card from your deck"),
+        'R' => ("REMOVE_TWO", "Remove 2 Cards"),
+        't' => ("TRANSFORM_CARD", "Transform a Card"),
+        'T' => ("TRANSFORM_TWO_CARDS", "Transform 2 Cards"),
+        'u' => ("UPGRADE_CARD", "Upgrade a Card"),
+        'U' => ("UPGRADE_TWO_RANDOM", "Upgrade 2 random Cards"),
+        'c' => ("CHOOSE_A_CARD", "Choose a Card to obtain"),
+        'C' => ("GET_TWO_RANDOM_CARDS", "Obtain 2 random Cards"),
+        'P' => ("THREE_POTIONS", "Obtain 3 random Potions"),
+        '?' => ("RANDOM_RARE_CARD", "Obtain a random rare Card"),
+        '!' => ("CHOOSE_RARE_CARD", "Choose a rare Card to obtain"),
+        '%' => ("RELIC", "Obtain a random Relic"),
+        '=' => ("CHOOSE_COLORLESS_CARD", "Choose a colorless Card to obtain"),
+        '+' => ("GET_TWO_RANDOM_COLORLESS_CARDS", "Obtain 2 random colorless Cards"),
+        'V' => ("CHOOSE_TWO_CARDS", "Choose 2 Cards to obtain"),
+        'W' => ("CARD_GOLD_COMBO", "Choose a Card to obtain. Obtain 5 Gold"),
+        ')' => ("CHOOSE_TWO_COLORLESS_CARDS", "Choose 2 colorless Cards to obtain"),
+        _ => ("FIVE_GOLD", "Obtain 5 Gold"),
+    };
+
+    EventOption {
+        label: format!("{}{}", db_label, rt_label),
+        disabled: false,
+        reward_type: Some(reward_type.to_string()),
+        drawback: Some(drawback.to_string()),
+    }
+}
+
+/// Draw a random Board Game Neow Blessing card (`BGNeowEvent.blessing()`).
+/// Note: colorless cards (`BGColorless`) are not implemented in `card_db` yet,
+/// so the 6 colorless-unlock Neow cards (`=` / `)`) are omitted until colorless cards land.
+fn generate_neow_screen(rng: &mut crate::rng::Rng) -> Screen {
+    let eligible: Vec<&str> = NEOW_CARDS
+        .iter()
+        .copied()
+        .filter(|card| !card.contains('=') && !card.contains(')') && !card.contains('+'))
+        .collect();
+    let idx = rng.gen_range(eligible.len() as u64) as usize;
+    let options = eligible[idx]
+        .split_whitespace()
+        .map(neow_option_from_code)
+        .collect();
+    Screen::Neow { options }
 }
 

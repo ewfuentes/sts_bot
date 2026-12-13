@@ -525,6 +525,9 @@ static RELICS: &[RelicInfo] = &[
     },
     passive_relic("BGWar Paint", &[]),
     passive_relic("BGWhetstone", &[]),
+    // ── Scry & Courier (Batch 6) ──
+    RelicInfo { id: "BGGoldenEye", triggers: &[], initial_counter: None, on_equip: &[], combat_uses: 1, die_ability: None },
+    RelicInfo { id: "BGTheCourier", triggers: &[], initial_counter: None, on_equip: &[], combat_uses: 1, die_ability: None },
 ];
 
 /// Collect triggered effects from all relics the player owns.
@@ -557,7 +560,7 @@ pub fn combat_initial_uses(id: &str) -> u8 {
 }
 
 /// True if this relic is a combat-scoped clickable relic activated via `Action::UseRelic`
-/// (Batch 4; does not force-lock the combat die roll).
+/// (Batch 4 + Batch 6: BGGoldenEye, BGTheCourier).
 pub fn is_combat_clickable(id: &str) -> bool {
     matches!(
         id,
@@ -566,12 +569,74 @@ pub fn is_combat_clickable(id: &str) -> bool {
             | "BGCalipers"
             | "BGCentennialPuzzle"
             | "BGDead Branch"
+            | "BGGoldenEye"
             | "BGHolyWater"
             | "BGMummified Hand"
             | "BGNinjaScroll"
             | "BGRunic Pyramid"
             | "BGSelf Forming Clay"
+            | "BGTheCourier"
     )
+}
+
+/// Board Game mod shop/Courier gold price (`getPrice()` in `BoardGame/relics/*.java`).
+pub fn price_of(id: &str) -> u16 {
+    match id {
+        "BGGolden Idol" => 4,
+        "BGOmamori" | "BGOrichalcum" | "BGTheBoot" => 5,
+        "BGAkabeko"
+        | "BGAnchor"
+        | "BGBlood Vial"
+        | "BGCalipers"
+        | "BGGambling Chip"
+        | "BGHappy Flower"
+        | "BGHornCleat"
+        | "BGInkBottle"
+        | "BGLantern"
+        | "BGMercury Hourglass"
+        | "BGMutagenicStrength"
+        | "BGNinjaScroll"
+        | "BGRegal Pillow"
+        | "BGRunic Pyramid"
+        | "BGSsserpentHead"
+        | "BGTheAbacus"
+        | "BGTheCourier" => 6,
+        "BGBag of Preparation"
+        | "BGBlue Candle"
+        | "BGCharonsAshes"
+        | "BGDollysMirror"
+        | "BGDu-Vu Doll"
+        | "BGGoldenEye"
+        | "BGIce Cream"
+        | "BGNilry's Codex"
+        | "BGOddly Smooth Stone"
+        | "BGRedMask"
+        | "BGStoneCalendar"
+        | "BGToolbox"
+        | "BGVajra"
+        | "BGWhetstone"
+        | "BGWingedGreaves" => 7,
+        "BGCaptainsWheel"
+        | "BGCentennialPuzzle"
+        | "BGDuality"
+        | "BGGremlin Horn"
+        | "BGMeat on the Bone"
+        | "BGMolten Egg 2"
+        | "BGPeace Pipe"
+        | "BGPen Nib"
+        | "BGRed Skull"
+        | "BGSelf Forming Clay"
+        | "BGSnecko Eye"
+        | "BGStrikeDummy"
+        | "BGSundial"
+        | "BGToxic Egg 2"
+        | "BGTungstenRod"
+        | "BGWar Paint" => 8,
+        "BGBird Faced Urn" | "BGDead Branch" | "BGNecronomicon" | "BGPocketwatch" => 9,
+        "BGMummified Hand" => 10,
+        "BGIncense Burner" => 11,
+        _ => 7,
+    }
 }
 
 /// True if this relic implements `ClickableRelic` (including `DieControlledRelic`)
