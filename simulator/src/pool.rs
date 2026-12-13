@@ -1,25 +1,29 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// A pool of items (cards, relics, potions, etc.) that can be in one of two states:
 /// - Unordered: known contents, unknown order. Cannot draw yet.
 /// - Ordered: determinized with a concrete order. Can draw from front, items cycle to back.
+///
+/// Backed by `Arc` so cloning `GameState` during MCTS search (where pools are
+/// rarely mutated) is O(1) instead of cloning ~160 Strings per node.
 #[derive(Debug, Clone)]
 pub enum Pool {
     /// Known contents, unknown order.
-    Unordered(Vec<String>),
+    Unordered(Arc<Vec<String>>),
     /// Determinized — concrete order. Draw from front, cycles to back.
-    Ordered(VecDeque<String>),
+    Ordered(Arc<VecDeque<String>>),
 }
 
 impl Pool {
     /// Create an unordered pool from a list of item IDs.
     pub fn unordered(items: Vec<String>) -> Self {
-        Pool::Unordered(items)
+        Pool::Unordered(Arc::new(items))
     }
 
     /// Create an ordered pool from a list of item IDs (already in draw order).
     pub fn ordered(items: Vec<String>) -> Self {
-        Pool::Ordered(VecDeque::from(items))
+        Pool::Ordered(Arc::new(VecDeque::from(items)))
     }
 
     /// Draw the next item from the pool.
@@ -29,6 +33,10 @@ impl Pool {
     pub fn draw(&mut self) -> Option<String> {
         match self {
             Pool::Ordered(deck) => {
+                if deck.is_empty() {
+                    return None;
+                }
+                let deck = Arc::make_mut(deck);
                 let item = deck.pop_front()?;
                 deck.push_back(item.clone());
                 Some(item)
@@ -37,7 +45,7 @@ impl Pool {
                 if items.is_empty() {
                     None
                 } else {
-                    items.pop();
+                    Arc::make_mut(items).pop();
                     Some("UNKNOWN".to_string())
                 }
             }
@@ -50,12 +58,12 @@ impl Pool {
         match self {
             Pool::Unordered(items) => {
                 if let Some(idx) = items.iter().position(|i| i == item_id) {
-                    items.remove(idx);
+                    Arc::make_mut(items).remove(idx);
                 }
             }
             Pool::Ordered(deck) => {
                 if let Some(idx) = deck.iter().position(|i| i == item_id) {
-                    deck.remove(idx);
+                    Arc::make_mut(deck).remove(idx);
                 }
             }
         }
@@ -93,9 +101,9 @@ impl Pool {
     pub fn determinize(&mut self, shuffle_fn: &mut dyn FnMut(&mut Vec<String>)) {
         match self {
             Pool::Unordered(items) => {
-                let mut items = std::mem::take(items);
+                let mut items = Arc::unwrap_or_clone(std::mem::replace(items, Arc::new(Vec::new())));
                 shuffle_fn(&mut items);
-                *self = Pool::Ordered(VecDeque::from(items));
+                *self = Pool::Ordered(Arc::new(VecDeque::from(items)));
             }
             Pool::Ordered(_) => {} // already determinized
         }
@@ -153,5 +161,23 @@ mod tests {
         assert_eq!(pool.draw().as_deref(), Some("c"));
         assert_eq!(pool.draw().as_deref(), Some("b"));
         assert_eq!(pool.draw().as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn cow_clones_stay_independent() {
+        let orig = Pool::ordered(vec!["a".into(), "b".into(), "c".into()]);
+        let mut cloned = orig.clone();
+        assert_eq!(cloned.draw().as_deref(), Some("a"));
+        cloned.remove("b");
+        assert_eq!(orig.contents(), vec!["a", "b", "c"]);
+        assert_eq!(cloned.contents(), vec!["c", "a"]);
+
+        let unord = Pool::unordered(vec!["x".into(), "y".into()]);
+        let mut unord_clone = unord.clone();
+        unord_clone.determinize(&mut |items| items.reverse());
+        assert!(!unord.is_ordered());
+        assert_eq!(unord.contents(), vec!["x", "y"]);
+        assert!(unord_clone.is_ordered());
+        assert_eq!(unord_clone.contents(), vec!["y", "x"]);
     }
 }

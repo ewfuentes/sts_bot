@@ -1,6 +1,7 @@
 """Self-play training loop: MCTS with batched neural network leaf evaluation."""
 
 import argparse
+import math
 import os
 import random
 import time
@@ -142,6 +143,30 @@ def subsample(
     return [s for s, _ in kept], [t for _, t in kept]
 
 
+def stats_at_scale(game_results: list[dict], scale: float) -> tuple[int, int]:
+    """(wins, count) among `game_results` started at `scale` (within f32 tolerance)."""
+    at_scale = [
+        r for r in game_results
+        if math.isclose(r.get("boss_hp_scale", scale), scale, abs_tol=1e-4)
+    ]
+    return sum(1 for r in at_scale if r["victory"]), len(at_scale)
+
+
+def format_epoch_game_stats(
+    n: int, wins: int, boss_hp_scale: float, wins_at_scale: int, n_at_scale: int,
+    timed_out: int, avg_floor: float, floors: list[int],
+) -> str:
+    """Format the per-epoch self-play summary line. When an epoch mixes games
+    from older scales (during continuous-refill transitions), explicitly show
+    the win count at the current `boss_hp_scale`."""
+    scale_note = f" (at scale {boss_hp_scale}: {wins_at_scale}/{n_at_scale})" if n_at_scale < n else ""
+    return (
+        f"  games={n}, wins={wins}/{n}{scale_note}, boss_hp_scale={boss_hp_scale}, "
+        f"timed_out={timed_out}, avg_floor={avg_floor:.1f}, "
+        f"floors={floors}"
+    )
+
+
 class BossCurriculum:
     """Boss-HP multiplier that starts low and steps up toward 1.0 whenever the
     self-play win rate reaches `win_rate_threshold`."""
@@ -157,6 +182,17 @@ class BossCurriculum:
             return False
         self.scale = min(1.0, round(self.scale + self.step, 6))
         return True
+
+    def update_from_results(
+        self, game_results: list[dict], min_games: int = 1,
+    ) -> tuple[bool, int, int]:
+        """Advance `self.scale` using only finished games started at the current
+        scale, once at least `min_games` of them have finished in the epoch.
+        Returns `(advanced, wins_at_scale, games_at_scale)`."""
+        wins, n = stats_at_scale(game_results, self.scale)
+        if n < min_games:
+            return False, wins, n
+        return self.update(wins / n), wins, n
 
 
 @torch.no_grad()
@@ -207,18 +243,74 @@ def metric_counts(targets: list[Target]) -> dict[str, int]:
             "search_value_loss": searched}
 
 
+def train_steps_for_epoch(
+    new_kept_states: int, batch_size: int, train_steps_per_epoch: int,
+    replay_ratio: float | None,
+) -> int:
+    """Gradient steps for one epoch: fixed `train_steps_per_epoch`, or
+    ceil(new_kept_states * replay_ratio / batch_size) when `replay_ratio` is set."""
+    if replay_ratio is None:
+        return train_steps_per_epoch
+    return math.ceil(new_kept_states * replay_ratio / batch_size)
+
+
 def self_play_epoch(
     worker: MctsWorker,
     evaluator: LeafEvaluator,
     num_iterations_per_step: int,
     num_games: int,
+    concurrent_games: int | None = None,
+    max_starts: int | None = None,
 ) -> tuple[list, list, list, list, list]:
-    """Run all games to completion using NN leaf evaluation.
-    Returns (states, actions, game results, search values, root visit counts)."""
+    """Run self-play until `num_games` games finish (or no games remain).
+
+    With `concurrent_games=None` (default), runs the worker's existing games to
+    completion without refilling and returns their data via `get_training_data` /
+    `get_search_values` / `get_policy_targets`.
+
+    With `concurrent_games` set, refills free slots up to `concurrent_games`
+    before each step (capped at `max_starts` new starts if given) until at least
+    `num_games` games have finished, then drains them with `take_finished_games()`
+    while leaving unfinished games in progress.
+
+    Returns (states, actions, game results, search values, root visit counts).
+    """
     step = 0
-    pbar = tqdm.tqdm(total=num_games, desc="Self-play", unit="game")
-    prev_active = num_games
-    while worker.active_game_count() > 0:
+    if concurrent_games is None:
+        pbar = tqdm.tqdm(total=num_games, desc="Self-play", unit="game")
+        prev_active = worker.active_game_count()
+        while worker.active_game_count() > 0:
+            for _ in range(num_iterations_per_step):
+                leaf_states = worker.select_leaves()
+                if leaf_states:
+                    values, priors = evaluator.evaluate(leaf_states)
+                    worker.backprop(values.cpu().tolist(), priors)
+            worker.step_games()
+            step += 1
+            active = worker.active_game_count()
+            finished = prev_active - active
+            if finished > 0:
+                pbar.update(finished)
+                prev_active = active
+            pbar.set_postfix(active=active, step=step)
+        pbar.update(prev_active)  # flush any remaining
+        pbar.close()
+        states, actions, results = worker.get_training_data()
+        return states, actions, results, worker.get_search_values(), worker.get_policy_targets()
+
+    started = 0
+    prev_finished = worker.finished_game_count()
+    pbar = tqdm.tqdm(total=num_games, initial=min(prev_finished, num_games),
+                     desc="Self-play", unit="game")
+    while worker.finished_game_count() < num_games:
+        need = max(0, concurrent_games - worker.active_game_count())
+        if max_starts is not None:
+            need = min(need, max(0, max_starts - started))
+        if need > 0:
+            worker.start_games(need)
+            started += need
+        if worker.active_game_count() == 0:
+            break
         for _ in range(num_iterations_per_step):
             leaf_states = worker.select_leaves()
             if leaf_states:
@@ -226,16 +318,13 @@ def self_play_epoch(
                 worker.backprop(values.cpu().tolist(), priors)
         worker.step_games()
         step += 1
-        active = worker.active_game_count()
-        finished = prev_active - active
-        if finished > 0:
-            pbar.update(finished)
-            prev_active = active
-        pbar.set_postfix(active=active, step=step)
-    pbar.update(prev_active)  # flush any remaining
+        finished = worker.finished_game_count()
+        if finished > prev_finished:
+            pbar.update(min(finished, num_games) - min(prev_finished, num_games))
+            prev_finished = finished
+        pbar.set_postfix(active=worker.active_game_count(), finished=finished, step=step)
     pbar.close()
-    states, actions, results = worker.get_training_data()
-    return states, actions, results, worker.get_search_values(), worker.get_policy_targets()
+    return worker.take_finished_games()
 
 
 def gaussian_nll_loss(mean: torch.Tensor, log_var: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -397,11 +486,21 @@ def combat_losses(
 def main():
     parser = argparse.ArgumentParser(description="StS MCTS Training")
     parser.add_argument("--num-games", type=int, default=32)
+    parser.add_argument("--concurrent-games", type=int, default=None,
+                        help="Concurrent games in continuous-refill mode (default: --num-games, "
+                             "single-batch with no carry-over)")
+    parser.add_argument("--games-per-epoch", type=int, default=None,
+                        help="Finished games per training round in continuous-refill mode "
+                             "(default: --num-games)")
     parser.add_argument("--num-roots", type=int, default=10)
     parser.add_argument("--exploration-constant", type=float, default=1.41)
     parser.add_argument("--iterations-per-step", type=int, default=100)
     parser.add_argument("--num-epochs", type=int, default=100)
     parser.add_argument("--train-steps-per-epoch", type=int, default=100)
+    parser.add_argument("--replay-ratio", type=float, default=None,
+                        help="Training samples per newly kept state: scales train steps per epoch "
+                             "to ceil(new_kept_states * replay_ratio / batch_size) "
+                             "(default: fixed --train-steps-per-epoch)")
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--buffer-capacity", type=int, default=100_000)
@@ -455,6 +554,15 @@ def main():
     parser.add_argument("--curriculum-win-rate", type=float, default=0.3,
                         help="Curriculum: self-play win rate at which the boss HP multiplier rises")
     args = parser.parse_args()
+    refill = args.concurrent_games is not None or args.games_per_epoch is not None
+    concurrent_games = args.num_games if args.concurrent_games is None else args.concurrent_games
+    games_per_epoch = args.num_games if args.games_per_epoch is None else args.games_per_epoch
+    if concurrent_games < 1:
+        parser.error("--concurrent-games / --num-games must be at least 1")
+    if games_per_epoch < 1:
+        parser.error("--games-per-epoch / --num-games must be at least 1")
+    if args.replay_ratio is not None and not (args.replay_ratio > 0.0 and math.isfinite(args.replay_ratio)):
+        parser.error("--replay-ratio must be positive")
     if args.policy_prior is None:
         args.policy_prior = args.policy_head
     if args.policy_prior and not args.policy_head:
@@ -498,34 +606,43 @@ def main():
     print(f"Model: {num_params} parameters, dim={args.model_dim}, "
           f"heads={args.num_heads}, layers={args.num_layers}")
 
-    for epoch in tqdm.tqdm(range(args.num_epochs), desc="Epoch Idx"):
-        t0 = time.time()
-
-        # Self-play phase
-        worker = MctsWorker(
-            num_games=args.num_games,
+    def make_worker(num_games: int, seed: int, boss_hp_scale: float) -> MctsWorker:
+        return MctsWorker(
+            num_games=num_games,
             num_roots=args.num_roots,
             exploration_constant=args.exploration_constant,
-            seed=epoch * 10000,
+            seed=seed,
             combat_only=args.combat_only,
             encounter=args.encounter,
             max_steps=args.max_steps,
             value_head=args.value_head,
             progress_weight=args.progress_weight,
             normalize_q=args.normalize_q,
-            boss_hp_scale=curriculum.scale,
+            boss_hp_scale=boss_hp_scale,
             use_priors=args.policy_prior,
             fpu_reduction=args.fpu_reduction,
             dirichlet_alpha=args.dirichlet_alpha,
             dirichlet_epsilon=args.dirichlet_epsilon,
         )
+
+    # In continuous-refill mode one worker spans all epochs so unfinished games
+    # keep running with updated weights and newly started games fill free slots.
+    worker = make_worker(concurrent_games, seed=0, boss_hp_scale=curriculum.scale) if refill else None
+
+    for epoch in tqdm.tqdm(range(args.num_epochs), desc="Epoch Idx"):
+        t0 = time.time()
+
+        # Self-play phase
+        if not refill:
+            worker = make_worker(args.num_games, seed=epoch * 10000, boss_hp_scale=curriculum.scale)
         boss_hp_scale = curriculum.scale
 
         model.eval()
         # New evaluator each epoch: its post-combat cache is only valid for these weights.
         evaluator = LeafEvaluator(model, args.progress_weight, combine_combat=args.combine_combat_value)
         states, actions, game_results, search_values, policy_targets = self_play_epoch(
-            worker, evaluator, args.iterations_per_step, args.num_games)
+            worker, evaluator, args.iterations_per_step, games_per_epoch,
+            concurrent_games=concurrent_games if refill else None)
 
         # Compute training targets from raw game results
         targets = compute_targets(states, actions, game_results, search_values, policy_targets)
@@ -571,26 +688,40 @@ def main():
             writer.add_scalar("selfplay/timed_out", timed_out, epoch)
             writer.add_histogram("selfplay/floor_distribution", torch.tensor(floors, dtype=torch.float32), epoch)
 
-            writer.add_scalar("curriculum/boss_hp_scale", boss_hp_scale, epoch)
-            if curriculum.update(wins / n):
-                print(f"  curriculum: boss HP scale {boss_hp_scale} -> {curriculum.scale}")
+            min_curriculum_games = max(1, (games_per_epoch + 1) // 2) if refill else 1
+            advanced, wins_at_scale, n_at_scale = curriculum.update_from_results(
+                game_results, min_games=min_curriculum_games)
+            mean_finished_scale = sum(r.get("boss_hp_scale", boss_hp_scale) for r in game_results) / n
 
-            print(f"  games={n}, wins={wins}/{n}, boss_hp_scale={boss_hp_scale}, "
-                  f"timed_out={timed_out}, avg_floor={avg_floor:.1f}, "
-                  f"floors={floors}")
+            writer.add_scalar("curriculum/boss_hp_scale", boss_hp_scale, epoch)
+            writer.add_scalar("curriculum/mean_finished_boss_hp_scale", mean_finished_scale, epoch)
+            writer.add_scalar("curriculum/games_at_scale", n_at_scale, epoch)
+            if n_at_scale > 0:
+                writer.add_scalar("curriculum/win_rate_at_scale", wins_at_scale / n_at_scale, epoch)
+            if advanced:
+                print(f"  curriculum: boss HP scale {boss_hp_scale} -> {curriculum.scale} "
+                      f"(at scale {boss_hp_scale}: {wins_at_scale}/{n_at_scale})")
+                if refill:
+                    worker.set_boss_hp_scale(curriculum.scale)
+
+            print(format_epoch_game_stats(
+                n, wins, boss_hp_scale, wins_at_scale, n_at_scale, timed_out, avg_floor, floors))
 
         selfplay_time = time.time() - t0
 
         # Training phase
-        if len(replay_buffer) < args.batch_size:
+        steps = train_steps_for_epoch(
+            len(train_states), args.batch_size, args.train_steps_per_epoch, args.replay_ratio)
+        if len(replay_buffer) < args.batch_size or steps == 0:
+            reason = "buffer too small" if len(replay_buffer) < args.batch_size else "no new states"
             print(f"Epoch {epoch}: {len(states)} states, buffer={len(replay_buffer)}, "
-                  f"selfplay={selfplay_time:.1f}s (skipping training, buffer too small)")
+                  f"selfplay={selfplay_time:.1f}s (skipping training, {reason})")
             continue
 
         model.train()
         t1 = time.time()
         totals: dict[str, float] = {}
-        for _ in range(args.train_steps_per_epoch):
+        for _ in range(steps):
             batch_states, batch_targets = replay_buffer.sample(args.batch_size)
 
             out = model(batch_states)
@@ -609,7 +740,6 @@ def main():
             for k, v in losses.items():
                 totals[k] = totals.get(k, 0.0) + v.item()
 
-        steps = args.train_steps_per_epoch
         avg_loss = totals["loss"] / steps
         train_time = time.time() - t1
 

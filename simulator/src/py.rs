@@ -144,6 +144,8 @@ struct TerminalResult {
     /// Fraction of enemy HP removed in the fight the game ended in (0 on a win).
     fight_progress: f64,
     timed_out: bool,
+    /// Boss HP multiplier the game ran with (curriculum).
+    boss_hp_scale: f32,
 }
 
 /// One recorded decision. The terminal state has every field but `state` None.
@@ -167,8 +169,18 @@ impl TrajectoryStep {
     }
 }
 
+/// Minimal data kept for a completed game until drained by `take_finished_games`.
+/// Search trees (`roots`) and working `base_state` are dropped as soon as the game ends.
+struct FinishedGame {
+    game_id: u64,
+    result: TerminalResult,
+    trajectory: Vec<TrajectoryStep>,
+}
+
 /// One game session: base state + N root-parallel trees + trajectory recording.
 struct GameSession {
+    /// Monotonic index of the game within the worker (0, 1, 2, ...).
+    game_id: u64,
     base_state: StsState,
     roots: Vec<MctsTree<StsState>>,
     trajectory: Vec<TrajectoryStep>,
@@ -259,38 +271,39 @@ fn sample_gamma(shape: f64, rng: &mut impl rand::Rng) -> f64 {
 /// action, record it, then either finish the game or rebuild its trees.
 /// Returns (action, visits, finished), or None if the game had already finished.
 fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> Option<(Action, u32, bool)> {
-    use std::collections::HashMap;
-
     if session.result.is_some() {
         return None;
     }
 
-    // Aggregate visit counts and total values across all roots
-    let mut aggregated: HashMap<String, (u32, f64, Action)> = HashMap::new();
+    // Aggregate (visits, total_value, expanded) per
+    // legal action, in available_actions() order so ties are reproducible.
+    let legal = session.base_state.inner.available_actions();
+    let mut aggregated = vec![(0u32, 0.0f64, false); legal.len()];
     for tree in &session.roots {
         let root = &tree.nodes[tree.root()];
         for &child in &root.children {
             let node = &tree.nodes[child];
             let Some(action) = &node.action else { continue };
-            let key = format!("{:?}", action);
-            let entry = aggregated.entry(key).or_insert((0, 0.0, action.clone()));
-            entry.0 += node.visits;
-            entry.1 += node.total_value;
+            if let Some(pos) = legal.iter().position(|a| a == action) {
+                let entry = &mut aggregated[pos];
+                entry.0 += node.visits;
+                entry.1 += node.total_value;
+                entry.2 = true;
+            }
         }
     }
 
     // Pick best action by total visits, breaking ties by mean value (with one
     // visit per action, as after `expand_roots`, this is greedy on the leaf values),
-    // then by order in available_actions, so play is reproducible from the seed
-    // (HashMap iteration order isn't).
-    let legal = session.base_state.inner.available_actions();
+    // then by order in available_actions.
     let mean = |v: u32, total: f64| if v > 0 { total / v as f64 } else { f64::NEG_INFINITY };
-    let (visits, total_value, best_action) = legal
+    let (best_idx, (best_visits, total_value, _)) = aggregated
         .iter()
-        .filter_map(|a| aggregated.get(&format!("{:?}", a)))
-        .fold(None, |best: Option<&(u32, f64, Action)>, e| match best {
-            Some(b) if e.0.cmp(&b.0).then(mean(e.0, e.1).total_cmp(&mean(b.0, b.1))).is_le() => Some(b),
-            _ => Some(e),
+        .enumerate()
+        .filter(|(_, e)| e.2)
+        .fold(None, |best: Option<(usize, &(u32, f64, bool))>, (i, e)| match best {
+            Some((_, b)) if e.0.cmp(&b.0).then(mean(e.0, e.1).total_cmp(&mean(b.0, b.1))).is_le() => best,
+            _ => Some((i, e)),
         })
         .unwrap_or_else(|| {
             let screen = session.base_state.inner.current_screen();
@@ -309,16 +322,13 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
                 state_json,
             );
         });
-    let best_action = best_action.clone();
-    let best_visits = *visits;
+    let best_action = legal[best_idx].clone();
+    let best_visits = *best_visits;
     // With no visits (no search ran) there is no value to record.
     let search_value = (best_visits > 0).then(|| total_value / best_visits as f64);
 
     // Root visits in available_actions order: the policy target.
-    let visits: Vec<u32> = legal
-        .iter()
-        .map(|a| aggregated.get(&format!("{:?}", a)).map_or(0, |e| e.0))
-        .collect();
+    let visits: Vec<u32> = aggregated.iter().map(|e| e.0).collect();
     let visits = (visits.iter().sum::<u32>() > 0).then_some(visits);
 
     if let Some(last) = session.trajectory.last_mut() {
@@ -340,6 +350,7 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
             floor: session.base_state.inner.floor,
             fight_progress: if victory { 0.0 } else { loss_fight_progress(&session.base_state.inner) },
             timed_out: false,
+            boss_hp_scale: session.base_state.inner.boss_hp_scale,
         });
         session.trajectory.push(TrajectoryStep::new(session.base_state.inner.clone()));
         true
@@ -356,6 +367,7 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
             floor: session.base_state.inner.floor,
             fight_progress: loss_fight_progress(&session.base_state.inner),
             timed_out: true,
+            boss_hp_scale: session.base_state.inner.boss_hp_scale,
         });
         session.trajectory.push(TrajectoryStep::new(session.base_state.inner.clone()));
         true
@@ -373,25 +385,91 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
     };
 
     if finished {
-        // A finished game is never searched again; free its trees now.
+        // A finished game is never searched again; drop its trees on the worker thread now.
         session.roots = Vec::new();
     }
 
     Some((best_action, best_visits, finished))
 }
 
+/// How fresh games are constructed for `MctsWorker` (`None` for `from_states`).
+#[derive(Clone)]
+struct GameSource {
+    combat_only: bool,
+    encounter: Option<String>,
+    boss_hp_scale: f32,
+}
+
+impl GameSource {
+    fn build_session(
+        &self,
+        game_id: u64,
+        base_seed: u64,
+        num_roots: usize,
+        search: SearchOptions,
+    ) -> GameSession {
+        let seed_i = base_seed.wrapping_add(game_id);
+        let mut inner = if self.combat_only {
+            let enc = self.encounter.as_deref().unwrap_or("BoardGame:Jaw Worm (Easy)");
+            make_combat_state(seed_i, enc)
+        } else {
+            GameState::new_ironclad_game(seed_i)
+        };
+        inner.boss_hp_scale = self.boss_hp_scale;
+        let base_state = StsState::new(inner.clone());
+        let roots = GameSession::build_trees(&base_state, num_roots, seed_i, 0, search);
+        GameSession {
+            game_id,
+            base_state,
+            roots,
+            trajectory: vec![TrajectoryStep::new(inner)],
+            seed: seed_i,
+            turn: 0,
+            result: None,
+            search,
+        }
+    }
+}
+
 #[pyclass]
 struct MctsWorker {
+    /// Games currently in progress, kept in increasing `game_id` order.
     sessions: Vec<GameSession>,
+    /// Games that have finished and not yet been drained by `take_finished_games`,
+    /// kept in increasing `game_id` order (trees and base_state already freed).
+    finished: Vec<FinishedGame>,
     pending_leaves: Vec<PendingLeaf>,
     num_roots: usize,
     exploration_constant: f64,
     max_steps: u64,
     /// How terminal states are scored; matches the model's value head.
     terminal: TerminalValue,
+    search: SearchOptions,
+    base_seed: u64,
+    /// Number of games started so far; the next started game gets `seed = base_seed + next_game_id`.
+    next_game_id: u64,
+    game_source: Option<GameSource>,
 }
 
 impl MctsWorker {
+    fn validate_options(value_head: &str, progress_weight: f64, search: SearchOptions) -> PyResult<TerminalValue> {
+        if !(0.0..=1.0).contains(&search.dirichlet_epsilon) {
+            return Err(PyValueError::new_err(format!(
+                "dirichlet_epsilon must be in [0, 1], got {}", search.dirichlet_epsilon)));
+        }
+        if search.dirichlet_epsilon > 0.0 && !(search.dirichlet_alpha > 0.0 && search.dirichlet_alpha.is_finite()) {
+            return Err(PyValueError::new_err(format!(
+                "dirichlet_alpha must be positive with Dirichlet noise, got {}", search.dirichlet_alpha)));
+        }
+        match value_head {
+            "gaussian" => Ok(TerminalValue::Progress),
+            "outcome" => Ok(TerminalValue::Outcome { progress_weight }),
+            other => Err(PyValueError::new_err(format!(
+                "Unknown value_head {other:?}; expected \"gaussian\" or \"outcome\""
+            ))),
+        }
+    }
+
     fn from_initial_states(
         initial_states: Vec<GameState>,
         num_roots: usize,
@@ -401,32 +479,20 @@ impl MctsWorker {
         value_head: &str,
         progress_weight: f64,
         search: SearchOptions,
+        game_source: Option<GameSource>,
     ) -> PyResult<Self> {
-        if !(0.0..=1.0).contains(&search.dirichlet_epsilon) {
-            return Err(PyValueError::new_err(format!(
-                "dirichlet_epsilon must be in [0, 1], got {}", search.dirichlet_epsilon)));
-        }
-        if search.dirichlet_epsilon > 0.0 && !(search.dirichlet_alpha > 0.0 && search.dirichlet_alpha.is_finite()) {
-            return Err(PyValueError::new_err(format!(
-                "dirichlet_alpha must be positive with Dirichlet noise, got {}", search.dirichlet_alpha)));
-        }
-        let terminal = match value_head {
-            "gaussian" => TerminalValue::Progress,
-            "outcome" => TerminalValue::Outcome { progress_weight },
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "Unknown value_head {other:?}; expected \"gaussian\" or \"outcome\""
-                )))
-            }
-        };
+        let terminal = Self::validate_options(value_head, progress_weight, search)?;
+        let next_game_id = initial_states.len() as u64;
         let sessions = initial_states
             .into_iter()
             .enumerate()
             .map(|(i, inner)| {
-                let seed_i = seed.wrapping_add(i as u64);
+                let game_id = i as u64;
+                let seed_i = seed.wrapping_add(game_id);
                 let base_state = StsState::new(inner.clone());
                 let roots = GameSession::build_trees(&base_state, num_roots, seed_i, 0, search);
                 GameSession {
+                    game_id,
                     base_state,
                     roots,
                     trajectory: vec![TrajectoryStep::new(inner)], // initial state, no action yet
@@ -439,12 +505,60 @@ impl MctsWorker {
             .collect();
         Ok(MctsWorker {
             sessions,
+            finished: Vec::new(),
             pending_leaves: Vec::new(),
             num_roots,
             exploration_constant,
             max_steps,
             terminal,
+            search,
+            base_seed: seed,
+            next_game_id,
+            game_source,
         })
+    }
+
+    fn result_to_dict<'py>(
+        py: Python<'py>,
+        result: &TerminalResult,
+        num_steps: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let result_dict = PyDict::new(py);
+        result_dict.set_item("victory", result.victory)?;
+        result_dict.set_item("hp", result.hp)?;
+        result_dict.set_item("max_hp", result.max_hp)?;
+        result_dict.set_item("floor", result.floor)?;
+        result_dict.set_item("fight_progress", result.fight_progress)?;
+        result_dict.set_item("timed_out", result.timed_out)?;
+        result_dict.set_item("boss_hp_scale", result.boss_hp_scale)?;
+        result_dict.set_item("num_steps", num_steps)?;
+        Ok(result_dict)
+    }
+
+    fn extract_training_data<'py>(
+        py: Python<'py>,
+        games: &[FinishedGame],
+    ) -> PyResult<(
+        Vec<PyGameState>,
+        Vec<Option<String>>,
+        Vec<Bound<'py, PyDict>>,
+    )> {
+        let total_steps: usize = games.iter().map(|g| g.trajectory.len()).sum();
+        let mut states = Vec::with_capacity(total_steps);
+        let mut actions = Vec::with_capacity(total_steps);
+        let mut results = Vec::with_capacity(games.len());
+
+        for game in games {
+            results.push(Self::result_to_dict(py, &game.result, game.trajectory.len())?);
+            for TrajectoryStep { state, action, .. } in &game.trajectory {
+                states.push(PyGameState { inner: state.clone() });
+                actions.push(
+                    action.as_ref().map(|a| serde_json::to_string(a).unwrap())
+                );
+            }
+        }
+
+        Ok((states, actions, results))
     }
 }
 
@@ -461,6 +575,7 @@ impl MctsWorker {
     #[new]
     #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, boss_hp_scale=1.0, use_priors=false, fpu_reduction=0.1, dirichlet_alpha=0.3, dirichlet_epsilon=0.0))]
     fn new(
+        py: Python<'_>,
         num_games: usize,
         num_roots: usize,
         exploration_constant: f64,
@@ -477,24 +592,36 @@ impl MctsWorker {
         dirichlet_alpha: f64,
         dirichlet_epsilon: f64,
     ) -> PyResult<Self> {
-        let initial_states = (0..num_games)
-            .map(|i| {
-                let seed_i = seed.wrapping_add(i as u64);
-                let mut state = if combat_only {
-                    let enc = encounter.as_deref().unwrap_or("BoardGame:Jaw Worm (Easy)");
-                    make_combat_state(seed_i, enc)
-                } else {
-                    GameState::new_ironclad_game(seed_i)
-                };
-                state.boss_hp_scale = boss_hp_scale;
-                state
-            })
-            .collect();
-        Self::from_initial_states(
-            initial_states, num_roots, exploration_constant, seed, max_steps, value_head,
-            progress_weight,
-            SearchOptions { normalize_q, use_priors, fpu_reduction, dirichlet_alpha, dirichlet_epsilon },
-        )
+        use rayon::prelude::*;
+
+        if !(boss_hp_scale > 0.0 && boss_hp_scale.is_finite()) {
+            return Err(PyValueError::new_err(format!(
+                "boss_hp_scale must be positive and finite, got {boss_hp_scale}")));
+        }
+        let search = SearchOptions {
+            normalize_q, use_priors, fpu_reduction, dirichlet_alpha, dirichlet_epsilon,
+        };
+        let terminal = Self::validate_options(value_head, progress_weight, search)?;
+        let source = GameSource { combat_only, encounter, boss_hp_scale };
+        let sessions: Vec<GameSession> = py.allow_threads(|| {
+            (0..num_games)
+                .into_par_iter()
+                .map(|i| source.build_session(i as u64, seed, num_roots, search))
+                .collect()
+        });
+        Ok(MctsWorker {
+            sessions,
+            finished: Vec::new(),
+            pending_leaves: Vec::new(),
+            num_roots,
+            exploration_constant,
+            max_steps,
+            terminal,
+            search,
+            base_seed: seed,
+            next_game_id: num_games as u64,
+            game_source: Some(source),
+        })
     }
 
     /// Start one game from each of the given states (e.g. positions captured from
@@ -527,7 +654,54 @@ impl MctsWorker {
             initial_states, num_roots, exploration_constant, seed, max_steps, value_head,
             progress_weight,
             SearchOptions { normalize_q, use_priors, fpu_reduction, dirichlet_alpha, dirichlet_epsilon },
+            None,
         )
+    }
+
+    /// Start `n` additional fresh games. Game `k` (counting every game started by
+    /// this worker) gets seed `seed + k` and the worker's current `boss_hp_scale`.
+    fn start_games(&mut self, py: Python<'_>, n: usize) -> PyResult<()> {
+        use rayon::prelude::*;
+
+        if !self.pending_leaves.is_empty() {
+            return Err(PyValueError::new_err(
+                "cannot start_games while leaves are pending; call backprop first"));
+        }
+        let Some(source) = self.game_source.clone() else {
+            return Err(PyValueError::new_err(
+                "start_games isn't supported on a worker created with from_states"));
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        let start_id = self.next_game_id;
+        let base_seed = self.base_seed;
+        let num_roots = self.num_roots;
+        let search = self.search;
+        let new_sessions: Vec<GameSession> = py.allow_threads(|| {
+            (0..n)
+                .into_par_iter()
+                .map(|i| source.build_session(start_id + i as u64, base_seed, num_roots, search))
+                .collect()
+        });
+        self.next_game_id += n as u64;
+        self.sessions.extend(new_sessions);
+        Ok(())
+    }
+
+    /// Set the boss HP multiplier for games started from now on (curriculum).
+    /// Games already in progress keep the scale they were started with.
+    fn set_boss_hp_scale(&mut self, boss_hp_scale: f32) -> PyResult<()> {
+        if !(boss_hp_scale > 0.0 && boss_hp_scale.is_finite()) {
+            return Err(PyValueError::new_err(format!(
+                "boss_hp_scale must be positive and finite, got {boss_hp_scale}")));
+        }
+        let Some(source) = &mut self.game_source else {
+            return Err(PyValueError::new_err(
+                "set_boss_hp_scale isn't supported on a worker created with from_states"));
+        };
+        source.boss_hp_scale = boss_hp_scale;
+        Ok(())
     }
 
     /// Select and expand one leaf per tree for all active games.
@@ -570,7 +744,9 @@ impl MctsWorker {
                 .collect()
         });
 
-        let mut leaf_states = Vec::new();
+        let total: usize = per_game.iter().map(Vec::len).sum();
+        self.pending_leaves.reserve(total);
+        let mut leaf_states = Vec::with_capacity(total);
         for (pending, inner) in per_game.into_iter().flatten() {
             self.pending_leaves.push(pending);
             leaf_states.push(PyGameState { inner });
@@ -615,7 +791,7 @@ impl MctsWorker {
         use rayon::prelude::*;
 
         // Random rollouts never set priors, so PUCT would never expand past the root.
-        if self.sessions.iter().any(|s| s.result.is_none() && s.search.use_priors) {
+        if self.search.use_priors {
             return Err(PyValueError::new_err(
                 "run_random_rollouts needs a worker without use_priors (rollouts don't set priors)"));
         }
@@ -731,30 +907,54 @@ impl MctsWorker {
         // With priors, the first search iteration only evaluates the root; children
         // are expanded from the second on. A root with no expanded child has nothing
         // to pick from.
-        if let Some(i) = self.sessions.iter().position(|s| {
+        if let Some(session) = self.sessions.iter().find(|s| {
             s.result.is_none() && s.search.use_priors
                 && s.roots.iter().all(|t| t.nodes[t.root()].children.is_empty())
         }) {
             return Err(PyValueError::new_err(format!(
-                "game {i} has no expanded root action: with use_priors, run at least 2 search \
-                 iterations per move")));
+                "game {} has no expanded root action: with use_priors, run at least 2 search \
+                 iterations per move", session.game_id)));
         }
 
         let num_roots = self.num_roots;
         let max_steps = self.max_steps;
         let sessions = &mut self.sessions;
-        let stepped: Vec<(Action, u32, bool)> = py.allow_threads(|| {
+        let stepped: Vec<Result<(String, u32, bool), serde_json::Error>> = py.allow_threads(|| {
             sessions
                 .par_iter_mut()
                 .filter_map(|session| step_session(session, num_roots, max_steps))
+                .map(|(best_action, best_visits, finished)| {
+                    serde_json::to_string(&best_action).map(|json| (json, best_visits, finished))
+                })
                 .collect()
         });
 
+        // Move finished games into lean FinishedGame records, dropping search trees
+        // and base_state immediately.
+        let mut active = Vec::with_capacity(self.sessions.len());
+        let mut newly_finished = false;
+        for session in self.sessions.drain(..) {
+            if let Some(result) = session.result {
+                self.finished.push(FinishedGame {
+                    game_id: session.game_id,
+                    result,
+                    trajectory: session.trajectory,
+                });
+                newly_finished = true;
+            } else {
+                active.push(session);
+            }
+        }
+        self.sessions = active;
+        if newly_finished {
+            self.finished.sort_by_key(|g| g.game_id);
+        }
+
         let mut results = Vec::with_capacity(stepped.len());
-        for (best_action, best_visits, finished) in stepped {
-            let dict = PyDict::new(py);
-            let action_json = serde_json::to_string(&best_action)
+        for entry in stepped {
+            let (action_json, best_visits, finished) = entry
                 .map_err(|e| PyValueError::new_err(format!("Serialization error: {e}")))?;
+            let dict = PyDict::new(py);
             dict.set_item("action", action_json)?;
             dict.set_item("visits", best_visits)?;
             dict.set_item("finished", finished)?;
@@ -764,7 +964,8 @@ impl MctsWorker {
         Ok(results)
     }
 
-    /// Return training data from finished games.
+    /// Return training data from finished games (non-destructive; stays until
+    /// `take_finished_games()` is called).
     /// Returns (states, actions, results) where results is a list of dicts
     /// with raw terminal info (one per game, not per trajectory step).
     fn get_training_data<'py>(&mut self, py: Python<'py>) -> PyResult<(
@@ -772,45 +973,16 @@ impl MctsWorker {
         Vec<Option<String>>,
         Vec<Bound<'py, PyDict>>,
     )> {
-        let mut states = Vec::new();
-        let mut actions = Vec::new();
-        let mut results = Vec::new();
-
-        for session in &self.sessions {
-            let result = match &session.result {
-                Some(r) => r,
-                None => continue,
-            };
-
-            let result_dict = PyDict::new(py);
-            result_dict.set_item("victory", result.victory)?;
-            result_dict.set_item("hp", result.hp)?;
-            result_dict.set_item("max_hp", result.max_hp)?;
-            result_dict.set_item("floor", result.floor)?;
-            result_dict.set_item("fight_progress", result.fight_progress)?;
-            result_dict.set_item("timed_out", result.timed_out)?;
-            result_dict.set_item("num_steps", session.trajectory.len())?;
-            results.push(result_dict);
-
-            for TrajectoryStep { state, action, .. } in &session.trajectory {
-                states.push(PyGameState { inner: state.clone() });
-                actions.push(
-                    action.as_ref().map(|a| serde_json::to_string(a).unwrap())
-                );
-            }
-        }
-
-        Ok((states, actions, results))
+        Self::extract_training_data(py, &self.finished)
     }
 
     /// Search value of each state returned by `get_training_data` (same order):
     /// the Q of the child that was played, pooled over roots by visits, on the
     /// leaf-value scale. None for terminal states.
     fn get_search_values(&self) -> Vec<Option<f64>> {
-        self.sessions
+        self.finished
             .iter()
-            .filter(|s| s.result.is_some())
-            .flat_map(|s| s.trajectory.iter().map(|t| t.search_value))
+            .flat_map(|g| g.trajectory.iter().map(|t| t.search_value))
             .collect()
     }
 
@@ -819,11 +991,41 @@ impl MctsWorker {
     /// order: the policy target. None for terminal states and states the
     /// search made no visits from.
     fn get_policy_targets(&self) -> Vec<Option<Vec<u32>>> {
-        self.sessions
+        self.finished
             .iter()
-            .filter(|s| s.result.is_some())
-            .flat_map(|s| s.trajectory.iter().map(|t| t.visits.clone()))
+            .flat_map(|g| g.trajectory.iter().map(|t| t.visits.clone()))
             .collect()
+    }
+
+    /// Drain all games that finished since the last call, in deterministic
+    /// `game_id` order, returning `(states, actions, results, search_values,
+    /// policy_targets)` aligned identically to `get_training_data` /
+    /// `get_search_values` / `get_policy_targets`. Unfinished games stay active.
+    fn take_finished_games<'py>(&mut self, py: Python<'py>) -> PyResult<(
+        Vec<PyGameState>,
+        Vec<Option<String>>,
+        Vec<Bound<'py, PyDict>>,
+        Vec<Option<f64>>,
+        Vec<Option<Vec<u32>>>,
+    )> {
+        let finished = std::mem::take(&mut self.finished);
+        let total_steps: usize = finished.iter().map(|g| g.trajectory.len()).sum();
+        let mut states = Vec::with_capacity(total_steps);
+        let mut actions = Vec::with_capacity(total_steps);
+        let mut results = Vec::with_capacity(finished.len());
+        let mut search_values = Vec::with_capacity(total_steps);
+        let mut policy_targets = Vec::with_capacity(total_steps);
+
+        for game in finished {
+            results.push(Self::result_to_dict(py, &game.result, game.trajectory.len())?);
+            for TrajectoryStep { state, action, search_value, visits } in game.trajectory {
+                states.push(PyGameState { inner: state });
+                actions.push(action.as_ref().map(|a| serde_json::to_string(a).unwrap()));
+                search_values.push(search_value);
+                policy_targets.push(visits);
+            }
+        }
+        Ok((states, actions, results, search_values, policy_targets))
     }
 
     /// Diagnostic: shape of each in-progress game's first tree, in game order.
@@ -881,7 +1083,7 @@ impl MctsWorker {
     /// is out of it; None if unexpanded).
     fn root_stats<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         let mut out = Vec::new();
-        for (game, session) in self.sessions.iter().enumerate().filter(|(_, s)| s.result.is_none()) {
+        for session in &self.sessions {
             let tree = &session.roots[0];
             let root = &tree.nodes[tree.root()];
             let root_combat = root.state.inner.active_combat().is_some();
@@ -899,7 +1101,7 @@ impl MctsWorker {
                 actions.push(d);
             }
             let dict = PyDict::new(py);
-            dict.set_item("game", game)?;
+            dict.set_item("game", session.game_id)?;
             dict.set_item("state", PyGameState { inner: root.state.inner.clone() })?;
             dict.set_item("actions", actions)?;
             out.push(dict);
@@ -909,7 +1111,17 @@ impl MctsWorker {
 
     /// Count of games still in progress.
     fn active_game_count(&self) -> usize {
-        self.sessions.iter().filter(|s| s.result.is_none()).count()
+        self.sessions.len()
+    }
+
+    /// Count of finished games waiting to be drained by `take_finished_games`.
+    fn finished_game_count(&self) -> usize {
+        self.finished.len()
+    }
+
+    /// Total number of games started by this worker so far.
+    fn games_started(&self) -> u64 {
+        self.next_game_id
     }
 }
 

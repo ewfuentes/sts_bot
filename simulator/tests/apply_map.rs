@@ -26,14 +26,12 @@ fn make_map_state() -> GameState {
     let mut state = GameState::from_json(&json.to_string()).unwrap();
     // Encounters are hidden from serialization, so attach a map with them assigned
     // (traveling to a combat node without an encounter panics).
-    state.map = Some(ActMap {
-        nodes: vec![
-            node(1, MapNodeKind::Monster, Some("BoardGame:Jaw Worm (Easy)")),
-            node(3, MapNodeKind::Rest, None),
-            node(5, MapNodeKind::Shop, None),
-            node(7, MapNodeKind::Elite, Some("BoardGame:Gremlin Nob")),
-        ],
-    });
+    state.map = Some(ActMap::new(vec![
+        node(1, MapNodeKind::Monster, Some("BoardGame:Jaw Worm (Easy)")),
+        node(3, MapNodeKind::Rest, None),
+        node(5, MapNodeKind::Shop, None),
+        node(7, MapNodeKind::Elite, Some("BoardGame:Gremlin Nob")),
+    ]));
     state
 }
 
