@@ -1,4 +1,5 @@
 use std::io;
+use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::{
@@ -6,7 +7,7 @@ use ratatui::{
     layout::{Constraint, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Gauge, List, ListItem, Paragraph},
 };
 use sts_simulator::{Action, GameState, MapChoice, MapNodeKind, Screen};
 
@@ -25,6 +26,12 @@ struct App {
     search_config: model_eval::SearchConfig,
     /// The search's stats per action (None: the search never tried it, or no search).
     search_stats: Vec<Option<model_eval::SearchStat>>,
+    /// The search in progress for the current state, if any; advanced a chunk
+    /// at a time between redraws so its progress can be shown.
+    search_job: Option<model_eval::SearchJob>,
+    /// The cursor was moved while the current search ran: keep it on the same
+    /// action when the finished search re-sorts the list.
+    cursor_moved: bool,
     /// Searches run so far; seeds each search's determinizations.
     num_searches: u64,
 }
@@ -44,16 +51,30 @@ impl App {
             model_eval::ModelEvaluator::load(path).expect("Failed to load model")
         });
 
+        let mut log = vec![format!("Run started. Seed {}. Boss HP scale {}.", seed, boss_hp_scale)];
+        if let Some(e) = &evaluator {
+            let search = if e.value_head != "outcome" || search_config.iterations == 0 {
+                "no search".to_string()
+            } else if search_config.use_priors && e.policy_head {
+                format!("PUCT with the policy prior, {} iterations", search_config.iterations)
+            } else {
+                format!("UCB search, {} iterations", search_config.iterations)
+            };
+            log.push(format!("Model on {}; {}.", e.device, search));
+        }
+
         let mut app = App {
             state,
             actions,
             selected: 0,
-            log: vec![format!("Run started. Seed {}. Boss HP scale {}.", seed, boss_hp_scale)],
+            log,
             view_screen,
             evaluator,
             action_values: vec![],
             search_config,
             search_stats: vec![],
+            search_job: None,
+            cursor_moved: false,
             num_searches: 0,
         };
         app.update_action_values();
@@ -76,26 +97,49 @@ impl App {
         } else {
             vec![]
         };
-        self.search_stats = self.run_search();
-        self.sort_actions_by_value();
+        self.search_stats = vec![];
+        self.cursor_moved = false;
+        self.search_job = self.start_search();
+        if self.search_job.is_none() {
+            self.sort_actions_by_value();
+        }
     }
 
-    /// The self-play search from the current state, matched to `self.actions`.
-    /// Empty if there's no search (no model, gaussian head, 0 iterations, or
-    /// nothing to decide).
-    fn run_search(&mut self) -> Vec<Option<model_eval::SearchStat>> {
-        let Some(eval) = &self.evaluator else { return vec![] };
+    /// Start the self-play search from the current state. None if there's no
+    /// search (no model, gaussian head, 0 iterations, or nothing to decide).
+    fn start_search(&mut self) -> Option<model_eval::SearchJob> {
+        let eval = self.evaluator.as_ref()?;
         if self.actions.len() < 2 {
-            return vec![];
+            return None;
         }
         self.num_searches += 1;
-        let Some(stats) = eval.search(&self.state, self.search_config, self.num_searches) else {
-            return vec![];
-        };
-        self.actions
+        eval.start_search(&self.state, self.search_config, self.num_searches)
+    }
+
+    /// Run the next chunk of the search in progress. When it finishes, match
+    /// its stats to `self.actions` and sort them.
+    fn advance_search(&mut self) {
+        const CHUNK: usize = 10;
+        let (Some(eval), Some(job)) = (&self.evaluator, &mut self.search_job) else { return };
+        eval.advance(job, CHUNK);
+        if !job.is_done() {
+            return;
+        }
+        let stats = job.stats();
+        self.search_job = None;
+        self.search_stats = self
+            .actions
             .iter()
             .map(|a| stats.iter().find(|(sa, _)| sa == a).map(|(_, s)| *s))
-            .collect()
+            .collect();
+        // If the user moved the cursor during the search, keep it on that action so a
+        // key read right after the re-sort acts on what was highlighted; otherwise
+        // the cursor goes to the best action.
+        let keep = self.cursor_moved.then(|| self.actions.get(self.selected).cloned()).flatten();
+        self.sort_actions_by_value();
+        if let Some(i) = keep.and_then(|a| self.actions.iter().position(|b| *b == a)) {
+            self.selected = i;
+        }
     }
 
     /// Best action first. With a search, by visits (how self-play picks its
@@ -250,60 +294,86 @@ fn main() -> io::Result<()> {
             eprintln!("--exploration-constant must be a number");
             std::process::exit(2);
         }),
+        // PUCT over the policy head's priors when the checkpoint has one.
+        use_priors: !args.iter().any(|a| a == "--no-policy-prior"),
+        fpu_reduction: arg_or("--fpu-reduction", "0.1").parse().unwrap_or_else(|_| {
+            eprintln!("--fpu-reduction must be a number");
+            std::process::exit(2);
+        }),
     };
 
+    // Load the model (and print its progress) before switching to the
+    // alternate screen, so nothing is written underneath the TUI.
+    let app = App::new(model_path.as_deref(), seed, boss_hp_scale, search_config);
     let mut terminal = ratatui::init();
-    let result = run(&mut terminal, model_path.as_deref(), seed, boss_hp_scale, search_config);
+    let result = run(&mut terminal, app);
     ratatui::restore();
     result
 }
 
-fn run(
-    terminal: &mut DefaultTerminal, model_path: Option<&str>, seed: u64, boss_hp_scale: f32,
-    search_config: model_eval::SearchConfig,
-) -> io::Result<()> {
-    let mut app = App::new(model_path, seed, boss_hp_scale, search_config);
-
+fn run(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
     loop {
         terminal.draw(|frame| draw(frame, &app))?;
 
-        if let Event::Key(key) = event::read()? {
-            if key.kind != KeyEventKind::Press {
-                continue;
+        // While a search runs, handle every key already waiting, then advance
+        // the search one chunk. Keys act on the list as it was drawn when they
+        // were pressed, before the chunk that finishes the search re-sorts it.
+        if app.search_job.is_some() {
+            while event::poll(Duration::ZERO)? {
+                if handle_event(&mut app, event::read()?) {
+                    return Ok(());
+                }
             }
-            match key.code {
-                KeyCode::Char('q') => break,
-                KeyCode::Up | KeyCode::Char('k') => {
-                    if app.selected > 0 {
-                        app.selected -= 1;
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if app.selected + 1 < app.actions.len() {
-                        app.selected += 1;
-                    }
-                }
-                KeyCode::Tab => {
-                    if !app.state.screen.is_empty() {
-                        app.view_screen = (app.view_screen + 1) % app.state.screen.len();
-                    }
-                }
-                KeyCode::BackTab => {
-                    if !app.state.screen.is_empty() {
-                        app.view_screen = if app.view_screen == 0 {
-                            app.state.screen.len() - 1
-                        } else {
-                            app.view_screen - 1
-                        };
-                    }
-                }
-                KeyCode::Enter => app.select_action(),
-                _ => {}
+            if app.search_job.is_some() {
+                app.advance_search();
             }
+            continue;
+        }
+
+        if handle_event(&mut app, event::read()?) {
+            return Ok(());
         }
     }
+}
 
-    Ok(())
+/// Apply one terminal event to the app. Returns true to quit.
+fn handle_event(app: &mut App, event: Event) -> bool {
+    let Event::Key(key) = event else { return false };
+    if key.kind != KeyEventKind::Press {
+        return false;
+    }
+    match key.code {
+        KeyCode::Char('q') => return true,
+        KeyCode::Up | KeyCode::Char('k') => {
+            if app.selected > 0 {
+                app.selected -= 1;
+                app.cursor_moved = true;
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if app.selected + 1 < app.actions.len() {
+                app.selected += 1;
+                app.cursor_moved = true;
+            }
+        }
+        KeyCode::Tab => {
+            if !app.state.screen.is_empty() {
+                app.view_screen = (app.view_screen + 1) % app.state.screen.len();
+            }
+        }
+        KeyCode::BackTab => {
+            if !app.state.screen.is_empty() {
+                app.view_screen = if app.view_screen == 0 {
+                    app.state.screen.len() - 1
+                } else {
+                    app.view_screen - 1
+                };
+            }
+        }
+        KeyCode::Enter => app.select_action(),
+        _ => {}
+    }
+    false
 }
 
 fn draw(frame: &mut Frame, app: &App) {
@@ -387,7 +457,19 @@ fn draw(frame: &mut Frame, app: &App) {
     };
     let actions_list =
         List::new(items).block(Block::default().borders(Borders::ALL).title(title));
-    frame.render_widget(actions_list, top[1]);
+    if let Some(job) = &app.search_job {
+        let (done, total) = job.progress();
+        let right = Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).split(top[1]);
+        let gauge = Gauge::default()
+            .block(Block::default().borders(Borders::ALL).title("Searching"))
+            .gauge_style(Style::default().fg(Color::Cyan))
+            .ratio(done as f64 / total.max(1) as f64)
+            .label(format!("{done}/{total} iterations"));
+        frame.render_widget(gauge, right[0]);
+        frame.render_widget(actions_list, right[1]);
+    } else {
+        frame.render_widget(actions_list, top[1]);
+    }
 
     // Bottom panel: log
     let log_items: Vec<ListItem> = app
@@ -415,6 +497,10 @@ fn build_status(state: &GameState, view_screen: usize) -> Vec<Line<'static>> {
                 state.gold, state.floor, state.act
             )),
         ]),
+        Line::from(format!(
+            "Relics: {}",
+            state.relics.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(", ")
+        )),
         Line::from(""),
     ];
 
@@ -502,14 +588,15 @@ fn build_status(state: &GameState, view_screen: usize) -> Vec<Line<'static>> {
             lines.push(Line::from(""));
 
             // Monsters
-            for m in monsters {
+            for (mi, m) in monsters.iter().enumerate() {
                 // Show a monster about to summon (Slime Boss waiting to split) too.
                 if !matches!(m.state, sts_simulator::MonsterState::Alive | sts_simulator::MonsterState::DeadPendingSummon) {
                     continue;
                 }
                 let mut parts: Vec<Span> = vec![
                     Span::styled(
-                        format!("{}", m.name),
+                        // Index matches the "→ #i" in targeted actions.
+                        format!("#{} {}", mi, m.name),
                         Style::default().fg(Color::Magenta),
                     ),
                     Span::raw("  "),
@@ -567,9 +654,7 @@ fn build_status(state: &GameState, view_screen: usize) -> Vec<Line<'static>> {
             )));
         }
     } else {
-        // Non-combat: show relics/potions (the deck is in the Cards pane)
-        let relics: Vec<&str> = state.relics.iter().map(|r| r.id.as_str()).collect();
-
+        // Non-combat: show potions (relics are in the header; the deck is in the Cards pane)
         let potions: Vec<String> = state
             .potions
             .iter()
@@ -579,7 +664,6 @@ fn build_status(state: &GameState, view_screen: usize) -> Vec<Line<'static>> {
             })
             .collect();
 
-        lines.push(Line::from(format!("Relics: {}", relics.join(", "))));
         lines.push(Line::from(format!("Potions: [{}]", potions.join(", "))));
     }
 
@@ -787,25 +871,26 @@ fn format_action(action: &Action, state: &GameState) -> String {
         Action::PickExhaust { card, .. } => format!("Exhaust {}", card.name),
         Action::PickTarget {
             target_name,
+            target_index,
             reason,
-            ..
         } => {
             let reason_str = match reason {
                 sts_simulator::TargetReason::Card(c) => c.name.clone(),
                 sts_simulator::TargetReason::Power(p) => p.id.clone(),
                 sts_simulator::TargetReason::Pending => "?".into(),
             };
-            format!("Target {} ({})", target_name, reason_str)
+            format!("Target #{} {} ({})", target_index, target_name, reason_str)
         }
         Action::PickAutoPlay { card, .. } => format!("Auto-play {}", card.name),
         Action::PickCustomScreenOption { label, .. } => label.clone(),
         Action::PlayCard {
-            card, target_name, ..
+            card, target_name, target_index, ..
         } => {
             let suffix = if card.upgraded { "+" } else { "" };
-            match target_name {
-                Some(name) => format!("Play {}{} → {}", card.name, suffix, name),
-                None => format!("Play {}{}", card.name, suffix),
+            match (target_index, target_name) {
+                (Some(i), Some(name)) => format!("Play {}{} → #{} {}", card.name, suffix, i, name),
+                (Some(i), None) => format!("Play {}{} → #{}", card.name, suffix, i),
+                (None, _) => format!("Play {}{}", card.name, suffix),
             }
         }
         Action::EndTurn => "End Turn".into(),
