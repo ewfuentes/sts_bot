@@ -253,5 +253,5 @@ pub fn generate_act1_map(rng: &mut Rng) -> (ActMap, usize) {
     }
 
     let start_node = node_index(0, 3); // Row 0, col 3 — the first monster
-    (ActMap { nodes }, start_node)
+    (ActMap::new(nodes), start_node)
 }

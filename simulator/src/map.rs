@@ -26,7 +26,36 @@ pub struct MapNode {
     pub seed: u64,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+use std::sync::Arc;
+
+/// Immutable act map shared across MCTS clones via `Arc`.
+#[derive(Debug, Clone)]
 pub struct ActMap {
-    pub nodes: Vec<MapNode>,
+    pub nodes: Arc<Vec<MapNode>>,
+}
+
+impl ActMap {
+    pub fn new(nodes: Vec<MapNode>) -> Self {
+        Self { nodes: Arc::new(nodes) }
+    }
+}
+
+impl serde::Serialize for ActMap {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("ActMap", 1)?;
+        s.serialize_field("nodes", self.nodes.as_slice())?;
+        s.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ActMap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Helper {
+            nodes: Vec<MapNode>,
+        }
+        let helper = Helper::deserialize(deserializer)?;
+        Ok(ActMap::new(helper.nodes))
+    }
 }
