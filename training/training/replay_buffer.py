@@ -25,6 +25,9 @@ class Target(NamedTuple):
     # Mean search value of the action played (run-utility scale, with the progress
     # weight used in self-play); SEARCH_VALUE_UNLABELED for terminal states.
     search_value: float = SEARCH_VALUE_UNLABELED
+    # Root visit distribution over the state's available_actions() (in that
+    # order, summing to 1); None for terminal states and states not searched.
+    policy: tuple[float, ...] | None = None
 
 
 class ReplayBuffer:

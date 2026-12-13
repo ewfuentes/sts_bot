@@ -29,11 +29,16 @@ def play(worker: MctsWorker, evaluator: LeafEvaluator, iterations: int, num_game
     while worker.active_game_count() > 0:
         if iterations == 0:
             leaves = worker.expand_roots()
-            worker.backprop(evaluator(leaves).cpu().tolist() if leaves else [])
+            if leaves:
+                values, priors = evaluator.evaluate(leaves)
+                worker.backprop(values.cpu().tolist(), priors)
+            else:
+                worker.backprop([])
         for _ in range(iterations):
             leaves = worker.select_leaves()
             if leaves:
-                worker.backprop(evaluator(leaves).cpu().tolist())
+                values, priors = evaluator.evaluate(leaves)
+                worker.backprop(values.cpu().tolist(), priors)
         worker.step_games()
         active = worker.active_game_count()
         pbar.update(prev_active - active)
@@ -76,6 +81,10 @@ def main():
     # Training seeds are epoch * 10000 + game, below 3M for 300 epochs.
     parser.add_argument("--seed", type=int, default=10_000_000)
     parser.add_argument("--output", type=str, default=None, help="JSON file for the results")
+    parser.add_argument("--policy-prior", action=argparse.BooleanOptionalAction, default=None,
+                        help="Search with PUCT over the policy head's priors (default: on if the "
+                             "checkpoint has a policy head). No Dirichlet noise.")
+    parser.add_argument("--fpu-reduction", type=float, default=0.1)
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -85,6 +94,9 @@ def main():
     model.load_state_dict(ckpt["state_dict"])
     model.eval()
     evaluator = LeafEvaluator(model, args.progress_weight)
+    use_priors = config.policy_head if args.policy_prior is None else args.policy_prior
+    if use_priors and not config.policy_head:
+        parser.error("--policy-prior needs a checkpoint with a policy head")
 
     summaries = []
     for iterations in args.iterations:
@@ -97,6 +109,8 @@ def main():
             value_head=config.value_head,
             progress_weight=args.progress_weight,
             boss_hp_scale=args.boss_hp_scale,
+            use_priors=use_priors,
+            fpu_reduction=args.fpu_reduction,
         )
         t0 = time.time()
         results = play(worker, evaluator, iterations, args.num_games)

@@ -45,13 +45,15 @@ def combat_end_labels(in_combat: list[bool], hps: list[int]) -> list[tuple[float
 
 def compute_targets(
     states: list, actions: list, game_results: list, search_values: list | None = None,
+    policy_targets: list | None = None,
 ) -> list[Target]:
     """Map raw game results to per-state training targets.
 
     Each state gets its game's outcome class, plus the HP at the end of the
     floor the state is on (the HP of the last state on that floor), and its
     search value from `search_values` (aligned with `states`; None entries and
-    a missing list give SEARCH_VALUE_UNLABELED).
+    a missing list give SEARCH_VALUE_UNLABELED), and its root visit counts from
+    `policy_targets` (aligned likewise), normalized to a distribution.
     A trajectory ends at the state whose action is None.
     """
     targets: list[Target] = []
@@ -79,10 +81,13 @@ def compute_targets(
                 floor_end_hp = states[i].hp
             combat_won, combat_end_hp = combat_labels[i - start]
             search_value = search_values[i] if search_values is not None else None
+            visits = policy_targets[i] if policy_targets is not None else None
+            total_visits = sum(visits) if visits else 0
+            policy = tuple(v / total_visits for v in visits) if visits else None
             game_targets.append(Target(
                 cls, min(floor_end_hp, HP_CLASSES - 1), fight_progress, legacy_value,
                 combat_won, min(combat_end_hp, HP_CLASSES - 1),
-                SEARCH_VALUE_UNLABELED if search_value is None else search_value))
+                SEARCH_VALUE_UNLABELED if search_value is None else search_value, policy))
         targets.extend(reversed(game_targets))
 
         start = end + 1
@@ -153,9 +158,12 @@ def evaluate_losses(
     progress_weight: float,
     combine_combat: bool,
     device: torch.device,
+    policy_loss_weight: float = 0.0,
 ) -> dict[str, float]:
-    """Mean losses over every state in `buffer` (no gradient)."""
+    """Mean losses over `buffer` (no gradient). Each metric is averaged over
+    the states it's defined on (see metric_counts), not over every state."""
     totals: dict[str, float] = {}
+    counts: dict[str, int] = {}
     n = len(buffer)
     for start in range(0, n, batch_size):
         batch_states = buffer.states[start:start + batch_size]
@@ -164,10 +172,26 @@ def evaluate_losses(
         leaf_values = predicted_leaf_values(model, out, batch_states, progress_weight, combine_combat)
         losses = compute_losses(
             out, batch_targets, hp_loss_weight, fight_progress_loss_weight,
-            combat_loss_weight, search_value_loss_weight, leaf_values, device)
+            combat_loss_weight, search_value_loss_weight, leaf_values, device, policy_loss_weight)
+        batch_counts = metric_counts(batch_targets)
         for k, v in losses.items():
-            totals[k] = totals.get(k, 0.0) + v.item() * len(batch_states)
-    return {k: v / n for k, v in totals.items()}
+            c = batch_counts.get(k, len(batch_states))
+            totals[k] = totals.get(k, 0.0) + v.item() * c
+            counts[k] = counts.get(k, 0) + c
+    return {k: totals[k] / counts[k] for k in totals if counts[k]}
+
+
+def metric_counts(targets: list[Target]) -> dict[str, int]:
+    """How many states in `targets` each subset-averaged metric is a mean over:
+    policy metrics over states with a usable policy target, combat losses over
+    states in a fight, the search value loss over states with a search value.
+    Metrics not listed are means over every state."""
+    policy = sum(t.policy is not None and len(t.policy) >= 2 for t in targets)
+    fighting = sum(t.combat_won != COMBAT_UNLABELED for t in targets)
+    searched = sum(t.search_value != SEARCH_VALUE_UNLABELED for t in targets)
+    return {"policy_loss": policy, "policy_kl": policy, "policy_top1": policy,
+            "combat_win_loss": fighting, "combat_hp_loss": fighting,
+            "search_value_loss": searched}
 
 
 def self_play_epoch(
@@ -175,9 +199,9 @@ def self_play_epoch(
     evaluator: LeafEvaluator,
     num_iterations_per_step: int,
     num_games: int,
-) -> tuple[list, list, list, list]:
+) -> tuple[list, list, list, list, list]:
     """Run all games to completion using NN leaf evaluation.
-    Returns (states, actions, game results, search values)."""
+    Returns (states, actions, game results, search values, root visit counts)."""
     step = 0
     pbar = tqdm.tqdm(total=num_games, desc="Self-play", unit="game")
     prev_active = num_games
@@ -185,7 +209,8 @@ def self_play_epoch(
         for _ in range(num_iterations_per_step):
             leaf_states = worker.select_leaves()
             if leaf_states:
-                worker.backprop(evaluator(leaf_states).cpu().tolist())
+                values, priors = evaluator.evaluate(leaf_states)
+                worker.backprop(values.cpu().tolist(), priors)
         worker.step_games()
         step += 1
         active = worker.active_game_count()
@@ -197,7 +222,7 @@ def self_play_epoch(
     pbar.update(prev_active)  # flush any remaining
     pbar.close()
     states, actions, results = worker.get_training_data()
-    return states, actions, results, worker.get_search_values()
+    return states, actions, results, worker.get_search_values(), worker.get_policy_targets()
 
 
 def gaussian_nll_loss(mean: torch.Tensor, log_var: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -227,14 +252,65 @@ def compute_losses(
     search_value_loss_weight: float,
     leaf_values: torch.Tensor | None,
     device: torch.device,
+    policy_loss_weight: float = 0.0,
 ) -> dict[str, torch.Tensor]:
     """Losses for whichever value head produced `out`. The "loss" key is the total.
     `leaf_values` are the search's leaf values for the batch (predicted_leaf_values);
     the search value loss is always reported, but only added to the total when
-    its weight is nonzero."""
+    its weight is nonzero. With a policy head, the policy losses are added
+    (weighted by `policy_loss_weight`)."""
     if out.mean is not None:
         legacy = torch.tensor([t.legacy_value for t in targets], dtype=torch.float32, device=device)
-        return {"loss": gaussian_nll_loss(out.mean, out.log_var, legacy)}
+        losses = {"loss": gaussian_nll_loss(out.mean, out.log_var, legacy)}
+    else:
+        losses = outcome_losses(out, targets, hp_loss_weight, fight_progress_loss_weight,
+                                combat_loss_weight, search_value_loss_weight, leaf_values, device)
+    if out.policy_logits is not None:
+        policy = policy_losses(out.policy_logits, targets, device)
+        losses["loss"] = losses["loss"] + policy_loss_weight * policy["policy_loss"]
+        losses.update(policy)
+    return losses
+
+
+def policy_losses(
+    policy_logits: torch.Tensor, targets: list[Target], device: torch.device,
+) -> dict[str, torch.Tensor]:
+    """Cross-entropy between the root visit distribution and the policy, over
+    states with a policy target and at least two legal actions. Also reports
+    the KL (cross-entropy minus the target's entropy, its floor) and how often
+    the policy's top action is a most-visited one."""
+    rows = [i for i, t in enumerate(targets) if t.policy is not None and len(t.policy) >= 2]
+    # A zero still connected to the graph; padded logits are -inf, and -inf * 0 is NaN.
+    finite = policy_logits.masked_fill(~torch.isfinite(policy_logits), 0.0)
+    zero = finite.sum() * 0.0 if policy_logits.numel() else torch.zeros((), device=device)
+    if not rows:
+        return {"policy_loss": zero, "policy_kl": zero, "policy_top1": zero}
+    logits = policy_logits[rows]
+    pi = torch.zeros_like(logits)
+    for r, i in enumerate(rows):
+        p = targets[i].policy
+        assert int(torch.isfinite(logits[r]).sum()) == len(p), \
+            "policy target doesn't match the state's legal actions"
+        pi[r, :len(p)] = torch.tensor(p, dtype=pi.dtype, device=pi.device)
+    log_p = logits.log_softmax(-1).masked_fill(~torch.isfinite(logits), 0.0)
+    ce = -(pi * log_p).sum(-1)
+    entropy = -(pi * pi.clamp_min(1e-12).log()).sum(-1)
+    # Ties in visits are common, so any most-visited action counts.
+    top1 = (pi.gather(1, logits.argmax(-1, keepdim=True)).squeeze(1) == pi.max(-1).values).float()
+    return {"policy_loss": ce.mean(), "policy_kl": (ce - entropy).mean(), "policy_top1": top1.mean()}
+
+
+def outcome_losses(
+    out: ModelOutput,
+    targets: list[Target],
+    hp_loss_weight: float,
+    fight_progress_loss_weight: float,
+    combat_loss_weight: float,
+    search_value_loss_weight: float,
+    leaf_values: torch.Tensor | None,
+    device: torch.device,
+) -> dict[str, torch.Tensor]:
+    """Losses for the "outcome" value head; see compute_losses."""
 
     outcome_target = torch.tensor([t.outcome_class for t in targets], dtype=torch.long, device=device)
     hp_target = torch.tensor([t.hp_at_floor_end for t in targets], dtype=torch.long, device=device)
@@ -336,6 +412,20 @@ def main():
     parser.add_argument("--search-value-loss-weight", type=float, default=0.0,
                         help="Weight of the loss between the predicted run utility and the "
                              "search value of the action played (0: outcome targets only)")
+    parser.add_argument("--policy-head", action=argparse.BooleanOptionalAction, default=False,
+                        help="Add a policy head over legal actions, trained on the root visit "
+                             "distribution (the search uses it as priors with --policy-prior)")
+    parser.add_argument("--policy-loss-weight", type=float, default=1.0,
+                        help="Weight of the policy cross-entropy loss (with --policy-head)")
+    parser.add_argument("--policy-prior", action=argparse.BooleanOptionalAction, default=None,
+                        help="Search with PUCT over the policy head's priors (default: on with "
+                             "--policy-head)")
+    parser.add_argument("--fpu-reduction", type=float, default=0.1,
+                        help="PUCT: an unvisited action's Q is its parent's (normalized) Q minus this")
+    parser.add_argument("--dirichlet-alpha", type=float, default=0.3,
+                        help="PUCT: Dirichlet noise concentration for root priors in self-play")
+    parser.add_argument("--dirichlet-epsilon", type=float, default=0.25,
+                        help="PUCT: weight of the Dirichlet noise in root priors (0: none)")
     parser.add_argument("--combat-loss-weight", type=float, default=1.0,
                         help="Outcome head only: weight of the combat readout's won + end-HP losses")
     parser.add_argument("--combine-combat-value", action=argparse.BooleanOptionalAction, default=True,
@@ -352,6 +442,10 @@ def main():
     parser.add_argument("--curriculum-win-rate", type=float, default=0.3,
                         help="Curriculum: self-play win rate at which the boss HP multiplier rises")
     args = parser.parse_args()
+    if args.policy_prior is None:
+        args.policy_prior = args.policy_head
+    if args.policy_prior and not args.policy_head:
+        parser.error("--policy-prior needs --policy-head")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
@@ -371,6 +465,7 @@ def main():
         num_heads=args.num_heads,
         num_layers=args.num_layers,
         value_head=args.value_head,
+        policy_head=args.policy_head,
     )
     model = StateEncoder(config).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
@@ -405,17 +500,21 @@ def main():
             progress_weight=args.progress_weight,
             normalize_q=args.normalize_q,
             boss_hp_scale=curriculum.scale,
+            use_priors=args.policy_prior,
+            fpu_reduction=args.fpu_reduction,
+            dirichlet_alpha=args.dirichlet_alpha,
+            dirichlet_epsilon=args.dirichlet_epsilon,
         )
         boss_hp_scale = curriculum.scale
 
         model.eval()
         # New evaluator each epoch: its post-combat cache is only valid for these weights.
         evaluator = LeafEvaluator(model, args.progress_weight, combine_combat=args.combine_combat_value)
-        states, actions, game_results, search_values = self_play_epoch(
+        states, actions, game_results, search_values, policy_targets = self_play_epoch(
             worker, evaluator, args.iterations_per_step, args.num_games)
 
         # Compute training targets from raw game results
-        targets = compute_targets(states, actions, game_results, search_values)
+        targets = compute_targets(states, actions, game_results, search_values, policy_targets)
 
         # Add to the replay buffer, holding out whole games for validation
         (train_states, train_targets), (val_states, val_targets) = split_by_game(
@@ -485,7 +584,8 @@ def main():
                 model, out, batch_states, args.progress_weight, args.combine_combat_value)
             losses = compute_losses(
                 out, batch_targets, args.hp_loss_weight, args.fight_progress_loss_weight,
-                args.combat_loss_weight, args.search_value_loss_weight, leaf_values, device)
+                args.combat_loss_weight, args.search_value_loss_weight, leaf_values, device,
+                args.policy_loss_weight)
 
             optimizer.zero_grad()
             losses["loss"].backward()
@@ -515,13 +615,15 @@ def main():
             val_losses = evaluate_losses(
                 model, val_buffer, args.batch_size, args.hp_loss_weight,
                 args.fight_progress_loss_weight, args.combat_loss_weight,
-                args.search_value_loss_weight, args.progress_weight, args.combine_combat_value, device)
+                args.search_value_loss_weight, args.progress_weight, args.combine_combat_value, device,
+                args.policy_loss_weight)
             train_sample = ReplayBuffer(capacity=len(val_buffer))
             train_sample.add_batch(*replay_buffer.sample(len(val_buffer)))
             train_eval_losses = evaluate_losses(
                 model, train_sample, args.batch_size, args.hp_loss_weight,
                 args.fight_progress_loss_weight, args.combat_loss_weight,
-                args.search_value_loss_weight, args.progress_weight, args.combine_combat_value, device)
+                args.search_value_loss_weight, args.progress_weight, args.combine_combat_value, device,
+                args.policy_loss_weight)
             for k, v in val_losses.items():
                 writer.add_scalar(f"val/{k}", v, epoch)
             for k, v in train_eval_losses.items():
@@ -533,7 +635,8 @@ def main():
         writer.add_scalar("train/trajectory_states", len(states), epoch)
 
         print(f"Epoch {epoch}: {len(states)} states, loss={avg_loss:.4f}, "
-              f"buffer={len(replay_buffer)}, selfplay={selfplay_time:.1f}s, train={train_time:.1f}s")
+              f"buffer={len(replay_buffer)}, selfplay={selfplay_time:.1f}s, train={train_time:.1f}s"
+              + (f", policy_top1={totals['policy_top1'] / steps:.3f}" if "policy_top1" in totals else ""))
 
         # Checkpoint every 10 epochs
         if (epoch + 1) % 10 == 0:

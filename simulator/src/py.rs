@@ -146,21 +146,50 @@ struct TerminalResult {
     timed_out: bool,
 }
 
+/// One recorded decision. The terminal state has every field but `state` None.
+struct TrajectoryStep {
+    /// State before the action.
+    state: GameState,
+    action: Option<Action>,
+    /// The chosen child's Q, pooled over roots (its total value summed over
+    /// roots / its visits summed over roots), not the root's average over all
+    /// children.
+    search_value: Option<f64>,
+    /// Root visit counts summed over roots, one per action of
+    /// `state.available_actions()` in that order (0 for unexpanded actions).
+    /// None when the search made no visits.
+    visits: Option<Vec<u32>>,
+}
+
+impl TrajectoryStep {
+    fn new(state: GameState) -> Self {
+        Self { state, action: None, search_value: None, visits: None }
+    }
+}
+
 /// One game session: base state + N root-parallel trees + trajectory recording.
 struct GameSession {
     base_state: StsState,
     roots: Vec<MctsTree<StsState>>,
-    /// (state_before_action, action_taken, search_value): the search value is the
-    /// chosen child's Q, pooled over roots (its total value summed over roots /
-    /// its visits summed over roots), not the root's average over all children.
-    /// Terminal state has action=None and search_value=None.
-    trajectory: Vec<(GameState, Option<Action>, Option<f64>)>,
+    trajectory: Vec<TrajectoryStep>,
     seed: u64,
     turn: u64,
     /// None = in progress, Some = terminal.
     result: Option<TerminalResult>,
+    search: SearchOptions,
+}
+
+/// How each tree searches (see `MctsWorker::new`).
+#[derive(Clone, Copy)]
+struct SearchOptions {
     /// Rescale Q to the tree's observed range during selection (see mcts::QBounds).
     normalize_q: bool,
+    /// PUCT over priors passed to `backprop` (see mcts::MctsTree::with_priors).
+    use_priors: bool,
+    fpu_reduction: f64,
+    /// Root priors are mixed with Dirichlet(alpha) noise: (1 - epsilon) P + epsilon noise.
+    dirichlet_alpha: f64,
+    dirichlet_epsilon: f64,
 }
 
 /// Tracks a pending leaf awaiting a neural network value.
@@ -176,15 +205,53 @@ impl GameSession {
         num_roots: usize,
         seed: u64,
         turn: u64,
-        normalize_q: bool,
+        search: SearchOptions,
     ) -> Vec<MctsTree<StsState>> {
         (0..num_roots)
             .map(|j| {
                 let mut det_state = base_state.clone();
                 det_state.inner.determinize(seed.wrapping_add(j as u64).wrapping_add(turn * 1000));
-                MctsTree::new(det_state).with_q_normalization(normalize_q)
+                MctsTree::new(det_state)
+                    .with_q_normalization(search.normalize_q)
+                    .with_priors(search.use_priors, search.fpu_reduction)
             })
             .collect()
+    }
+}
+
+/// `priors` mixed with Dirichlet(`alpha`) noise: (1 - epsilon) P + epsilon noise.
+fn add_dirichlet_noise(priors: &mut [f64], alpha: f64, epsilon: f64, rng: &mut impl rand::Rng) {
+    let noise: Vec<f64> = priors.iter().map(|_| sample_gamma(alpha, rng)).collect();
+    let total: f64 = noise.iter().sum();
+    if total <= 0.0 {
+        return;
+    }
+    for (p, n) in priors.iter_mut().zip(noise) {
+        *p = (1.0 - epsilon) * *p + epsilon * n / total;
+    }
+}
+
+/// Gamma(shape, 1) sample (Marsaglia-Tsang; shape < 1 via Gamma(shape + 1) U^(1/shape)).
+fn sample_gamma(shape: f64, rng: &mut impl rand::Rng) -> f64 {
+    if shape < 1.0 {
+        let u: f64 = rng.random::<f64>().max(f64::MIN_POSITIVE);
+        return sample_gamma(shape + 1.0, rng) * u.powf(1.0 / shape);
+    }
+    let d = shape - 1.0 / 3.0;
+    let c = 1.0 / (9.0 * d).sqrt();
+    loop {
+        // Standard normal by Box-Muller.
+        let u1: f64 = rng.random::<f64>().max(f64::MIN_POSITIVE);
+        let u2: f64 = rng.random();
+        let x = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+        let v = (1.0 + c * x).powi(3);
+        if v <= 0.0 {
+            continue;
+        }
+        let u: f64 = rng.random::<f64>().max(f64::MIN_POSITIVE);
+        if u.ln() < 0.5 * x * x + d - d * v + d * v.ln() {
+            return d * v;
+        }
     }
 }
 
@@ -213,12 +280,17 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
     }
 
     // Pick best action by total visits, breaking ties by mean value (with one
-    // visit per action, as after `expand_roots`, this is greedy on the leaf values).
+    // visit per action, as after `expand_roots`, this is greedy on the leaf values),
+    // then by order in available_actions, so play is reproducible from the seed
+    // (HashMap iteration order isn't).
+    let legal = session.base_state.inner.available_actions();
     let mean = |v: u32, total: f64| if v > 0 { total / v as f64 } else { f64::NEG_INFINITY };
-    let (_, (visits, total_value, best_action)) = aggregated
+    let (visits, total_value, best_action) = legal
         .iter()
-        .max_by(|(_, (v1, t1, _)), (_, (v2, t2, _))| {
-            v1.cmp(v2).then(mean(*v1, *t1).total_cmp(&mean(*v2, *t2)))
+        .filter_map(|a| aggregated.get(&format!("{:?}", a)))
+        .fold(None, |best: Option<&(u32, f64, Action)>, e| match best {
+            Some(b) if e.0.cmp(&b.0).then(mean(e.0, e.1).total_cmp(&mean(b.0, b.1))).is_le() => Some(b),
+            _ => Some(e),
         })
         .unwrap_or_else(|| {
             let screen = session.base_state.inner.current_screen();
@@ -242,10 +314,17 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
     // With no visits (no search ran) there is no value to record.
     let search_value = (best_visits > 0).then(|| total_value / best_visits as f64);
 
-    // Record (state, action, search value) in trajectory
+    // Root visits in available_actions order: the policy target.
+    let visits: Vec<u32> = legal
+        .iter()
+        .map(|a| aggregated.get(&format!("{:?}", a)).map_or(0, |e| e.0))
+        .collect();
+    let visits = (visits.iter().sum::<u32>() > 0).then_some(visits);
+
     if let Some(last) = session.trajectory.last_mut() {
-        last.1 = Some(best_action.clone());
-        last.2 = search_value;
+        last.action = Some(best_action.clone());
+        last.search_value = search_value;
+        last.visits = visits;
     }
 
     // Apply action to base state
@@ -262,7 +341,7 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
             fight_progress: if victory { 0.0 } else { loss_fight_progress(&session.base_state.inner) },
             timed_out: false,
         });
-        session.trajectory.push((session.base_state.inner.clone(), None, None));
+        session.trajectory.push(TrajectoryStep::new(session.base_state.inner.clone()));
         true
     } else if session.turn >= max_steps {
         eprintln!(
@@ -278,17 +357,17 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
             fight_progress: loss_fight_progress(&session.base_state.inner),
             timed_out: true,
         });
-        session.trajectory.push((session.base_state.inner.clone(), None, None));
+        session.trajectory.push(TrajectoryStep::new(session.base_state.inner.clone()));
         true
     } else {
-        session.trajectory.push((session.base_state.inner.clone(), None, None));
+        session.trajectory.push(TrajectoryStep::new(session.base_state.inner.clone()));
         session.turn += 1;
         session.roots = GameSession::build_trees(
             &session.base_state,
             num_roots,
             session.seed,
             session.turn,
-            session.normalize_q,
+            session.search,
         );
         false
     };
@@ -321,8 +400,16 @@ impl MctsWorker {
         max_steps: u64,
         value_head: &str,
         progress_weight: f64,
-        normalize_q: bool,
+        search: SearchOptions,
     ) -> PyResult<Self> {
+        if !(0.0..=1.0).contains(&search.dirichlet_epsilon) {
+            return Err(PyValueError::new_err(format!(
+                "dirichlet_epsilon must be in [0, 1], got {}", search.dirichlet_epsilon)));
+        }
+        if search.dirichlet_epsilon > 0.0 && !(search.dirichlet_alpha > 0.0 && search.dirichlet_alpha.is_finite()) {
+            return Err(PyValueError::new_err(format!(
+                "dirichlet_alpha must be positive with Dirichlet noise, got {}", search.dirichlet_alpha)));
+        }
         let terminal = match value_head {
             "gaussian" => TerminalValue::Progress,
             "outcome" => TerminalValue::Outcome { progress_weight },
@@ -338,15 +425,15 @@ impl MctsWorker {
             .map(|(i, inner)| {
                 let seed_i = seed.wrapping_add(i as u64);
                 let base_state = StsState::new(inner.clone());
-                let roots = GameSession::build_trees(&base_state, num_roots, seed_i, 0, normalize_q);
+                let roots = GameSession::build_trees(&base_state, num_roots, seed_i, 0, search);
                 GameSession {
                     base_state,
                     roots,
-                    trajectory: vec![(inner, None, None)], // initial state, no action yet
+                    trajectory: vec![TrajectoryStep::new(inner)], // initial state, no action yet
                     seed: seed_i,
                     turn: 0,
                     result: None,
-                    normalize_q,
+                    search,
                 }
             })
             .collect();
@@ -366,9 +453,13 @@ impl MctsWorker {
     /// `value_head` selects the terminal value scale: "gaussian" (legacy floor + hp/max_hp)
     /// or "outcome" (utility in [0, 1] with the given progress_weight).
     /// `normalize_q` rescales Q to each tree's observed value range during selection.
+    /// `use_priors` selects with PUCT over priors passed to `backprop` (one per legal
+    /// action of each leaf), with an unvisited action valued at its parent's Q minus
+    /// `fpu_reduction`; root priors get Dirichlet(`dirichlet_alpha`) noise with weight
+    /// `dirichlet_epsilon` (0 for none, e.g. in evaluation).
     /// `boss_hp_scale` multiplies boss-fight monster HP (curriculum).
     #[new]
-    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, boss_hp_scale=1.0))]
+    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, boss_hp_scale=1.0, use_priors=false, fpu_reduction=0.1, dirichlet_alpha=0.3, dirichlet_epsilon=0.0))]
     fn new(
         num_games: usize,
         num_roots: usize,
@@ -381,6 +472,10 @@ impl MctsWorker {
         progress_weight: f64,
         normalize_q: bool,
         boss_hp_scale: f32,
+        use_priors: bool,
+        fpu_reduction: f64,
+        dirichlet_alpha: f64,
+        dirichlet_epsilon: f64,
     ) -> PyResult<Self> {
         let initial_states = (0..num_games)
             .map(|i| {
@@ -397,7 +492,8 @@ impl MctsWorker {
             .collect();
         Self::from_initial_states(
             initial_states, num_roots, exploration_constant, seed, max_steps, value_head,
-            progress_weight, normalize_q,
+            progress_weight,
+            SearchOptions { normalize_q, use_priors, fpu_reduction, dirichlet_alpha, dirichlet_epsilon },
         )
     }
 
@@ -406,7 +502,7 @@ impl MctsWorker {
     /// Game i uses seed `seed + i`, as in the regular constructor: pass a different base
     /// seed than the run the states came from, or the searches reuse its determinizations.
     #[staticmethod]
-    #[pyo3(signature = (states, num_roots, exploration_constant, seed, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true))]
+    #[pyo3(signature = (states, num_roots, exploration_constant, seed, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, use_priors=false, fpu_reduction=0.1, dirichlet_alpha=0.3, dirichlet_epsilon=0.0))]
     fn from_states(
         states: Vec<PyGameState>,
         num_roots: usize,
@@ -416,6 +512,10 @@ impl MctsWorker {
         value_head: &str,
         progress_weight: f64,
         normalize_q: bool,
+        use_priors: bool,
+        fpu_reduction: f64,
+        dirichlet_alpha: f64,
+        dirichlet_epsilon: f64,
     ) -> PyResult<Self> {
         if let Some(i) = states.iter().position(|s| StsState::new(s.inner.clone()).is_terminal()) {
             return Err(PyValueError::new_err(format!(
@@ -425,7 +525,8 @@ impl MctsWorker {
         let initial_states = states.into_iter().map(|s| s.inner).collect();
         Self::from_initial_states(
             initial_states, num_roots, exploration_constant, seed, max_steps, value_head,
-            progress_weight, normalize_q,
+            progress_weight,
+            SearchOptions { normalize_q, use_priors, fpu_reduction, dirichlet_alpha, dirichlet_epsilon },
         )
     }
 
@@ -510,8 +611,14 @@ impl MctsWorker {
 
     /// Run random rollouts for all active games, parallelized across trees.
     /// Does num_iterations iterations per tree entirely in Rust.
-    fn run_random_rollouts(&mut self, num_iterations: usize) {
+    fn run_random_rollouts(&mut self, num_iterations: usize) -> PyResult<()> {
         use rayon::prelude::*;
+
+        // Random rollouts never set priors, so PUCT would never expand past the root.
+        if self.sessions.iter().any(|s| s.result.is_none() && s.search.use_priors) {
+            return Err(PyValueError::new_err(
+                "run_random_rollouts needs a worker without use_priors (rollouts don't set priors)"));
+        }
 
         let exploration_constant = self.exploration_constant;
         let terminal = self.terminal;
@@ -547,10 +654,16 @@ impl MctsWorker {
                 tree.backprop(leaf_idx, val);
             }
         });
+        Ok(())
     }
 
-    /// Backprop neural network values into pending leaves.
-    fn backprop(&mut self, values: Vec<f64>) -> PyResult<()> {
+    /// Backprop neural network values into pending leaves. With `use_priors`,
+    /// `priors` gives each leaf's prior over its legal actions (in
+    /// `available_actions()` order); root priors get the Dirichlet noise.
+    #[pyo3(signature = (values, priors=None))]
+    fn backprop(&mut self, values: Vec<f64>, priors: Option<Vec<Vec<f64>>>) -> PyResult<()> {
+        use rand::SeedableRng;
+
         if values.len() != self.pending_leaves.len() {
             return Err(PyValueError::new_err(format!(
                 "Expected {} values, got {}",
@@ -558,9 +671,52 @@ impl MctsWorker {
                 values.len()
             )));
         }
+        if let Some(p) = &priors {
+            if p.len() != values.len() {
+                return Err(PyValueError::new_err(format!(
+                    "Expected {} priors, got {}", values.len(), p.len())));
+            }
+        }
+        // Check every leaf's priors before changing any tree, so an error leaves the
+        // trees and pending leaves as they were and the call can be retried.
+        for (k, pending) in self.pending_leaves.iter().enumerate() {
+            let session = &self.sessions[pending.game_idx];
+            if !session.search.use_priors {
+                continue;
+            }
+            // Without priors a node is never expanded past.
+            let Some(p) = priors.as_ref().map(|p| &p[k]) else {
+                return Err(PyValueError::new_err("this worker uses priors; pass them to backprop"));
+            };
+            let num_actions = session.roots[pending.root_idx].nodes[pending.leaf_node_idx].actions.len();
+            if p.len() != num_actions {
+                return Err(PyValueError::new_err(format!(
+                    "Leaf {k} has {num_actions} legal actions but {} priors", p.len())));
+            }
+            if let Some(bad) = p.iter().find(|x| !x.is_finite() || **x < 0.0) {
+                return Err(PyValueError::new_err(format!(
+                    "Leaf {k} has a prior of {bad}; priors must be finite and non-negative")));
+            }
+        }
+        let mut priors = priors.map(|p| p.into_iter());
         for (pending, &value) in self.pending_leaves.iter().zip(values.iter()) {
-            let tree = &mut self.sessions[pending.game_idx].roots[pending.root_idx];
+            let session = &mut self.sessions[pending.game_idx];
+            let search = session.search;
+            let tree = &mut session.roots[pending.root_idx];
             tree.backprop(pending.leaf_node_idx, value);
+            let p = priors.as_mut().and_then(|it| it.next());
+            if !search.use_priors {
+                continue;
+            }
+            let mut p = p.expect("checked above");
+            if pending.leaf_node_idx == tree.root() && search.dirichlet_epsilon > 0.0 {
+                let noise_seed = session.seed
+                    .wrapping_mul(0x9E3779B97F4A7C15)
+                    .wrapping_add(session.turn.wrapping_mul(1000) + pending.root_idx as u64);
+                let mut rng = rand::rngs::SmallRng::seed_from_u64(noise_seed);
+                add_dirichlet_noise(&mut p, search.dirichlet_alpha, search.dirichlet_epsilon, &mut rng);
+            }
+            tree.set_priors(pending.leaf_node_idx, p);
         }
         self.pending_leaves.clear();
         Ok(())
@@ -571,6 +727,18 @@ impl MctsWorker {
     /// Games are stepped in parallel; the returned dicts are in game order.
     fn step_games<'py>(&mut self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
         use rayon::prelude::*;
+
+        // With priors, the first search iteration only evaluates the root; children
+        // are expanded from the second on. A root with no expanded child has nothing
+        // to pick from.
+        if let Some(i) = self.sessions.iter().position(|s| {
+            s.result.is_none() && s.search.use_priors
+                && s.roots.iter().all(|t| t.nodes[t.root()].children.is_empty())
+        }) {
+            return Err(PyValueError::new_err(format!(
+                "game {i} has no expanded root action: with use_priors, run at least 2 search \
+                 iterations per move")));
+        }
 
         let num_roots = self.num_roots;
         let max_steps = self.max_steps;
@@ -624,7 +792,7 @@ impl MctsWorker {
             result_dict.set_item("num_steps", session.trajectory.len())?;
             results.push(result_dict);
 
-            for (state, action, _) in &session.trajectory {
+            for TrajectoryStep { state, action, .. } in &session.trajectory {
                 states.push(PyGameState { inner: state.clone() });
                 actions.push(
                     action.as_ref().map(|a| serde_json::to_string(a).unwrap())
@@ -642,8 +810,66 @@ impl MctsWorker {
         self.sessions
             .iter()
             .filter(|s| s.result.is_some())
-            .flat_map(|s| s.trajectory.iter().map(|(_, _, v)| *v))
+            .flat_map(|s| s.trajectory.iter().map(|t| t.search_value))
             .collect()
+    }
+
+    /// Root visit counts of each state returned by `get_training_data` (same
+    /// order), one per action of the state's `available_actions()` in that
+    /// order: the policy target. None for terminal states and states the
+    /// search made no visits from.
+    fn get_policy_targets(&self) -> Vec<Option<Vec<u32>>> {
+        self.sessions
+            .iter()
+            .filter(|s| s.result.is_some())
+            .flat_map(|s| s.trajectory.iter().map(|t| t.visits.clone()))
+            .collect()
+    }
+
+    /// Diagnostic: shape of each in-progress game's first tree, in game order.
+    /// Call after the search for a move, before `step_games`. Returns dicts with
+    /// `nodes`, `max_depth` (deepest node, in actions), `pv_depth` (length of the
+    /// most-visited path from the root), `pv_end_turns` (EndTurns on that path),
+    /// `pv_leaves_combat` (the path's last node is no longer in the root's fight)
+    /// and `in_combat` (root state is in a fight).
+    fn tree_stats<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let mut out = Vec::new();
+        for session in self.sessions.iter().filter(|s| s.result.is_none()) {
+            let tree = &session.roots[0];
+            let mut depth = vec![0usize; tree.nodes.len()];
+            let mut max_depth = 0;
+            for (i, node) in tree.nodes.iter().enumerate() {
+                for &c in &node.children {
+                    depth[c] = depth[i] + 1;
+                    max_depth = max_depth.max(depth[c]);
+                }
+            }
+            let mut idx = tree.root();
+            let mut pv_depth = 0;
+            let mut pv_end_turns = 0;
+            while let Some(&best) = tree.nodes[idx].children.iter().max_by_key(|&&c| tree.nodes[c].visits) {
+                if tree.nodes[best].visits == 0 {
+                    break;
+                }
+                if matches!(tree.nodes[best].action, Some(Action::EndTurn)) {
+                    pv_end_turns += 1;
+                }
+                idx = best;
+                pv_depth += 1;
+            }
+            let root_combat = tree.nodes[tree.root()].state.inner.active_combat().is_some();
+            let end_combat = tree.nodes[idx].state.inner.active_combat().is_some();
+            let dict = PyDict::new(py);
+            dict.set_item("nodes", tree.nodes.len())?;
+            dict.set_item("max_depth", max_depth)?;
+            dict.set_item("pv_depth", pv_depth)?;
+            dict.set_item("pv_end_turns", pv_end_turns)?;
+            dict.set_item("pv_leaves_combat", root_combat && !end_combat)?;
+            dict.set_item("in_combat", root_combat)?;
+            dict.set_item("floor", session.base_state.inner.floor)?;
+            out.push(dict);
+        }
+        Ok(out)
     }
 
     /// Count of games still in progress.
@@ -733,6 +959,176 @@ struct TokenData {
     /// Monster power total counts: (batch,)
     #[pyo3(get)]
     monster_power_counts: Vec<u32>,
+    /// Legal actions per state, in `available_actions()` order: (batch,).
+    /// All zero unless extracted with `with_actions=True`.
+    #[pyo3(get)]
+    action_counts: Vec<u32>,
+    /// Per action, padded with 0 to (batch, max_actions) and flattened, row-major
+    /// (batch * max_actions * 6 values):
+    /// [kind, object type, object index, hand pointer, potion pointer, target pointer].
+    /// Kinds: `action_kind_index`. Object types: `ActionObject`; the index is into
+    /// the card/potion/relic ID lists, `map_kind_index`, or a label hash bucket.
+    /// Pointers are 1 + the position among this state's hand cards (the first
+    /// pile tokens), held potions, or encoded monsters; 0 for none.
+    #[pyo3(get)]
+    action_features: Vec<u32>,
+}
+
+/// Object type of an action in `TokenData.action_features` (the second value),
+/// exported to Python as `ActionObject` so the network reads the same values.
+#[pyclass(eq, eq_int, frozen)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ActionObject {
+    NoObject = 0,
+    Card = 1,
+    Potion = 2,
+    Relic = 3,
+    Map = 4,
+    Label = 5,
+}
+
+/// Number of hash buckets for option labels (events, Neow, choices, rewards).
+const NUM_LABEL_BUCKETS: u32 = 256;
+const NUM_ACTION_KINDS: u32 = 31;
+
+fn action_kind_index(action: &Action) -> u32 {
+    match action {
+        Action::TravelTo { .. } => 0,
+        Action::PickNeowBlessing { .. } => 1,
+        Action::PickEventOption { .. } => 2,
+        Action::TakeCard { .. } => 3,
+        Action::SkipCardReward => 4,
+        Action::TakeReward { .. } => 5,
+        Action::TakeRewardCard { .. } => 6,
+        Action::PickBossRelic { .. } => 7,
+        Action::SkipBossRelic => 8,
+        Action::BuyCard { .. } => 9,
+        Action::BuyRelic { .. } => 10,
+        Action::BuyPotion { .. } => 11,
+        Action::Purge { .. } => 12,
+        Action::LeaveShop => 13,
+        Action::Rest { .. } => 14,
+        Action::Smith { .. } => 15,
+        Action::OpenChest { .. } => 16,
+        Action::PickGridCard { .. } => 17,
+        Action::PickHandCard { .. } => 18,
+        Action::PickChoice { .. } => 19,
+        Action::PickDiscard { .. } => 20,
+        Action::PickExhaust { .. } => 21,
+        Action::PickTarget { .. } => 22,
+        Action::PickAutoPlay { .. } => 23,
+        Action::PickCustomScreenOption { .. } => 24,
+        Action::PlayCard { .. } => 25,
+        Action::EndTurn => 26,
+        Action::UsePotion { .. } => 27,
+        Action::DiscardPotion { .. } => 28,
+        Action::Proceed => 29,
+        Action::Skip => 30,
+    }
+}
+
+fn map_kind_index(kind: crate::map::MapNodeKind) -> u32 {
+    use crate::map::MapNodeKind::*;
+    match kind {
+        Monster => 0, Elite => 1, Rest => 2, Shop => 3,
+        Event => 4, Treasure => 5, Boss => 6, Unknown => 7,
+    }
+}
+
+/// Stable hash bucket (FNV-1a) for an option label.
+fn label_bucket(label: &str) -> u32 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in label.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    (h % NUM_LABEL_BUCKETS as u64) as u32
+}
+
+/// [kind, object type, object index, hand ptr, potion ptr, target ptr] for each
+/// of `s.available_actions()`, in order (see `TokenData::action_features`).
+/// Unknown IDs get no object rather than an error.
+fn extract_action_features(
+    s: &GameState,
+    card_id_map: &std::collections::HashMap<&str, u32>,
+    potion_id_map: &std::collections::HashMap<&str, u32>,
+    relic_id_map: &std::collections::HashMap<&str, u32>,
+) -> Vec<[u32; 6]> {
+    let card = |c: &crate::types::Card| card_id_map.get(c.id.as_str())
+        .map_or((ActionObject::NoObject, 0), |&i| (ActionObject::Card, i));
+    let potion = |id: &str| potion_id_map.get(id)
+        .map_or((ActionObject::NoObject, 0), |&i| (ActionObject::Potion, i));
+    let relic = |id: &str| relic_id_map.get(id)
+        .map_or((ActionObject::NoObject, 0), |&i| (ActionObject::Relic, i));
+    let label = |l: &str| (ActionObject::Label, label_bucket(l));
+
+    // Monster index -> 1 + position among encoded monsters (the network's monster tokens).
+    let mut target_ptr_of = [0u32; 4];
+    if let Some(Screen::Combat { monsters, .. }) = s.active_combat() {
+        let mut j = 0;
+        for (m_idx, m) in monsters.iter().enumerate().take(4) {
+            if is_encoded_monster(m) {
+                j += 1;
+                target_ptr_of[m_idx] = j;
+            }
+        }
+    }
+    let target_ptr = |idx: u8| target_ptr_of.get(idx as usize).copied().unwrap_or(0);
+    // Potion slot -> 1 + position among held potions (the network's potion tokens).
+    let potion_ptr = |slot: u8| {
+        let slot = slot as usize;
+        if s.potions.get(slot).map_or(true, |p| p.is_none()) {
+            return 0;
+        }
+        1 + s.potions[..slot].iter().filter(|p| p.is_some()).count() as u32
+    };
+
+    s.available_actions().iter().map(|a| {
+        let (mut obj, mut hand, mut pot, mut target) = ((ActionObject::NoObject, 0), 0, 0, 0);
+        match a {
+            Action::TravelTo { kind, .. } => obj = (ActionObject::Map, map_kind_index(*kind)),
+            Action::PickNeowBlessing { label: l, .. }
+            | Action::PickEventOption { label: l, .. }
+            | Action::PickChoice { label: l, .. }
+            | Action::PickCustomScreenOption { label: l, .. } => obj = label(l),
+            Action::TakeCard { card: c, .. }
+            | Action::TakeRewardCard { card: c, .. }
+            | Action::BuyCard { card: c, .. }
+            | Action::PickGridCard { card: c, .. }
+            | Action::PickHandCard { card: c, .. }
+            | Action::PickDiscard { card: c, .. }
+            | Action::PickExhaust { card: c, .. }
+            | Action::PickAutoPlay { card: c, .. } => obj = card(c),
+            Action::TakeReward { choice_index } => {
+                if let Screen::CombatRewards { rewards } = s.current_screen() {
+                    if let Some(r) = rewards.get(*choice_index as usize) {
+                        obj = match (&r.relic, &r.potion) {
+                            (Some(rl), _) => relic(&rl.id),
+                            (_, Some(p)) => potion(&p.id),
+                            _ => label(&r.reward_type),
+                        };
+                    }
+                }
+            }
+            Action::PickBossRelic { choice_index } => {
+                if let Screen::BossRelic { relics, .. } = s.current_screen() {
+                    if let Some(r) = relics.get(*choice_index as usize) {
+                        obj = relic(&r.id);
+                    }
+                }
+            }
+            Action::BuyRelic { relic: id, .. } => obj = relic(id),
+            Action::BuyPotion { potion: id, .. } => obj = potion(id),
+            Action::PickTarget { target_index, .. } => target = target_ptr(*target_index),
+            Action::PlayCard { hand_index, target_index, .. } => {
+                hand = *hand_index as u32 + 1;
+                target = target_index.map_or(0, target_ptr);
+            }
+            Action::UsePotion { slot, .. } | Action::DiscardPotion { slot } => pot = potion_ptr(*slot),
+            _ => {}
+        }
+        [action_kind_index(a), obj.0 as u32, obj.1, hand, pot, target]
+    }).collect()
 }
 
 /// Monsters the network sees: living ones, plus those about to summon (Slime Boss
@@ -743,7 +1139,9 @@ fn is_encoded_monster(m: &crate::types::Monster) -> bool {
 
 /// Extract token data from a batch of GameStates.
 /// card_ids, monster_ids, and power_ids define the index mappings (must match the embedding tables).
+/// With `with_actions`, also extracts each state's legal actions (`action_counts`, `action_features`).
 #[pyfunction]
+#[pyo3(signature = (states, card_ids, monster_ids, power_ids, potion_ids, relic_ids, with_actions=false))]
 fn extract_token_data(
     states: Vec<PyRef<PyGameState>>,
     card_ids: Vec<String>,
@@ -751,6 +1149,7 @@ fn extract_token_data(
     power_ids: Vec<String>,
     potion_ids: Vec<String>,
     relic_ids: Vec<String>,
+    with_actions: bool,
 ) -> PyResult<TokenData> {
     use std::collections::HashMap;
 
@@ -791,8 +1190,16 @@ fn extract_token_data(
     let mut monster_power_amts: Vec<Vec<f32>> = Vec::with_capacity(batch);
     let mut monster_power_pos: Vec<Vec<u32>> = Vec::with_capacity(batch);
 
+    let mut action_features: Vec<Vec<[u32; 6]>> = Vec::with_capacity(batch);
+
     for state_ref in &states {
         let s = &state_ref.inner;
+
+        action_features.push(if with_actions {
+            extract_action_features(s, &card_id_map, &potion_id_map, &relic_id_map)
+        } else {
+            Vec::new()
+        });
 
         // Player scalars
         player_scalars.push(vec![
@@ -968,6 +1375,15 @@ fn extract_token_data(
     for v in &mut monster_power_amts { v.resize(max_mp, 0.0); }
     for v in &mut monster_power_pos { v.resize(max_mp, 0); }
 
+    let action_counts: Vec<u32> = action_features.iter().map(|v| v.len() as u32).collect();
+    let max_actions = action_features.iter().map(|v| v.len()).max().unwrap_or(0);
+    let mut flat_action_features = Vec::with_capacity(batch * max_actions * 6);
+    for v in &action_features {
+        for i in 0..max_actions {
+            flat_action_features.extend_from_slice(&v.get(i).copied().unwrap_or([0; 6]));
+        }
+    }
+
     Ok(TokenData {
         player_scalars,
         in_combat,
@@ -993,7 +1409,16 @@ fn extract_token_data(
         monster_power_amounts: monster_power_amts,
         monster_power_positions: monster_power_pos,
         monster_power_counts,
+        action_counts,
+        action_features: flat_action_features,
     })
+}
+
+/// Sizes of the action feature vocabularies: (action kinds, label hash buckets,
+/// map room kinds).
+#[pyfunction]
+fn action_vocab_sizes() -> (u32, u32, u32) {
+    (NUM_ACTION_KINDS, NUM_LABEL_BUCKETS, 8)
 }
 
 /// Return a sorted list of all known card IDs.
@@ -1031,12 +1456,14 @@ pub fn sts_simulator(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyGameState>()?;
     m.add_class::<MctsWorker>()?;
     m.add_class::<TokenData>()?;
+    m.add_class::<ActionObject>()?;
     m.add_function(wrap_pyfunction!(all_card_ids, m)?)?;
     m.add_function(wrap_pyfunction!(all_monster_ids, m)?)?;
     m.add_function(wrap_pyfunction!(all_power_ids, m)?)?;
     m.add_function(wrap_pyfunction!(all_potion_ids, m)?)?;
     m.add_function(wrap_pyfunction!(all_relic_ids, m)?)?;
     m.add_function(wrap_pyfunction!(extract_token_data, m)?)?;
+    m.add_function(wrap_pyfunction!(action_vocab_sizes, m)?)?;
     m.add("MAX_FLOOR", MAX_FLOOR)?;
     m.add("DEFAULT_PROGRESS_WEIGHT", DEFAULT_PROGRESS_WEIGHT)?;
     Ok(())
