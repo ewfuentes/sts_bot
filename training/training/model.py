@@ -39,118 +39,13 @@ class StateEncoderConfig(msgspec.Struct):
     num_layers: int
     # "gaussian": legacy (mean, log_var) regression of floor + hp/max_hp.
     # "outcome": classification over outcome classes plus an auxiliary HP head.
-    # Defaults to "gaussian" so checkpoints saved before this field existed still load.
     value_head: str = "gaussian"
-    # Policy head over legal actions (prior for the search). Defaults to False
-    # so checkpoints saved before this field existed still load.
+    # Policy head over legal actions (prior for the search).
     policy_head: bool = False
-    # Card vocabulary: card_id_embedding's row order. None means LEGACY_CARD_IDS,
-    # the vocabulary of checkpoints saved before it was recorded: they unpickle
-    # with this default, so it can't be the current vocabulary. New models
-    # should pass card_ids=sts.all_card_ids(), or new cards read as stand-ins.
-    card_ids: list[str] | None = None
-    # Relic vocabulary: id_embeddings["relic"]'s row order. None means LEGACY_RELIC_IDS
-    # (pre-canonicalization 86-entry vocab) so existing checkpoints keep loading.
-    relic_ids: list[str] | None = None
-    # Power vocabulary: power_id_embedding's row order. None means LEGACY_POWER_IDS.
-    power_ids: list[str] | None = None
-    # Policy action_kind_embedding rows. None means LEGACY_NUM_ACTION_KINDS (31).
-    num_action_kinds: int | None = None
-    # Encode relic counters/charges via Fourier features added to relic tokens
-    # (mirrors power amounts). Defaults to False so older checkpoints keep exact outputs.
-    relic_state_features: bool = False
-
 
 
 VALUE_HEADS = ("gaussian", "outcome")
 
-# Cards added to the simulator after a model's vocabulary was fixed, and the
-# card each reads as for a model that doesn't know it.
-CARD_STAND_INS = {
-    curse: "AscendersBane"
-    for curse in ["BGInjury", "BGClumsy", "BGParasite", "BGRegret", "BGWrithe",
-                  "BGDoubt", "BGPain", "BGShame", "BGDecay"]
-}
-# The card vocabulary before it was recorded in checkpoints.
-LEGACY_CARD_IDS = sorted(set(sts.all_card_ids()) - set(CARD_STAND_INS))
-
-# Relic vocabulary before ID canonicalization (commit 5056419, 86 entries).
-LEGACY_RELIC_IDS = [
-    "BGAkabeko", "BGAnchor", "BGAstrolabe", "BGBag of Preparation", "BGBagOfPreparation",
-    "BGBirdFacedUrn", "BGBlack Blood", "BGBlackBlood", "BGBlood Vial", "BGBloodVial",
-    "BGBlueCandle", "BGCalipers", "BGCallingBell", "BGCaptainsWheel", "BGCentennialPuzzle",
-    "BGCharonsAshes", "BGCoffeeDripper", "BGCursedKey", "BGDeadBranch", "BGDollysMirror",
-    "BGDuVuDoll", "BGDuality", "BGEctoplasm", "BGEmptyCage", "BGEnchiridion",
-    "BGEternalFeather", "BGFrozenCore", "BGFusionHammer", "BGGamblingChip", "BGGolden Idol",
-    "BGGoldenEye", "BGGoldenIdol", "BGGremlinHorn", "BGHappyFlower", "BGHolyWater",
-    "BGHornCleat", "BGIceCream", "BGIncenseBurner", "BGInkBottle", "BGLantern",
-    "BGMarkOfPain", "BGMeat on the Bone", "BGMeatOnTheBone", "BGMercuryHourglass", "BGMoltenEgg2",
-    "BGMummifiedHand", "BGMutagenic Strength", "BGMutagenicStrength", "BGNecronomicon",
-    "BGNilrysCodex", "BGNinjaScroll", "BGOddlySmoothStone", "BGOldCoin", "BGOmamori",
-    "BGOrichalcum", "BGOrrery", "BGPandorasBox", "BGPeacePipe", "BGPenNib",
-    "BGPocketwatch", "BGRedMask", "BGRedSkull", "BGRegalPillow", "BGRingOfTheSerpent",
-    "BGRunicPyramid", "BGSelfFormingClay", "BGSneckoEye", "BGSozu", "BGSsserpentHead",
-    "BGStoneCalendar", "BGStrikeDummy", "BGSundial", "BGTheAbacus", "BGTheBoot",
-    "BGTheCourier", "BGTinyHouse", "BGToolbox", "BGToxicEgg2", "BGTungstenRod",
-    "BGVajra", "BGWarPaint", "BGWhetstone", "BGWhiteBeast", "BGWingBoots",
-    "BGWristBlade", "BoardGame:BurningBlood",
-]
-
-# Canonical mod relic IDs missing from LEGACY_RELIC_IDS mapped to their old pool ID
-# (or a neutral stand-in for BoardGame:BGTheDieRelic).
-RELIC_STAND_INS = {
-    "BGBird Faced Urn": "BGBirdFacedUrn",
-    "BGBlue Candle": "BGBlueCandle",
-    "BGDead Branch": "BGDeadBranch",
-    "BGDu-Vu Doll": "BGDuVuDoll",
-    "BGGambling Chip": "BGGamblingChip",
-    "BGGremlin Horn": "BGGremlinHorn",
-    "BGHappy Flower": "BGHappyFlower",
-    "BGIce Cream": "BGIceCream",
-    "BGIncense Burner": "BGIncenseBurner",
-    "BGMercury Hourglass": "BGMercuryHourglass",
-    "BGMolten Egg 2": "BGMoltenEgg2",
-    "BGMummified Hand": "BGMummifiedHand",
-    "BGNilry's Codex": "BGNilrysCodex",
-    "BGOddly Smooth Stone": "BGOddlySmoothStone",
-    "BGOld Coin": "BGOldCoin",
-    "BGPeace Pipe": "BGPeacePipe",
-    "BGPen Nib": "BGPenNib",
-    "BGRed Skull": "BGRedSkull",
-    "BGRegal Pillow": "BGRegalPillow",
-    "BGRunic Pyramid": "BGRunicPyramid",
-    "BGSelf Forming Clay": "BGSelfFormingClay",
-    "BGToxic Egg 2": "BGToxicEgg2",
-    "BGWar Paint": "BGWarPaint",
-    "BGWingedGreaves": "BGWingBoots",
-    "BGCalling Bell": "BGCallingBell",
-    "BGCoffee Dripper": "BGCoffeeDripper",
-    "BGCursed Key": "BGCursedKey",
-    "BGEmpty Cage": "BGEmptyCage",
-    "BGFusion Hammer": "BGFusionHammer",
-    "BGPandora's Box": "BGPandorasBox",
-    "BGRing of the Serpent": "BGRingOfTheSerpent",
-    "BGSnecko Eye": "BGSneckoEye",
-    "BGTiny House": "BGTinyHouse",
-    "BGWhite Beast Statue": "BGWhiteBeast",
-    # Every Ironclad run already holds BurningBlood, so mapping Loaded Die to it
-    # adds no false block/effect signal for legacy checkpoints.
-    "BoardGame:BGTheDieRelic": "BoardGame:BurningBlood",
-}
-
-# Power vocabulary before it was recorded in checkpoints (commit 5056419, 24 entries).
-LEGACY_POWER_IDS = [
-    "Angry", "BGAnger", "BGBerserk", "BGBurst", "BGCombust", "BGCorruption",
-    "BGCurlUp", "BGDarkEmbrace", "BGDoubleAttack", "BGIntangible", "BGJuggernaut",
-    "BGSharpHide", "BGSplit", "BGSporeCloud", "BGWeakened", "Barricade",
-    "DemonForm", "Evolve", "FeelNoPain", "FireBreathing", "LoseStrength",
-    "Metallicize", "NoDrawPower", "Ritual",
-]
-
-# Powers added after LEGACY_POWER_IDS, mapped to a stand-in in LEGACY_POWER_IDS.
-POWER_STAND_INS: dict[str, str] = {}
-
-LEGACY_NUM_ACTION_KINDS = 31
 
 
 def _device(embedding: nn.Embedding) -> torch.device:
@@ -306,28 +201,17 @@ class StateEncoder(nn.Module):
         self.idx_from_token_type = {x: i for i, x in enumerate(TOKEN_TYPES)}
         self.token_type_embedding = nn.Embedding(len(TOKEN_TYPES), self.model_dim)
 
-        card_ids = config.card_ids if config.card_ids is not None else LEGACY_CARD_IDS
-        self.idx_from_card_id = {x: i for i, x in enumerate(card_ids)}
+        self.idx_from_card_id = {x: i for i, x in enumerate(sts.all_card_ids())}
         self.card_id_embedding = nn.Embedding(len(self.idx_from_card_id), self.model_dim)
-        # Simulator cards this vocabulary lacks, read as a stand-in it has.
-        self.card_aliases = {card: stand_in for card, stand_in in CARD_STAND_INS.items()
-                             if card not in self.idx_from_card_id and stand_in in self.idx_from_card_id}
 
         self.idx_from_monster_id = {x: i for i, x in enumerate(sts.all_monster_ids())}
         self.monster_id_embedding = nn.Embedding(len(self.idx_from_monster_id), self.model_dim)
 
-        power_ids = config.power_ids if config.power_ids is not None else LEGACY_POWER_IDS
-        self.idx_from_power_id = {x: i for i, x in enumerate(power_ids)}
+        self.idx_from_power_id = {x: i for i, x in enumerate(sts.all_power_ids())}
         self.power_id_embedding = nn.Embedding(len(self.idx_from_power_id), self.model_dim)
-        self.power_aliases = {power: stand_in for power, stand_in in POWER_STAND_INS.items()
-                              if power not in self.idx_from_power_id and stand_in in self.idx_from_power_id}
 
         self.idx_from_potion_id = {x: i for i, x in enumerate(sts.all_potion_ids())}
-        relic_ids = config.relic_ids if config.relic_ids is not None else LEGACY_RELIC_IDS
-        self.idx_from_relic_id = {x: i for i, x in enumerate(relic_ids)}
-        self.relic_aliases = {relic: stand_in for relic, stand_in in RELIC_STAND_INS.items()
-                              if relic not in self.idx_from_relic_id and stand_in in self.idx_from_relic_id}
-        self.relic_state_features = config.relic_state_features
+        self.idx_from_relic_id = {x: i for i, x in enumerate(sts.all_relic_ids())}
         self.id_embeddings = nn.ModuleDict({
             "potion": nn.Embedding(len(self.idx_from_potion_id), self.model_dim),
             "relic": nn.Embedding(len(self.idx_from_relic_id), self.model_dim),
@@ -341,11 +225,9 @@ class StateEncoder(nn.Module):
         # playing a card or using/discarding a potion points at that card's or
         # potion's token instead.
         self.has_policy_head = config.policy_head
-        self.num_action_kinds = (config.num_action_kinds if config.num_action_kinds is not None
-                                 else LEGACY_NUM_ACTION_KINDS)
         if config.policy_head:
-            _, num_labels, num_map_kinds = sts.action_vocab_sizes()
-            self.action_kind_embedding = nn.Embedding(self.num_action_kinds, self.model_dim)
+            num_action_kinds, num_labels, num_map_kinds = sts.action_vocab_sizes()
+            self.action_kind_embedding = nn.Embedding(num_action_kinds, self.model_dim)
             self.action_label_embedding = nn.Embedding(num_labels, self.model_dim)
             self.action_map_embedding = nn.Embedding(num_map_kinds, self.model_dim)
             self.policy_head = mlp_head(1)
@@ -391,9 +273,7 @@ class StateEncoder(nn.Module):
         return tokens, mask
 
     def _featurize_relics(self, td: sts.TokenData) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """Relic tokens: ID + type embedding, plus Fourier-encoded counter/charge when enabled."""
-        if not self.relic_state_features:
-            return self._featurize_id_set(td.relic_indices, td.relic_lengths, "relic")
+        """Relic tokens: ID + type embedding, plus Fourier-encoded counter/charge."""
         dev = self.device
         indices = torch.tensor(td.relic_indices, dtype=torch.long)
         if indices.ndim < 2 or indices.shape[1] == 0:
@@ -538,11 +418,7 @@ class StateEncoder(nn.Module):
                                     list(self.idx_from_power_id.keys()),
                                     list(self.idx_from_potion_id.keys()),
                                     list(self.idx_from_relic_id.keys()),
-                                    with_actions=self.has_policy_head,
-                                    card_aliases=self.card_aliases,
-                                    relic_aliases=self.relic_aliases,
-                                    power_aliases=self.power_aliases,
-                                    num_action_kinds=self.num_action_kinds)
+                                    with_actions=self.has_policy_head)
         batch = len(states)
         all_tokens = []
         all_masks = []

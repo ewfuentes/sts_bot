@@ -76,8 +76,7 @@ def _check_output(out):
 
 
 def _outcome_model() -> StateEncoder:
-    return StateEncoder(StateEncoderConfig(model_dim=32, num_heads=4, num_layers=2, value_head="outcome",
-                                           card_ids=sts.all_card_ids()))
+    return StateEncoder(StateEncoderConfig(model_dim=32, num_heads=4, num_layers=2, value_head="outcome"))
 
 
 def test_forward_combat():
@@ -333,7 +332,7 @@ def test_boss_hp_scale_is_a_network_input():
     # Two states that differ only in the curriculum's boss HP scale.
     torch.manual_seed(0)
     model = StateEncoder(StateEncoderConfig(
-        model_dim=32, num_heads=2, num_layers=1, value_head="outcome", card_ids=sts.all_card_ids()))
+        model_dim=32, num_heads=2, num_layers=1, value_head="outcome"))
     model.eval()
     with torch.no_grad():
         out = model([make_combat_state(), make_combat_state(boss_hp_scale=0.2)])
@@ -360,7 +359,7 @@ def test_fourier_encoding_keeps_nearby_values_similar():
 def test_potions_and_relics_are_network_inputs(overrides):
     torch.manual_seed(0)
     model = StateEncoder(StateEncoderConfig(
-        model_dim=32, num_heads=2, num_layers=1, value_head="outcome", card_ids=sts.all_card_ids()))
+        model_dim=32, num_heads=2, num_layers=1, value_head="outcome"))
     model.eval()
     with torch.no_grad():
         out = model([make_combat_state(), make_combat_state(**overrides)])
@@ -390,23 +389,10 @@ def test_relic_counters_are_network_inputs_when_enabled():
     )
     assert td.relic_scalars == [[-1.0, 3.0], [-1.0, -2.0]]
 
-    # Disabled (legacy checkpoint default): counter changes do not alter outputs.
-    torch.manual_seed(0)
-    legacy = StateEncoder(StateEncoderConfig(
-        model_dim=32, num_heads=2, num_layers=1, value_head="outcome",
-        card_ids=sts.all_card_ids(), relic_ids=sts.all_relic_ids(),
-        power_ids=sts.all_power_ids(), relic_state_features=False,
-    )).eval()
-    with torch.no_grad():
-        out_legacy = legacy([fresh, spent])
-    assert torch.equal(out_legacy.outcome_logits[0], out_legacy.outcome_logits[1])
-
-    # Enabled: counter changes alter outputs.
+    # Counter changes alter outputs.
     torch.manual_seed(0)
     modern = StateEncoder(StateEncoderConfig(
         model_dim=32, num_heads=2, num_layers=1, value_head="outcome",
-        card_ids=sts.all_card_ids(), relic_ids=sts.all_relic_ids(),
-        power_ids=sts.all_power_ids(), relic_state_features=True,
     )).eval()
     with torch.no_grad():
         out_modern = modern([fresh, spent])

@@ -13,8 +13,7 @@ from training.train import compute_losses, compute_targets, policy_losses
 
 def _policy_model(**overrides) -> StateEncoder:
     torch.manual_seed(0)
-    config = dict(model_dim=32, num_heads=2, num_layers=1, value_head="outcome", policy_head=True,
-                  card_ids=sts.all_card_ids())
+    config = dict(model_dim=32, num_heads=2, num_layers=1, value_head="outcome", policy_head=True)
     config.update(overrides)
     return StateEncoder(StateEncoderConfig(**config))
 
@@ -103,8 +102,7 @@ def test_policy_logits_cover_exactly_the_legal_actions():
 
 
 def test_no_policy_head_by_default():
-    model = StateEncoder(StateEncoderConfig(model_dim=32, num_heads=2, num_layers=1, value_head="outcome",
-                                               card_ids=sts.all_card_ids()))
+    model = StateEncoder(StateEncoderConfig(model_dim=32, num_heads=2, num_layers=1, value_head="outcome"))
     assert model(_decision_states()[:2]).policy_logits is None
 
 

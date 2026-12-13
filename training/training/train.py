@@ -587,11 +587,6 @@ def main():
         num_layers=args.num_layers,
         value_head=args.value_head,
         policy_head=args.policy_head,
-        card_ids=sts.all_card_ids(),
-        relic_ids=sts.all_relic_ids(),
-        power_ids=sts.all_power_ids(),
-        num_action_kinds=sts.action_vocab_sizes()[0],
-        relic_state_features=True,
     )
     model = StateEncoder(config).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)

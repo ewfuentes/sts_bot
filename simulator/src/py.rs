@@ -1303,7 +1303,6 @@ fn extract_action_features(
     card_id_map: &std::collections::HashMap<&str, u32>,
     potion_id_map: &std::collections::HashMap<&str, u32>,
     relic_id_map: &std::collections::HashMap<&str, u32>,
-    max_action_kinds: u32,
 ) -> Vec<[u32; 6]> {
     let card = |c: &crate::types::Card| card_id_map.get(c.id.as_str())
         .map_or((ActionObject::NoObject, 0), |&i| (ActionObject::Card, i));
@@ -1378,12 +1377,7 @@ fn extract_action_features(
             Action::UsePotion { slot, .. } | Action::DiscardPotion { slot } => pot = potion_ptr(*slot),
             _ => {}
         }
-        // Legacy checkpoints may have fewer action kinds than the current simulator;
-        // remap unknown newer kinds to Proceed's index.
-        let kind = action_kind_index(a);
-        let fallback = action_kind_index(&Action::Proceed).min(max_action_kinds.saturating_sub(1));
-        let kind = if kind < max_action_kinds { kind } else { fallback };
-        [kind, obj.0 as u32, obj.1, hand, pot, target]
+        [action_kind_index(a), obj.0 as u32, obj.1, hand, pot, target]
     }).collect()
 }
 
@@ -1397,14 +1391,8 @@ fn is_encoded_monster(m: &crate::types::Monster) -> bool {
 /// card_ids, monster_ids, power_ids, potion_ids, and relic_ids define the index
 /// mappings (must match the embedding tables).
 /// With `with_actions`, also extracts each state's legal actions (`action_counts`, `action_features`).
-/// `*_aliases` map IDs missing from the corresponding vocabulary to a stand-in that is in it.
 #[pyfunction]
-#[pyo3(signature = (
-    states, card_ids, monster_ids, power_ids, potion_ids, relic_ids,
-    with_actions=false, card_aliases=None, relic_aliases=None, power_aliases=None,
-    num_action_kinds=None
-))]
-#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (states, card_ids, monster_ids, power_ids, potion_ids, relic_ids, with_actions=false))]
 fn extract_token_data(
     states: Vec<PyRef<PyGameState>>,
     card_ids: Vec<String>,
@@ -1413,48 +1401,17 @@ fn extract_token_data(
     potion_ids: Vec<String>,
     relic_ids: Vec<String>,
     with_actions: bool,
-    card_aliases: Option<std::collections::HashMap<String, String>>,
-    relic_aliases: Option<std::collections::HashMap<String, String>>,
-    power_aliases: Option<std::collections::HashMap<String, String>>,
-    num_action_kinds: Option<u32>,
 ) -> PyResult<TokenData> {
     use std::collections::HashMap;
 
-    fn apply_aliases<'a>(
-        kind: &str,
-        ids: &'a [String],
-        id_map: &mut HashMap<&'a str, u32>,
-        aliases: &'a Option<HashMap<String, String>>,
-    ) -> PyResult<()> {
-        for (alias, target) in aliases.iter().flatten() {
-            let idx = *id_map.get(target.as_str()).ok_or_else(|| {
-                PyValueError::new_err(format!("{kind} alias {alias} -> {target}: {target} isn't in {kind}_ids"))
-            })?;
-            if ids.iter().any(|c| c == alias) {
-                return Err(PyValueError::new_err(format!(
-                    "{kind} alias {alias} -> {target}: {alias} is already in {kind}_ids")));
-            }
-            id_map.insert(alias.as_str(), idx);
-        }
-        Ok(())
-    }
-
-    let mut card_id_map: HashMap<&str, u32> = card_ids.iter().enumerate()
+    let card_id_map: HashMap<&str, u32> = card_ids.iter().enumerate()
         .map(|(i, s)| (s.as_str(), i as u32)).collect();
-    apply_aliases("card", &card_ids, &mut card_id_map, &card_aliases)?;
-
     let potion_id_map: HashMap<&str, u32> = potion_ids.iter().enumerate()
         .map(|(i, s)| (s.as_str(), i as u32)).collect();
-
-    let mut relic_id_map: HashMap<&str, u32> = relic_ids.iter().enumerate()
+    let relic_id_map: HashMap<&str, u32> = relic_ids.iter().enumerate()
         .map(|(i, s)| (s.as_str(), i as u32)).collect();
-    apply_aliases("relic", &relic_ids, &mut relic_id_map, &relic_aliases)?;
-
-    let mut power_id_map: HashMap<&str, u32> = power_ids.iter().enumerate()
+    let power_id_map: HashMap<&str, u32> = power_ids.iter().enumerate()
         .map(|(i, s)| (s.as_str(), i as u32)).collect();
-    apply_aliases("power", &power_ids, &mut power_id_map, &power_aliases)?;
-
-    let max_action_kinds = num_action_kinds.unwrap_or(NUM_ACTION_KINDS);
     let intent_map: HashMap<&str, u32> = [
         ("UNKNOWN", 0), ("ATTACK", 1), ("ATTACK_BUFF", 2), ("BUFF", 3),
     ].into_iter().collect();
@@ -1490,7 +1447,7 @@ fn extract_token_data(
         let s = &state_ref.inner;
 
         action_features.push(if with_actions {
-            extract_action_features(s, &card_id_map, &potion_id_map, &relic_id_map, max_action_kinds)
+            extract_action_features(s, &card_id_map, &potion_id_map, &relic_id_map)
         } else {
             Vec::new()
         });
