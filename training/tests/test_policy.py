@@ -376,12 +376,6 @@ class _Sized:
         return len(self.states)
 
 
-@pytest.mark.parametrize("discount", [0.0, -0.5, 1.5])
-def test_a_discount_outside_zero_to_one_is_rejected(discount):
-    with pytest.raises(ValueError, match="discount"):
-        _puct_worker(discount=discount)
-
-
 def test_root_stats_ends_fight_only_for_a_root_in_a_fight():
     worker = MctsWorker(num_games=1, num_roots=1, exploration_constant=1.41, seed=3,
                         combat_only=False, value_head="outcome")
