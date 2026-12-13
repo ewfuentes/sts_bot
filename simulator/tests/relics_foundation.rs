@@ -1,16 +1,11 @@
-//! Batch 0a tests: canonical relic IDs, exhaustive allowlist, Effect::GainRelic,
+//! Relic foundation tests: canonical relic IDs, every relic implemented, Effect::GainRelic,
 //! global 6-energy cap, and draw-before-roll turn-start order.
 
 use std::collections::HashSet;
 use sts_simulator::{pools, relic_db, Action, Card, GameState, HandCard, Screen};
 
-/// Relics in `pools::RELICS`, `pools::BOSS_RELICS`, or `relic_db::STARTER_RELICS`
-/// that do not yet have `relic_db::RELICS` entries (or are handled outside `relic_db`
-/// like `BGRegal Pillow` in Action::Rest). Shrinks with every batch until empty.
-const UNIMPLEMENTED_RELICS: &[&str] = &[];
-
 #[test]
-fn every_pool_and_starter_relic_is_accounted_for_with_canonical_ids() {
+fn every_pool_and_starter_relic_is_implemented_with_canonical_ids() {
     // Mod pool sizes: 58 regular relics, 20 boss relics (BGEternalFeather removed
     // in AbstractBGRelic.initializeBossRelics), 2 starters, 1 special (BGDiscardedOld Coin) = 81 unique IDs.
     assert_eq!(pools::RELICS.len(), 58);
@@ -27,22 +22,15 @@ fn every_pool_and_starter_relic_is_accounted_for_with_canonical_ids() {
         .collect();
     assert_eq!(all_pool_and_starter.len(), 81);
 
+    // Every relic a run can hold is implemented, under the same ID (a typo on
+    // either side shows up here).
     let implemented: HashSet<&str> = relic_db::implemented_relic_ids().into_iter().collect();
-    let unimplemented: HashSet<&str> = UNIMPLEMENTED_RELICS.iter().copied().collect();
+    let unknown: Vec<&&str> = implemented.difference(&all_pool_and_starter).collect();
+    assert!(unknown.is_empty(), "relic_db IDs missing from pools/starters: {:?}", unknown);
+    let missing: Vec<&&str> = all_pool_and_starter.difference(&implemented).collect();
+    assert!(missing.is_empty(), "pool/starter relics not implemented in relic_db: {:?}", missing);
 
-    // No typo in relic_db::RELICS (every implemented relic must exist in pools or starters).
-    let unknown_implemented: Vec<&&str> = implemented.difference(&all_pool_and_starter).collect();
-    assert!(unknown_implemented.is_empty(), "relic_db IDs missing from pools/starters: {:?}", unknown_implemented);
-
-    // No overlap between implemented and UNIMPLEMENTED_RELICS.
-    let overlap: Vec<&&str> = implemented.intersection(&unimplemented).collect();
-    assert!(overlap.is_empty(), "relics listed in both relic_db and UNIMPLEMENTED_RELICS: {:?}", overlap);
-
-    // Disjoint union must cover every pool & starter relic exactly.
-    let covered: HashSet<&str> = implemented.union(&unimplemented).copied().collect();
-    assert_eq!(covered, all_pool_and_starter);
-
-    // all_relic_ids() matches the exact 80 canonical IDs.
+    // all_relic_ids() matches the exact 81 canonical IDs.
     let all_ids: HashSet<&str> = relic_db::all_relic_ids().into_iter().collect();
     assert_eq!(all_ids, all_pool_and_starter);
 }
