@@ -3,6 +3,8 @@ use crate::effects::Effect;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
     StartOfCombat,
+    /// Fires at combat victory BEFORE EndOfCombat (e.g. BGMeatOnTheBone.endBattleMotBPatch).
+    PreEndOfCombat,
     EndOfCombat,
     OnExhaust,
     OnDraw { card_type: crate::card_db::CardType },
@@ -168,6 +170,18 @@ static POWERS: &[PowerInfo] = &[
         triggers: &[TriggeredEffect {
             trigger: Trigger::PlayerStartOfTurn,
             effects: &[Effect::ApplyPower { target: crate::effects::EffectTarget::_Self, power_id: "BGIntangible", amount: i16::MIN }],
+            front_effects: &[],
+        }],
+        modifiers: &[],
+    },
+    PowerInfo {
+        id: "BGTriggerAnyDieAbilityPower",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::PlayerEndOfTurn,
+            effects: &[Effect::RemoveTriggerDiePower {
+                power_id: "BGTriggerAnyDieAbilityPower",
+                activate_fallback: true,
+            }],
             front_effects: &[],
         }],
         modifiers: &[],

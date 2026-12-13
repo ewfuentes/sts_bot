@@ -4,12 +4,32 @@ use crate::effects::{Effect, HandSelectAction};
 use crate::map::MapNodeKind;
 use crate::types::{Card, Monster, Power};
 
+fn default_true() -> bool {
+    true
+}
+
+/// Per-relic combat-scoped state (parallel to `GameState.relics`), stored inside
+/// `Screen::Combat` so combat uses never mutate `GameState.relics` and
+/// `post_combat_key()` stays invariant across a fight.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CombatRelicState {
+    /// Remaining uses this combat (e.g. 1 for Abacus/Toolbox/Gambling Chip/once-per-combat clickables, 2 for Holy Water).
+    pub uses_left: u8,
+    /// Per-relic HP loss tracker (BGCentennialPuzzle, BGSelf Forming Clay).
+    #[serde(default)]
+    pub lost_hp_seen: bool,
+    /// Per-relic power-played-this-turn tracker (BGMummified Hand).
+    #[serde(default)]
+    pub played_power_this_turn: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TargetReason {
     Card(Card),
     Power(Power),
-    /// Placeholder used in static power_db templates; resolved to a concrete
-    /// variant by substitute_amount before the effect executes.
+    Relic(String),
+    /// Placeholder used in static power_db/relic_db templates; resolved to a
+    /// concrete variant before the effect executes.
     Pending,
 }
 
@@ -53,6 +73,19 @@ pub enum Screen {
         /// The die roll for this turn (1-6). None if not yet rolled.
         #[serde(default)]
         die_roll: Option<u8>,
+        /// The initial die roll before Abacus/Toolbox/Gambler's Brew (updated by Gambling Chip).
+        #[serde(default)]
+        initial_die_roll: Option<u8>,
+        /// True once the die roll has been locked in and die relics have triggered this turn.
+        /// Defaults to true when deserializing legacy combat fixtures without this field.
+        #[serde(default = "default_true")]
+        die_locked: bool,
+        /// True if the player lost HP this turn (checked by BGInvinciblePlayerPower / Incense Burner).
+        #[serde(default)]
+        took_damage_this_turn: bool,
+        /// Per-relic combat state (parallel to `GameState.relics`).
+        #[serde(default)]
+        relic_states: Vec<CombatRelicState>,
         /// Per-combat RNG, seeded from the map node's seed.
         #[serde(skip)]
         rng: crate::rng::Rng,
@@ -62,6 +95,9 @@ pub enum Screen {
     },
     CombatRewards {
         rewards: Vec<Reward>,
+        /// True when these rewards came from an Elite combat (used by Eggs' Act 2+ Elite check).
+        #[serde(default)]
+        from_elite: bool,
     },
     BossRelic {
         relics: Vec<crate::types::Relic>,
@@ -81,6 +117,8 @@ pub enum Screen {
     Grid {
         purpose: String,
         cards: Vec<Card>,
+        #[serde(default)]
+        skippable: bool,
     },
     HandSelect {
         min_cards: u8,
@@ -227,6 +265,10 @@ impl Screen {
             player_powers: vec![],
             turn: 0,
             die_roll: None,
+            initial_die_roll: None,
+            die_locked: true,
+            took_damage_this_turn: false,
+            relic_states: vec![],
             rng: crate::rng::Rng::from_seed(seed),
         }
     }

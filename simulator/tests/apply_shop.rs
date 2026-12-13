@@ -115,7 +115,7 @@ fn purge_opens_grid() {
 
     assert_eq!(state.gold, 93);
     match state.current_screen() {
-        Screen::Grid { purpose, cards } => {
+        Screen::Grid { purpose, cards, .. } => {
             assert_eq!(purpose, "purge");
             assert_eq!(cards.len(), 2);
         }

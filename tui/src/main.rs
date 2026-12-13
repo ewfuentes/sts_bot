@@ -185,6 +185,7 @@ fn make_initial_state(seed: u64) -> GameState {
 
         ],
         "relics": [
+            {"id": "BoardGame:BGTheDieRelic", "name": "Loaded Die", "counter": -1},
             {"id": "BoardGame:BurningBlood", "name": "Burning Blood", "counter": -1},
         ],
         "potions": [null, null],
@@ -472,6 +473,7 @@ fn build_status(state: &GameState, view_screen: usize) -> Vec<Line<'static>> {
             player_powers,
             turn,
             die_roll,
+            die_locked,
             ..
         } = combat
         {
@@ -484,10 +486,11 @@ fn build_status(state: &GameState, view_screen: usize) -> Vec<Line<'static>> {
                 Span::raw(format!("  Block: {}", player_block)),
                 Span::raw(format!("  Turn: {}", turn)),
                 Span::raw(format!(
-                    "  Die: {}",
+                    "  Die: {}{}",
                     die_roll
                         .map(|d| d.to_string())
-                        .unwrap_or_else(|| "-".into())
+                        .unwrap_or_else(|| "-".into()),
+                    if !*die_locked { " (unlocked)" } else { "" },
                 )),
             ]));
 
@@ -644,13 +647,14 @@ fn format_screen_name(screen: &Screen) -> String {
         Screen::Shop { .. } => "Shop".into(),
         Screen::ShopRoom => "Shop Room".into(),
         Screen::Treasure => "Treasure".into(),
-        Screen::CardReward { cards } => format!("Card Reward ({} cards)", cards.len()),
-        Screen::CombatRewards { rewards } => format!("Combat Rewards ({} items)", rewards.len()),
+        Screen::CardReward { cards, .. } => format!("Card Reward ({} cards)", cards.len()),
+        Screen::CombatRewards { rewards, .. } => format!("Combat Rewards ({} items)", rewards.len()),
         Screen::BossRelic { relics, cards } => {
             format!("Boss Relic ({} relics, {} cards)", relics.len(), cards.len())
         }
-        Screen::Grid { purpose, cards } => {
-            format!("Select card to {} ({} cards)", purpose, cards.len())
+        Screen::Grid { purpose, cards, skippable } => {
+            let opt = if *skippable { ", optional" } else { "" };
+            format!("Select card to {} ({} cards{})", purpose, cards.len(), opt)
         }
         Screen::HandSelect { cards, .. } => format!("Select from hand ({} cards)", cards.len()),
         Screen::DiscardSelect { cards, .. } => {
@@ -663,6 +667,7 @@ fn format_screen_name(screen: &Screen) -> String {
             let reason_str = match reason {
                 sts_simulator::TargetReason::Card(c) => c.name.clone(),
                 sts_simulator::TargetReason::Power(p) => p.id.clone(),
+                sts_simulator::TargetReason::Relic(r) => r.clone(),
                 sts_simulator::TargetReason::Pending => "...".into(),
             };
             format!("Select target ({})", reason_str)
@@ -733,7 +738,7 @@ fn format_action(action: &Action, state: &GameState) -> String {
             )
         }
         Action::TakeReward { choice_index, .. } => {
-            if let Screen::CombatRewards { rewards } = state.current_screen() {
+            if let Screen::CombatRewards { rewards, .. } = state.current_screen() {
                 let idx = *choice_index as usize;
                 if idx < rewards.len() {
                     let r = &rewards[idx];
@@ -793,6 +798,7 @@ fn format_action(action: &Action, state: &GameState) -> String {
             let reason_str = match reason {
                 sts_simulator::TargetReason::Card(c) => c.name.clone(),
                 sts_simulator::TargetReason::Power(p) => p.id.clone(),
+                sts_simulator::TargetReason::Relic(r) => r.clone(),
                 sts_simulator::TargetReason::Pending => "?".into(),
             };
             format!("Target {} ({})", target_name, reason_str)
@@ -819,6 +825,8 @@ fn format_action(action: &Action, state: &GameState) -> String {
             format!("Discard potion slot {}", slot)
         }
         Action::UsePotion { label, .. } => format!("Use {}", label),
+        Action::UseRelic { relic_id, .. } => format!("Use relic: {}", relic_id),
+        Action::LockInDie { roll } => format!("Lock in die: {}", roll),
         Action::Proceed => "Proceed".into(),
         Action::Skip => "Skip".into(),
     }

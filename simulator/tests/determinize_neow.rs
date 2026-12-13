@@ -76,7 +76,7 @@ fn choose_a_card_opens_reward_after_determinize() {
 
     // Should be on card reward screen with 3 cards
     match state.current_screen() {
-        sts_simulator::Screen::CardReward { cards } => {
+        sts_simulator::Screen::CardReward { cards, .. } => {
             assert_eq!(cards.len(), 3);
         }
         other => panic!("Expected CardReward screen, got {:?}", other),

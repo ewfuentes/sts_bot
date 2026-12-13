@@ -26,8 +26,8 @@ fn neow_remove_card_matches_live_game() {
     // Compare: both should be Grid with purpose=purge
     match (state.current_screen(), live_grid_state.current_screen()) {
         (
-            Screen::Grid { purpose: sim_purpose, cards: sim_cards },
-            Screen::Grid { purpose: live_purpose, cards: live_cards },
+            Screen::Grid { purpose: sim_purpose, cards: sim_cards, .. },
+            Screen::Grid { purpose: live_purpose, cards: live_cards, .. },
         ) => {
             assert_eq!(sim_purpose, live_purpose, "Grid purpose mismatch");
             assert_eq!(

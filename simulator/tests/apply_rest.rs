@@ -55,7 +55,7 @@ fn smith_opens_upgrade_grid() {
     state.apply(&Action::Smith { choice_index: 1 });
 
     match state.current_screen() {
-        Screen::Grid { purpose, cards } => {
+        Screen::Grid { purpose, cards, .. } => {
             assert_eq!(purpose, "upgrade");
             // Only non-upgraded cards should appear
             assert_eq!(cards.len(), 2);

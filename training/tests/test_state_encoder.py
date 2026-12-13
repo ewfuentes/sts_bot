@@ -418,6 +418,36 @@ def test_translator_forwards_relic_counter():
     ]
 
 
+def test_combat_relic_counter_updates_after_use_and_resets_after_fight():
+    # Follow-up from Batch 0b review: combat-scoped relic uses override Relic.counter
+    # during combat, update when spent, and reset to persistent counter after the fight.
+    s = make_combat_state(
+        relics=[
+            {"id": "BoardGame:BGTheDieRelic", "name": "Loaded Die", "counter": -1},
+            {"id": "BGTheAbacus", "name": "The Abacus", "counter": -1},
+        ],
+    )
+    # Put combat in unlocked die state at roll 5 so Abacus can shift 5 -> 6
+    data = __import__("json").loads(s.to_json())
+    data["screen"]["die_roll"] = 5
+    data["screen"]["initial_die_roll"] = 5
+    data["screen"]["die_locked"] = False
+    s = sts.GameState.from_json(__import__("json").dumps(data))
+
+    def scalars(st):
+        td = sts.extract_token_data(
+            [st], sts.all_card_ids(), sts.all_monster_ids(),
+            sts.all_power_ids(), sts.all_potion_ids(), sts.all_relic_ids(),
+        )
+        return td.relic_scalars[0]
+
+    assert scalars(s) == [-1.0, 1.0]
+    s.apply(__import__("json").dumps({"type": "lock_in_die", "roll": 6}))
+    assert scalars(s) == [-1.0, 0.0]
+    post = s.post_combat(8)
+    assert scalars(post) == [-1.0, -1.0]
+
+
 def test_a_game_cut_off_mid_fight_ends_its_last_floor_at_zero_hp():
     # Floor 1 ends at hp 6; floor 2 is cut off in a fight at hp 5. Its outcome
     # class and combat labels say it died there, so the floor's HP target is 0.

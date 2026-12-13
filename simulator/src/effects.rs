@@ -53,17 +53,27 @@ pub enum Effect {
     },
     Draw(u8),
     GainEnergy(u8),
+    /// Spend energy when playing a card (routes card-play energy deduction through Effects).
+    SpendEnergy(u8),
+    /// Refill player energy at start of turn (base energy + BGIce Cream carry-over, capped at MAX_ENERGY).
+    RechargeEnergy,
+    /// Reset player block to 0 at start of turn unless PreventBlockDecay (Barricade/Blur) is active.
+    DecayPlayerBlock,
     Heal(u16),
     LoseHP(u16),
     GainGold(u16),
     LoseGold(u16),
     /// Open a Grid screen to purge a card from the deck.
     PurgeFromDeck,
+    /// Open a skippable Grid screen to purge a card from the deck (BGPeace Pipe).
+    PurgeFromDeckOptional,
     /// Open a Grid screen to upgrade a card from the deck.
     UpgradeFromDeck,
-    /// Gain a specific relic by ID. Single funnel for every relic acquisition;
-    /// initial counters and on_equip effects hook in here starting in Batch 1.
+    /// Gain a specific relic by ID. Single funnel for every relic acquisition
+    /// (sets initial_counter, initializes combat uses if in combat, queues on_equip).
     GainRelic(String),
+    /// Decrement a finite-charge relic's counter (sets -2 when reaching 0, matching mod setCounter(-2)).
+    DecrementRelicCounter(&'static str),
     /// Gain a random relic from the relic pool (delegates to GainRelic).
     GainRandomRelic,
     /// Gain a random curse from the curse pool.
@@ -93,7 +103,9 @@ pub enum Effect {
     BonfireOffer,
     /// Roll 1d6 and queue effects based on the result. Seed is injected at event setup.
     EventDieRoll { seed: u64, outcomes: &'static [DieOutcome] },
-    /// Gain a random potion from the potion pool into an empty slot.
+    /// Gain a specific potion into the first empty slot. Single funnel for every potion gain.
+    GainPotion(crate::types::Potion),
+    /// Gain a random potion from the potion pool into an empty slot (delegates to GainPotion).
     GainRandomPotion,
     /// Heal up to a minimum HP (e.g. Meat on the Bone heals to 4 if below).
     HealToMinHP(u16),
@@ -197,13 +209,33 @@ pub enum Effect {
     /// `max_alive`: if non-zero, spawn only while fewer than this many monsters with this
     /// id are alive (e.g. Acid Slime L summons into 4 slots).
     SpawnMonster { id: &'static str, hp: u16, max_alive: u8 },
-    /// Roll the die and check for die-modifying potions/relics. If any are
-    /// present, pushes a ConfirmDieRoll to the front of the queue.
+    /// Roll the die (1..=6), update monster moves, and immediately lock in if
+    /// no die modifiers (Gambling Chip, The Abacus, Toolbox, Gambler's Brew) are available.
     RollDie,
-    /// Presents a choice screen to keep or change the die roll.
-    /// Pushed to front of queue by RollDie when modifiers are available.
+    /// Consume Gambling Chip's once-per-combat use and roll a fresh die (Effect::RollDie).
+    RerollDie,
+    /// Lock in the combat die roll to `roll`, consume Abacus/Toolbox/Gambler's Brew
+    /// per BGTheDieRelic.lockRollAndActivateDieRelics, and fire owned DieControlledRelics.
+    /// When `forced` is true (triggered by PlayCard/UsePotion/EndTurn), wildcard die powers
+    /// resolve immediately to their fallback (BGTriggerAnyDieAbilityPower.onInitialApplication).
+    LockInDieRoll { roll: u8, forced: bool },
+    /// Activate an owned DieControlledRelic via an active wildcard power (BGActivateDieAbilityAction).
+    ActivateDieRelic { relic_index: u8 },
+    /// Remove a wildcard die trigger power, optionally firing its onRemove fallback.
+    RemoveTriggerDiePower { power_id: &'static str, activate_fallback: bool },
+    /// End-of-player-turn phase (relic EOT, power EOT, hand discard/ethereal/retain).
+    EndPlayerTurn,
+    /// Monster turn phase (block decay, monster moves, monster EOT, next-move update).
+    RunMonsterTurns,
+    /// Start-of-next-player-turn phase (block decay, turn++, RechargeEnergy, start powers, Draw, RollDie).
+    StartPlayerTurn,
+    /// Clear a potion slot (e.g. using a potion or consuming Gambler's Brew on lock-in).
+    ConsumePotionSlot(u8),
+    /// Revive player from lethal damage via Fairy Potion in `slot` (sets HP to 2, destroys slot).
+    FairyRevive(u8),
+    /// Presents a choice screen to keep or change the die roll (legacy; unused once RollDie uses LockInDie).
     ConfirmDieRoll,
-    /// Set the combat die roll to a specific value (chosen via ConfirmDieRoll).
+    /// Set the combat die roll to a specific value (legacy; unused once RollDie uses LockInDie).
     SetDieRoll(u8),
     /// Fill all empty potion slots from the potion deck (Entropic Brew).
     FillPotionSlots,

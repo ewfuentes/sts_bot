@@ -4381,12 +4381,16 @@ fn gamblers_brew_offers_choice_on_end_turn() {
 
     state.apply(&Action::EndTurn);
 
-    // Should be on a ChoiceSelect screen with 6 options (keep + change to 1-6)
-    if let Screen::ChoiceSelect { choices, .. } = state.current_screen() {
-        assert_eq!(choices.len(), 6);
-    } else {
-        panic!("Expected ChoiceSelect screen, got {:?}", state.current_screen());
-    }
+    // Mod behavior (TheDie.roll): stays on Combat with die_locked = false and offers
+    // LockInDie for all 6 faces alongside normal combat actions.
+    let Screen::Combat { die_locked, .. } = state.current_screen() else {
+        panic!("Expected Combat screen, got {:?}", state.current_screen());
+    };
+    assert!(!*die_locked);
+    let lock_actions: Vec<u8> = state.available_actions().into_iter()
+        .filter_map(|a| match a { Action::LockInDie { roll } => Some(roll), _ => None })
+        .collect();
+    assert_eq!(lock_actions, vec![1, 2, 3, 4, 5, 6]);
 }
 
 #[test]
@@ -4398,19 +4402,16 @@ fn gamblers_brew_keep_roll_does_not_consume() {
 
     state.apply(&Action::EndTurn);
 
-    // Find the "Keep" option
-    let keep_idx = if let Screen::ChoiceSelect { choices, .. } = state.current_screen() {
-        choices.iter().position(|(label, _)| label.starts_with("Keep")).unwrap()
-    } else {
-        panic!("Expected ChoiceSelect");
+    let initial = match state.current_screen() {
+        Screen::Combat { die_roll: Some(r), die_locked: false, .. } => *r,
+        other => panic!("Expected unlocked Combat, got {:?}", other),
     };
 
-    state.apply(&Action::PickChoice { label: "Keep".into(), choice_index: keep_idx as u8 });
+    state.apply(&Action::LockInDie { roll: initial });
 
-    // Potion should still be present
+    // Potion should still be present and die should be locked
     assert!(state.potions[0].is_some());
-    // Should be back in combat
-    assert!(matches!(state.current_screen(), Screen::Combat { .. }));
+    assert!(matches!(state.current_screen(), Screen::Combat { die_locked: true, .. }));
 }
 
 #[test]
@@ -4422,26 +4423,19 @@ fn gamblers_brew_change_roll_consumes_potion() {
 
     state.apply(&Action::EndTurn);
 
-    // Get the current roll to find a "Change" option
-    let (change_idx, change_value) = if let Screen::ChoiceSelect { choices, .. } = state.current_screen() {
-        choices.iter().enumerate()
-            .find(|(_, (label, _))| label.starts_with("Change"))
-            .map(|(i, (label, _))| {
-                let value: u8 = label.chars().last().unwrap().to_digit(10).unwrap() as u8;
-                (i, value)
-            })
-            .unwrap()
-    } else {
-        panic!("Expected ChoiceSelect");
+    let initial = match state.current_screen() {
+        Screen::Combat { die_roll: Some(r), die_locked: false, .. } => *r,
+        other => panic!("Expected unlocked Combat, got {:?}", other),
     };
+    let change_value = (initial % 6) + 1;
 
-    state.apply(&Action::PickChoice { label: "Change".into(), choice_index: change_idx as u8 });
+    state.apply(&Action::LockInDie { roll: change_value });
 
-    // Potion should be consumed
+    // Potion should be consumed and die roll updated & locked
     assert!(state.potions[0].is_none());
-    // Should be back in combat with updated die roll
-    if let Screen::Combat { die_roll, .. } = state.current_screen() {
+    if let Screen::Combat { die_roll, die_locked, .. } = state.current_screen() {
         assert_eq!(*die_roll, Some(change_value));
+        assert!(*die_locked);
     } else {
         panic!("Expected Combat screen");
     }
@@ -5434,18 +5428,19 @@ fn turn_one_draws_opening_hand_and_starting_powers_before_die_roll() {
     let mut state = GameState::from_json(&serde_json::to_string(&json).unwrap()).unwrap();
     state.start_combat();
 
-    let Screen::ChoiceSelect { choices, .. } = state.current_screen() else {
-        panic!("expected the die-roll choice, got {:?}", state.current_screen());
+    let Screen::Combat { hand, monsters, die_locked, initial_die_roll, .. } = state.current_screen() else {
+        panic!("expected unlocked Combat screen, got {:?}", state.current_screen());
     };
-    let change = choices.iter().position(|(label, _)| label == "Change to 6").unwrap();
-    let Some(Screen::Combat { hand, monsters, .. }) = state.screen.iter().rev().nth(1) else { panic!() };
+    assert!(!*die_locked, "Gambler's Brew leaves die unlocked for modification");
     assert_eq!(hand.len(), 2, "opening hand is drawn before Gambler's Brew choice");
     assert!(monsters[0].powers.iter().any(|p| p.id == "Ritual"),
         "monster starting powers resolve before die roll");
+    let target_roll = if *initial_die_roll == Some(6) { 5 } else { 6 };
 
-    state.apply(&Action::PickChoice { label: "Change to 6".into(), choice_index: change as u8 });
-    let Screen::Combat { hand, monsters, die_roll, .. } = state.current_screen() else { panic!() };
-    assert_eq!(*die_roll, Some(6));
+    state.apply(&Action::LockInDie { roll: target_roll });
+    let Screen::Combat { hand, monsters, die_roll, die_locked, .. } = state.current_screen() else { panic!() };
+    assert_eq!(*die_roll, Some(target_roll));
+    assert!(*die_locked);
     assert_eq!(hand.len(), 2);
     assert!(monsters[0].powers.iter().any(|p| p.id == "Ritual"));
     assert!(state.potions[0].is_none());

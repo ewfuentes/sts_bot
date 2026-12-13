@@ -45,7 +45,7 @@ fn choose_a_card_opens_reward_with_3_cards() {
     state.apply(&action);
 
     match state.current_screen() {
-        Screen::CardReward { cards } => {
+        Screen::CardReward { cards, .. } => {
             assert_eq!(cards.len(), 3);
             // Cards should have IDs from the ironclad pool
             for card in cards {
@@ -118,7 +118,7 @@ fn three_potions_opens_combat_rewards() {
     state.apply(&state.available_actions()[0].clone());
 
     match state.current_screen() {
-        Screen::CombatRewards { rewards } => {
+        Screen::CombatRewards { rewards, .. } => {
             assert_eq!(rewards.len(), 3);
             for r in rewards {
                 assert_eq!(r.reward_type, "POTION");
@@ -136,7 +136,7 @@ fn three_potions_opens_combat_rewards() {
     // Should have 1 potion in slot, 2 rewards remaining
     assert!(state.potions[0].is_some());
     match state.current_screen() {
-        Screen::CombatRewards { rewards } => assert_eq!(rewards.len(), 2),
+        Screen::CombatRewards { rewards, .. } => assert_eq!(rewards.len(), 2),
         other => panic!("Expected CombatRewards with 2 remaining, got {:?}", other),
     }
 
@@ -162,7 +162,7 @@ fn colorless_card_draws_from_colorless_deck() {
     state.apply(&state.available_actions()[0].clone());
 
     match state.current_screen() {
-        Screen::CardReward { cards } => {
+        Screen::CardReward { cards, .. } => {
             assert_eq!(cards.len(), 3);
         }
         other => panic!("Expected CardReward, got {:?}", other),
