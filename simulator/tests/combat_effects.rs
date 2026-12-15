@@ -1654,7 +1654,7 @@ fn flame_barrier_no_attacking_monsters() {
     }
 }
 
-// ── PlayTopOfDraw ──
+// ── DrawThenPlay ──
 
 #[test]
 fn havoc_plays_untargeted_card_from_draw() {
@@ -4743,7 +4743,7 @@ fn distilled_chaos_draws_and_offers_auto_play() {
     state.apply(&use_potion(0, "BoardGame:BGDistilledChaos"));
 
     // Should be on AutoPlaySelect with 3 cards
-    if let Screen::AutoPlaySelect { cards } = state.current_screen() {
+    if let Screen::AutoPlaySelect { cards, .. } = state.current_screen() {
         assert_eq!(cards.len(), 3);
     } else {
         panic!("Expected AutoPlaySelect screen, got {:?}", state.current_screen());
@@ -4783,7 +4783,7 @@ fn distilled_chaos_plays_cards_sequentially() {
     state.apply(&use_potion(0, "BoardGame:BGDistilledChaos"));
 
     // Pick Defend (untargeted) first
-    let defend_idx = if let Screen::AutoPlaySelect { cards } = state.current_screen() {
+    let defend_idx = if let Screen::AutoPlaySelect { cards, .. } = state.current_screen() {
         cards.iter().position(|c| c.id == "BGDefend_R").unwrap()
     } else {
         panic!("Expected AutoPlaySelect");
@@ -4793,28 +4793,16 @@ fn distilled_chaos_plays_cards_sequentially() {
         choice_index: defend_idx as u8,
     });
 
-    // Should have gained block and still be on AutoPlaySelect with 2 cards
-    if let Screen::AutoPlaySelect { cards } = state.current_screen() {
-        assert_eq!(cards.len(), 2);
+    // Still choosing the order: BGDistilledChaosChoice asks for all of it before any card is
+    // played.
+    if let Screen::AutoPlaySelect { cards, order } = state.current_screen() {
+        assert_eq!((cards.len(), order.len()), (2, 1));
     } else {
-        // Might be on combat if auto-play screen was popped — check block
         panic!("Expected AutoPlaySelect with 2 cards, got {:?}", state.current_screen());
     }
 
-    // Pick a Strike — single monster, target auto-resolves
-    state.apply(&Action::PickAutoPlay {
-        card: make_card("BGStrike_R", 1, "ATTACK"),
-        choice_index: 0,
-    });
-
-    // Should still be on AutoPlaySelect with 1 card
-    if let Screen::AutoPlaySelect { cards } = state.current_screen() {
-        assert_eq!(cards.len(), 1);
-    } else {
-        panic!("Expected AutoPlaySelect with 1 card, got {:?}", state.current_screen());
-    }
-
-    // Pick the last Strike — auto-resolves, screen pops
+    // Pick a Strike: the other one is the only card left, so the order is complete and all
+    // three are played. Single monster, so the targets resolve themselves.
     state.apply(&Action::PickAutoPlay {
         card: make_card("BGStrike_R", 1, "ATTACK"),
         choice_index: 0,

@@ -215,29 +215,26 @@ fn scry_waits_until_it_is_finished() {
 
 /// `BGPlayThreeDrawnCardsAction` asks for the whole order at once, and
 /// `BGDistilledChaosChoice.onChoseThisOption` only queues the first card, which is played
-/// when the action queue is empty: the first pick resumes the waiting effects.
+/// when the action queue is empty: the waiting effects run once the order is complete, before
+/// the first card asks for its target (`addToBot`).
 #[test]
-fn distilled_chaos_order_waits_until_the_first_pick() {
-    let mut state = ask(in_combat(&[5, 5]), Effect::CollectForAutoPlay);
-    assert!(matches!(state.current_screen(), Screen::AutoPlaySelect { .. }));
-    discard_potions(&mut state);
-    let defend = state.available_actions().into_iter()
-        .find(|a| matches!(a, Action::PickAutoPlay { card, .. } if card.id == "BGDefend_R")).unwrap();
-    state.apply(&defend);
-    assert!(matches!(state.current_screen(), Screen::AutoPlaySelect { cards } if cards.len() == 2));
-    assert_eq!((state.gold, effects_left(&state)), (11, 0));
-
-    // An attack asks for its target above the cards that are left; the effects behind the
-    // order wait for that answer instead.
-    let mut state = ask(in_combat(&[5, 5]), Effect::CollectForAutoPlay);
-    let strike = state.available_actions().into_iter()
-        .find(|a| matches!(a, Action::PickAutoPlay { card, .. } if card.id == "BGStrike_R")).unwrap();
-    state.apply(&strike);
-    assert!(matches!(state.current_screen(), Screen::TargetSelect { .. }));
-    discard_potions(&mut state);
-    let target = state.available_actions().into_iter().next().unwrap();
-    state.apply(&target);
-    assert_eq!((state.gold, effects_left(&state)), (11, 0));
+fn distilled_chaos_order_waits_until_it_is_complete() {
+    let pick = |state: &mut GameState, id: &str| {
+        let pick = state.available_actions().into_iter()
+            .find(|a| matches!(a, Action::PickAutoPlay { card, .. } if card.id == id)).unwrap();
+        state.apply(&pick);
+    };
+    for (first, second) in [("BGDefend_R", "BGStrike_R"), ("BGStrike_R", "BGDefend_R")] {
+        let chaos = Effect::PlayDrawnCards { count: 3, exhaust: false, hand_before: 0 };
+        let mut state = ask(in_combat(&[5, 5]), chaos);
+        assert!(matches!(state.current_screen(), Screen::AutoPlaySelect { .. }));
+        pick(&mut state, first);
+        assert!(matches!(state.current_screen(), Screen::AutoPlaySelect { cards, .. } if cards.len() == 2));
+        discard_potions(&mut state);
+        pick(&mut state, second);
+        assert!(matches!(state.current_screen(), Screen::TargetSelect { .. }));
+        assert_eq!((state.gold, effects_left(&state)), (11, 0));
+    }
 }
 
 /// Claiming one reward leaves the screen open, so it doesn't resume what waits for the screen.
@@ -332,7 +329,7 @@ fn distilled_chaos_without_cards_pauses_nothing() {
     let mut state = in_combat(&[5, 5]);
     let Screen::Combat { hand, .. } = state.current_screen_mut() else { unreachable!() };
     hand.clear();
-    run(&mut state, &[Effect::CollectForAutoPlay, Effect::GainGold(1)]);
+    run(&mut state, &[Effect::PlayDrawnCards { count: 3, exhaust: false, hand_before: 0 }, Effect::GainGold(1)]);
     assert!(matches!(state.current_screen(), Screen::Combat { .. }));
     assert_eq!((state.gold, effects_left(&state)), (11, 0));
 }

@@ -299,6 +299,14 @@ pub fn new_card(id: &str, upgraded: bool) -> crate::types::Card {
     }
 }
 
+/// Upgrade a card, or undo its upgrade, and give it the cost that goes with that.
+pub fn set_upgraded(card: &mut crate::types::Card, upgraded: bool) {
+    card.upgraded = upgraded;
+    if let Some(info) = lookup(&card.id) {
+        card.cost = info.effective_cost(upgraded);
+    }
+}
+
 /// Return a sorted list of all known card IDs.
 pub fn all_card_ids() -> Vec<&'static str> {
     let mut ids: Vec<&str> = CARD_DB.keys().copied().collect();
@@ -351,14 +359,16 @@ static CARD_DB: LazyLock<HashMap<&'static str, CardInfo>> = LazyLock::new(|| {
             .upgraded_effects(&[Damage(10)]),
         CardInfo::new("BGUppercut", 2, CardType::Attack, CardTarget::Enemy, &[
                 Damage(3),
-                ApplyPower { target: TargetEnemy, power_id: "BGWeakened", amount: 1 },
                 ApplyPower { target: TargetEnemy, power_id: "BGVulnerable", amount: 1 },
+                ApplyPower { target: TargetEnemy, power_id: "BGWeakened", amount: 1 },
             ])
             .rarity(CardRarity::Rare)
+            // BGUppercut.use: the Weak power always has an amount of 1; only the stack amount
+            // is upgraded.
             .upgraded_effects(&[
                 Damage(3),
-                ApplyPower { target: TargetEnemy, power_id: "BGWeakened", amount: 2 },
                 ApplyPower { target: TargetEnemy, power_id: "BGVulnerable", amount: 2 },
+                ApplyPowerOrStack { target: TargetEnemy, power_id: "BGWeakened", amount: 1, stack_amount: 2 },
             ]),
         CardInfo::new("BGCarnage", 2, CardType::Attack, CardTarget::Enemy, &[Damage(4)])
             .rarity(CardRarity::Uncommon)
@@ -441,7 +451,7 @@ static CARD_DB: LazyLock<HashMap<&'static str, CardInfo>> = LazyLock::new(|| {
             &[Block(3), FlameBarrier(1)])
             .rarity(CardRarity::Uncommon)
             .upgraded_effects(&[Block(4), FlameBarrier(1)]),
-        CardInfo::new("BGHavoc", 1, CardType::Skill, CardTarget::None, &[PlayTopOfDraw])
+        CardInfo::new("BGHavoc", 1, CardType::Skill, CardTarget::None, &[DrawThenPlay { count: 1, exhaust: true }])
             .upgraded_cost(0),
         CardInfo::new("BGExhume", 1, CardType::Skill, CardTarget::None, &[SelectFromExhaustToHand])
             .rarity(CardRarity::Rare)
@@ -495,16 +505,16 @@ static CARD_DB: LazyLock<HashMap<&'static str, CardInfo>> = LazyLock::new(|| {
             .rarity(CardRarity::Uncommon)
             .exhaust()
             .upgraded_effects(&[ApplyPower { target: TargetEnemy, power_id: "BGWeakened", amount: 3 }]),
-        CardInfo::new("BGShockwave", 2, CardType::Skill, CardTarget::AllEnemy, &[
-                ApplyPower { target: AllEnemies, power_id: "BGWeakened", amount: 1 },
-                ApplyPower { target: AllEnemies, power_id: "BGVulnerable", amount: 1 },
-            ])
+        CardInfo::new("BGShockwave", 2, CardType::Skill, CardTarget::AllEnemy, &[ForEachEnemy(&[
+                ApplyPower { target: TargetEnemy, power_id: "BGVulnerable", amount: 1 },
+                ApplyPower { target: TargetEnemy, power_id: "BGWeakened", amount: 1 },
+            ])])
             .rarity(CardRarity::Uncommon)
             .exhaust()
-            .upgraded_effects(&[
-                ApplyPower { target: AllEnemies, power_id: "BGWeakened", amount: 2 },
-                ApplyPower { target: AllEnemies, power_id: "BGVulnerable", amount: 1 },
-            ]),
+            .upgraded_effects(&[ForEachEnemy(&[
+                ApplyPower { target: TargetEnemy, power_id: "BGVulnerable", amount: 1 },
+                ApplyPower { target: TargetEnemy, power_id: "BGWeakened", amount: 2 },
+            ])]),
         CardInfo::new("BGSeeing Red", 1, CardType::Skill, CardTarget::None, &[GainEnergy(2)])
             .exhaust()
             .upgraded_cost(0),

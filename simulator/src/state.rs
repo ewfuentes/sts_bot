@@ -262,13 +262,7 @@ impl RewardPools {
                 } else {
                     id
                 };
-                Some(Card {
-                    id: id.clone(),
-                    name: id,
-                    cost: 0,
-                    card_type: "UNKNOWN".to_string(),
-                    upgraded: false,
-                })
+                Some(card_db::new_card(&id, false))
             })
             .collect()
     }
@@ -280,13 +274,13 @@ impl RewardPools {
             "RARE_CARD" => (0..3)
                 .filter_map(|_| {
                     let id = self.rare_deck.draw()?;
-                    Some(Card { id: id.clone(), name: id, cost: 0, card_type: "UNKNOWN".to_string(), upgraded: false })
+                    Some(card_db::new_card(&id, false))
                 })
                 .collect(),
             "UPGRADED_CARD" => {
                 let mut cards = self.draw_card_reward(3);
                 for c in &mut cards {
-                    c.upgraded = true;
+                    card_db::set_upgraded(c, true);
                 }
                 cards
             }
@@ -300,13 +294,7 @@ impl RewardPools {
         let mut cards = Vec::with_capacity(count);
         for _ in 0..count {
             let Some(id) = self.rare_deck.draw() else { break };
-            cards.push(Card {
-                id: id.clone(),
-                name: id,
-                cost: 0,
-                card_type: "UNKNOWN".to_string(),
-                upgraded: false,
-            });
+            cards.push(card_db::new_card(&id, false));
         }
         cards
     }
@@ -316,7 +304,7 @@ impl RewardPools {
         (0..count)
             .filter_map(|_| {
                 let id = self.colorless_deck.draw()?;
-                Some(Card { id: id.clone(), name: id, cost: 0, card_type: "UNKNOWN".to_string(), upgraded: false })
+                Some(card_db::new_card(&id, false))
             })
             .collect()
     }
@@ -1161,7 +1149,7 @@ impl GameState {
     fn apply_egg_previews(&self, cards: &mut [Card]) {
         for c in cards.iter_mut() {
             if !c.upgraded && self.egg_for_card(c).is_some() {
-                c.upgraded = true;
+                card_db::set_upgraded(c, true);
             }
         }
     }
@@ -1179,8 +1167,8 @@ impl GameState {
                 return;
             }
             match card_type_of(c) {
-                Some(card_db::CardType::Attack) if molten => c.upgraded = true,
-                Some(card_db::CardType::Skill) if toxic => c.upgraded = true,
+                Some(card_db::CardType::Attack) if molten => card_db::set_upgraded(c, true),
+                Some(card_db::CardType::Skill) if toxic => card_db::set_upgraded(c, true),
                 _ => {}
             }
         };
@@ -1233,7 +1221,9 @@ impl GameState {
                 Some(card_db::CardType::Skill) => toxic,
                 _ => false,
             };
-            Card { upgraded, ..card.clone() }
+            let mut card = card.clone();
+            card_db::set_upgraded(&mut card, upgraded);
+            card
         };
         for screen in &mut self.screen {
             if let Screen::Shop { cards, .. } = screen {
@@ -1560,7 +1550,7 @@ impl GameState {
                                 let reward = match rarity {
                                     card_db::CardRarity::Rare => Some(Effect::FullHeal),
                                     card_db::CardRarity::Uncommon => Some(Effect::Heal(3)),
-                                    _ if c.card_type == "CURSE" => Some(Effect::LoseHP(1)),
+                                    _ if card_type_of(&c) == Some(card_db::CardType::Curse) => Some(Effect::LoseHP(1)),
                                     _ => None,
                                 };
                                 effects.push(Effect::RemoveCardFromDeck(c));
@@ -2062,13 +2052,14 @@ impl GameState {
                 self.drain_effect_queue();
             }
             Action::EndTurn => {
-                // AbstractBGPower.EndTurnPatch: powers such as Mayhem use themselves first, and
-                // the turn only ends once everything they queue is done.
-                self.effect_queue.push_back((Effect::AutoActivatePowers, ResolvedTarget::NoTarget));
-                // Queue the four end-of-turn phases. EndPlayerTurn snapshots in-hand
-                // end-of-turn triggers before any forced die lock-in or EOT power draws
-                // execute, matching AbstractRoom.endTurn / GameActionManager.callEndOfTurnActions.
+                // EndTurnButton.disable queues a null card, which makes GameActionManager run
+                // callEndOfTurnActions (EndPlayerTurn). AbstractPlayer.updateInput goes on only
+                // once no action or card is left: AbstractBGPower.EndTurnPatch uses powers such
+                // as Combust and Mayhem, and when those are done too, AbstractRoom.endTurn
+                // triggers the powers' atEndOfTurn and discards the hand.
                 self.effect_queue.push_back((Effect::EndPlayerTurn, ResolvedTarget::NoTarget));
+                self.effect_queue.push_back((Effect::AutoActivatePowers, ResolvedTarget::NoTarget));
+                self.effect_queue.push_back((Effect::TriggerEndOfTurnPowers, ResolvedTarget::NoTarget));
                 self.effect_queue.push_back((Effect::DiscardHandAtEndOfTurn, ResolvedTarget::NoTarget));
                 self.effect_queue.push_back((Effect::RunMonsterTurns, ResolvedTarget::NoTarget));
                 self.effect_queue.push_back((Effect::StartPlayerTurn, ResolvedTarget::NoTarget));
@@ -2175,31 +2166,27 @@ impl GameState {
             }
             Action::PickAutoPlay { choice_index, .. } => {
                 let idx = *choice_index as usize;
-                if let Screen::AutoPlaySelect { cards } = self.current_screen() {
+                if let Screen::AutoPlaySelect { cards, order } = self.current_screen_mut() {
                     if idx < cards.len() {
-                        let card = cards[idx].clone();
-                        // The mod asks for the whole order at once and then finishes its
-                        // action queue before it plays the first card
-                        // (`BGDistilledChaosChoice.onChoseThisOption`), so the first pick
-                        // already answers the question.
-                        self.resume_effects_waiting_for_top_screen();
-                        // Remove the card from the screen
-                        if let Screen::AutoPlaySelect { cards } = self.current_screen_mut() {
-                            cards.remove(idx);
+                        order.push(cards.remove(idx));
+                        if cards.len() == 1 {
+                            order.append(cards);
                         }
-                        // If no cards remain, pop the screen
-                        if let Screen::AutoPlaySelect { cards } = self.current_screen() {
-                            if cards.is_empty() {
-                                self.pop_screen();
+                        if cards.is_empty() {
+                            let mut then = std::mem::take(order);
+                            let card = then.remove(0);
+                            self.pop_screen();
+                            // BGDistilledChaosChoice.onChoseThisOption: the first card is queued
+                            // at once (addToTop), but asking for its target waits for the
+                            // actions already there (addToBot). Each card queues the next one.
+                            let has_target = card_db::lookup(&card.id).is_some_and(|i| i.target.has_target());
+                            let mode = crate::effects::QueuedCardMode::AutoPlay { exhaust: false, in_hand: true, then };
+                            let schedule = (Effect::ScheduleFollowUp { card, mode }, ResolvedTarget::NoTarget);
+                            if has_target {
+                                push_before_turn_barrier(&mut self.effect_queue, schedule);
+                            } else {
+                                self.effect_queue.push_front(schedule);
                             }
-                        }
-
-                        if self.schedule_queued_card(
-                            card,
-                            crate::effects::QueuedCardMode::AutoPlay { force_exhaust: false },
-                        ) {
-                            self.wait_for_top_screen();
-                        } else {
                             self.drain_effect_queue();
                         }
                     }
@@ -2589,27 +2576,26 @@ impl GameState {
                 }
             };
 
-            let mut count = 0usize;
-            if exhaust_matched {
-                let mut kept = Vec::new();
-                for hc in hand.drain(..) {
-                    if matches_filter(&hc.card) {
-                        count += 1;
-                        self.effect_queue.push_front((Effect::ExhaustCard { card: hc.card }, ResolvedTarget::NoTarget));
-                    } else {
-                        kept.push(hc);
-                    }
-                }
+            let mut exhausted = Vec::new();
+            let count = if exhaust_matched {
+                let (matched, kept) = hand.drain(..).partition::<Vec<_>, _>(|hc| matches_filter(&hc.card));
                 *hand = kept;
+                exhausted = matched;
+                exhausted.len()
             } else {
-                count = hand.iter().filter(|hc| matches_filter(&hc.card)).count();
-            }
+                hand.iter().filter(|hc| matches_filter(&hc.card)).count()
+            };
 
             let total_effects = count * per_card.len();
             for i in (0..total_effects).rev() {
                 let effect_idx = i % per_card.len();
                 let mapped = apply_attack_relic_bonus(&per_card[effect_idx], bonus);
                 self.effect_queue.push_front((mapped, target));
+            }
+            // BGFiendFireAction and BlockPerNonAttackAction add the exhausts to the top last,
+            // so every card is exhausted before the first hit or Block.
+            for hc in exhausted {
+                self.effect_queue.push_front((Effect::ExhaustCard { card: hc.card }, ResolvedTarget::NoTarget));
             }
         }
     }
@@ -2924,14 +2910,37 @@ impl GameState {
                     }
                 }
             }
-            Effect::ApplyPower { target: effect_target, power_id, amount } => {
+            Effect::ForEachEnemy(effects) => {
+                if let Some(Screen::Combat { monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
+                    for i in crate::screen::monster_turn_order(monsters, turn_order).into_iter().rev() {
+                        if monsters[i].state == MonsterState::Alive {
+                            for effect in effects.iter().rev() {
+                                self.effect_queue.push_front((effect.clone(), ResolvedTarget::Monster(i as u8)));
+                            }
+                        }
+                    }
+                }
+            }
+            Effect::ApplyPower { .. } | Effect::ApplyPowerOrStack { .. } => {
+                let (effect_target, power_id, amount, stack_amount) = match effect {
+                    Effect::ApplyPower { target, power_id, amount } => (target, power_id, amount, amount),
+                    Effect::ApplyPowerOrStack { target, power_id, amount, stack_amount } => {
+                        (target, power_id, amount, stack_amount)
+                    }
+                    _ => unreachable!(),
+                };
+                let amount_for = |powers: &[crate::types::Power]| {
+                    let stacks = powers.iter().any(|p| p.id == *power_id);
+                    (if stacks { *stack_amount } else { *amount }) as i32
+                };
                 if let Some(Screen::Combat { player_powers, monsters, turn_order, took_damage_this_turn, .. }) = find_combat_in(&mut self.screen) {
                     let took_dmg = *took_damage_this_turn;
                     let apply_to_player = |powers: &mut Vec<crate::types::Power>| {
                         let starts_at_zero = took_dmg
                             && *amount != i16::MIN
                             && power_db::lookup(power_id).is_some_and(|i| i.zero_if_damaged_this_turn);
-                        apply_power(powers, power_id, if starts_at_zero { 0 } else { *amount as i32 });
+                        let amount = if starts_at_zero { 0 } else { amount_for(powers) };
+                        apply_power(powers, power_id, amount);
                     };
                     // ApplyPowerAction.update calls the source's `onApplyPower` before it adds
                     // the power. A reduction is a different action and doesn't count.
@@ -2953,7 +2962,8 @@ impl GameState {
                                 let idx = idx as usize;
                                 if idx < monsters.len() && monsters[idx].state == MonsterState::Alive {
                                     player_applies_to(idx);
-                                    apply_power(&mut monsters[idx].powers, power_id, *amount as i32);
+                                    let amount = amount_for(&monsters[idx].powers);
+                                    apply_power_to_monster(&mut monsters[idx], idx, power_id, amount, &self.effect_queue);
                                 }
                             }
                         }
@@ -2963,7 +2973,8 @@ impl GameState {
                                 ResolvedTarget::Monster(idx) => {
                                     let idx = idx as usize;
                                     if idx < monsters.len() && monsters[idx].state == MonsterState::Alive {
-                                        apply_power(&mut monsters[idx].powers, power_id, *amount as i32);
+                                        let amount = amount_for(&monsters[idx].powers);
+                                        apply_power(&mut monsters[idx].powers, power_id, amount);
                                     }
                                 }
                                 ResolvedTarget::Player | ResolvedTarget::NoTarget => {
@@ -2975,7 +2986,8 @@ impl GameState {
                             for i in crate::screen::monster_turn_order(monsters, turn_order) {
                                 if monsters[i].state == MonsterState::Alive {
                                     player_applies_to(i);
-                                    apply_power(&mut monsters[i].powers, power_id, *amount as i32);
+                                    let amount = amount_for(&monsters[i].powers);
+                                    apply_power_to_monster(&mut monsters[i], i, power_id, amount, &self.effect_queue);
                                 }
                             }
                         }
@@ -3004,47 +3016,66 @@ impl GameState {
                         .into_iter()
                         .find(|p| p.id == *power_id)
                     {
-                        let (stacks, ability) = (power.amount, power_db::click_ability(power_id));
-                        used_powers.push(power_id.clone());
-                        for _ in 0..stacks {
-                            for effect in ability.map_or(&[][..], |a| a.effects) {
-                                push_before_turn_barrier(
-                                    &mut self.effect_queue,
-                                    (effect.clone(), ResolvedTarget::NoTarget),
-                                );
-                            }
+                        for effect in power_db::click_effects(power) {
+                            push_before_turn_barrier(&mut self.effect_queue, (effect, ResolvedTarget::NoTarget));
                         }
+                        used_powers.push(power_id.clone());
                     }
                 }
             }
             Effect::AutoActivatePowers => {
                 if let Some(Screen::Combat { player_powers, used_powers, .. }) = find_combat_in(&mut self.screen) {
-                    for power in unused_clickable_powers(player_powers, used_powers) {
-                        if power_db::click_ability(&power.id).is_some_and(|a| a.auto_activate) {
-                            push_before_turn_barrier(
-                                &mut self.effect_queue,
-                                (Effect::ActivatePower(power.id.clone()), ResolvedTarget::NoTarget),
-                            );
-                        }
+                    let powers: Vec<_> = unused_clickable_powers(player_powers, used_powers)
+                        .into_iter()
+                        .filter(|p| power_db::click_ability(&p.id).is_some_and(|a| a.auto_activate))
+                        .collect();
+                    if !powers.is_empty() {
+                        // EndTurnPatch runs again when they are done: a Combust that Mayhem just
+                        // played goes off this turn too.
+                        self.effect_queue.push_front((Effect::AutoActivatePowers, ResolvedTarget::NoTarget));
+                    }
+                    for power in powers {
+                        push_before_turn_barrier(
+                            &mut self.effect_queue,
+                            (Effect::ActivatePower(power.id.clone()), ResolvedTarget::NoTarget),
+                        );
                     }
                 }
             }
-            Effect::DrawThenPlay => {
-                if let Some(Screen::Combat { draw_pile, discard_pile, player_powers, .. }) = find_combat_in(&mut self.screen) {
-                    // DrawCardAction draws nothing with No Draw or with both piles empty;
-                    // BGPlayDrawnCardAction then finds no drawn card. There is no hand limit:
-                    // BGBurningBlood.onEquip sets BaseMod.MAX_HAND_SIZE to 999.
-                    if power_db::has_modifier(power_db::PowerModifier::PreventDraw, player_powers)
-                        || (draw_pile.is_empty() && discard_pile.is_empty())
-                    {
-                        return EffectResult::Continue;
-                    }
-                    if draw_pile.is_empty() {
-                        self.effect_queue.push_front((Effect::DrawThenPlay, ResolvedTarget::NoTarget));
-                        self.effect_queue.push_front((Effect::ShuffleDiscardIntoDraw, ResolvedTarget::NoTarget));
-                    } else {
-                        self.effect_queue.push_front((Effect::PlayLastDrawnKeepingInHand, ResolvedTarget::NoTarget));
+            Effect::DrawThenPlay { count, exhaust } => {
+                // DrawCardAction adds its follow-up action to the top once all the cards are
+                // drawn, ahead of anything that drawing them triggered.
+                if let Some(Screen::Combat { hand, .. }) = find_combat_in(&mut self.screen) {
+                    let play = Effect::PlayDrawnCards { count: *count, exhaust: *exhaust, hand_before: hand.len() };
+                    self.effect_queue.push_front((play, ResolvedTarget::NoTarget));
+                    for _ in 0..*count {
                         self.effect_queue.push_front((Effect::DrawOneCard, ResolvedTarget::NoTarget));
+                    }
+                }
+            }
+            Effect::PlayDrawnCards { count, exhaust, hand_before } => {
+                let mut drawn = match find_combat_in(&mut self.screen) {
+                    Some(Screen::Combat { hand, .. }) => hand
+                        .iter()
+                        .skip(*hand_before)
+                        .map(|hc| hc.card.clone())
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                };
+                if drawn.len() > 1 {
+                    self.push_screen(Screen::AutoPlaySelect { cards: drawn, order: Vec::new() });
+                    return EffectResult::Paused;
+                }
+                if let Some(card) = drawn.pop() {
+                    let mode = crate::effects::QueuedCardMode::AutoPlay { exhaust: *exhaust, in_hand: true, then: Vec::new() };
+                    if *count > 1 {
+                        // BGPlayThreeDrawnCardsAction adds a BGPlayDrawnCardAction to the bottom.
+                        push_before_turn_barrier(
+                            &mut self.effect_queue,
+                            (Effect::ScheduleFollowUp { card, mode }, ResolvedTarget::NoTarget),
+                        );
+                    } else if self.schedule_queued_card(card, mode) {
+                        return EffectResult::Paused;
                     }
                 }
             }
@@ -3580,14 +3611,7 @@ impl GameState {
                         // AbstractBGDungeon.removeCardFromRewardDeck: drawn curse leaves the
                         // curse deck even if BGOmamori subsequently blocks adding it to deck.
                         pools.curse_deck.remove(&id);
-                        let cost = card_db::lookup(&id).map_or(-2, |info| info.cost);
-                        let curse = Card {
-                            id: id.clone(),
-                            name: id,
-                            cost,
-                            card_type: "CURSE".to_string(),
-                            upgraded: false,
-                        };
+                        let curse = card_db::new_card(&id, false);
                         self.effect_queue.push_front((Effect::AddCardToDeck(curse), ResolvedTarget::NoTarget));
                     }
                 }
@@ -3616,7 +3640,7 @@ impl GameState {
                 // BGMoltenEgg2.onObtainCard / BGToxicEgg2.onObtainCard: whenever counter > 0 and
                 // type matches, upgrade if needed and decrement UNLESS in Act 2+ MonsterRoomElite.
                 if let Some(egg_id) = self.egg_for_card(&card) {
-                    card.upgraded = true;
+                    card_db::set_upgraded(&mut card, true);
                     if !(self.act >= 2 && self.current_room_is_elite()) {
                         self.effect_queue.push_front((
                             Effect::DecrementRelicCounter(egg_id),
@@ -3638,7 +3662,7 @@ impl GameState {
             }
             Effect::UpgradeDeckCard(card) => {
                 if let Some(c) = self.deck.iter_mut().find(|c| *c == card) {
-                    c.upgraded = true;
+                    card_db::set_upgraded(c, true);
                 }
             }
             Effect::TransformDeckCard(card) => {
@@ -3994,7 +4018,7 @@ impl GameState {
                 let drawn = self.reward_pools.as_mut().and_then(|pools| {
                     let id = pools.rare_deck.draw()?;
                     pools.rare_deck.remove(&id);
-                    Some(Card { id: id.clone(), name: id, cost: 0, card_type: "UNKNOWN".to_string(), upgraded: false })
+                    Some(card_db::new_card(&id, false))
                 });
                 if let Some(card) = drawn {
                     self.effect_queue.push_front((Effect::AddCardToDeck(card), ResolvedTarget::NoTarget));
@@ -4166,12 +4190,6 @@ impl GameState {
                     }
                 }
             }
-            Effect::PlayTopOfDraw => {
-                if let Some(Screen::Combat { .. }) = find_combat_in(&mut self.screen) {
-                    self.effect_queue.push_front((Effect::PlayLastDrawnFromHand, ResolvedTarget::NoTarget));
-                    self.effect_queue.push_front((Effect::DrawOneCard, ResolvedTarget::NoTarget));
-                }
-            }
             Effect::ForEachInHand { filter, per_card, exhaust_matched } => {
                 self.execute_for_each_in_hand(*filter, per_card, *exhaust_matched, 0, target);
             }
@@ -4298,7 +4316,12 @@ impl GameState {
             }
             Effect::ExhaustCard { card } => {
                 if let Some(Screen::Combat { exhaust_pile, player_powers, .. }) = find_combat_in(&mut self.screen) {
-                    exhaust_card(card.clone(), exhaust_pile, player_powers, &mut self.effect_queue);
+                    exhaust_card(card.clone(), exhaust_pile, player_powers, &mut self.effect_queue, false);
+                }
+            }
+            Effect::ExhaustEtherealCard { card } => {
+                if let Some(Screen::Combat { exhaust_pile, player_powers, .. }) = find_combat_in(&mut self.screen) {
+                    exhaust_card(card.clone(), exhaust_pile, player_powers, &mut self.effect_queue, true);
                 }
             }
             Effect::TickDownAttackPowers { had_weak, vuln_indices } => {
@@ -4414,32 +4437,6 @@ impl GameState {
                         }
                     }
                     self.handle_monster_damage(i as u8, &result, DamageKind::NonAttack);
-                }
-            }
-            Effect::PlayLastDrawnFromHand => {
-                let card = if let Some(Screen::Combat { hand, .. }) = find_combat_in(&mut self.screen) {
-                    hand.pop().map(|hc| hc.card)
-                } else {
-                    None
-                };
-                if let Some(card) = card {
-                    if self.schedule_queued_card(
-                        card,
-                        crate::effects::QueuedCardMode::AutoPlay { force_exhaust: true },
-                    ) {
-                        return EffectResult::Paused;
-                    }
-                }
-            }
-            Effect::PlayLastDrawnKeepingInHand => {
-                let card = match find_combat_in(&mut self.screen) {
-                    Some(Screen::Combat { hand, .. }) => hand.last().map(|hc| hc.card.clone()),
-                    _ => None,
-                };
-                if let Some(card) = card {
-                    if self.schedule_queued_card(card, crate::effects::QueuedCardMode::AutoPlayFromHand) {
-                        return EffectResult::Paused;
-                    }
                 }
             }
             Effect::DamageFixedTargetSelect { amount, reason } => {
@@ -4859,11 +4856,12 @@ impl GameState {
                 // Mod end-of-turn order (GameActionManager.callEndOfTurnActions -> AbstractRoom.endTurn):
                 // 1. Relics onPlayerEndTurn (BGOrichalcum, BGMummified Hand reset, BGTheDieRelic force-lock).
                 // 2. Powers atEndOfTurnPreEndTurnCards (Metallicize).
-                // 3. In-hand cards triggerOnEndOfTurnForPlayingCard (Burn, Decay, Doubt, Shame, Regret, Pain)
+                // 3. In-hand cards triggerOnEndOfTurnForPlayingCard (Burn, Decay, Doubt, Shame, Pain)
                 //    evaluated against the hand BEFORE any forced-lock or EOT power draws execute.
-                // 4. Powers atEndOfTurn (Combust, wildcard fallbacks like Nilry's Draw 1, etc.).
+                //    They go into the card queue, so each is played once nothing else is waiting.
+                // Once all that is done, TriggerEndOfTurnPowers runs the powers' atEndOfTurn.
                 let mut pending_force_lock: Option<u8> = None;
-                let mut in_hand_eot: Vec<(Effect, ResolvedTarget)> = Vec::new();
+                let mut in_hand_eot: Vec<Effect> = Vec::new();
                 if let Some(Screen::Combat { hand, die_locked, die_roll, relic_states, .. }) = find_combat_in(&mut self.screen) {
                     for rs in relic_states.iter_mut() {
                         rs.played_power_this_turn = false;
@@ -4876,11 +4874,11 @@ impl GameState {
                         let info = card_db::lookup(&hc.card.id);
                         if let Some(effects) = info.and_then(|i| i.on_end_of_turn_in_hand) {
                             let max_hand = info.and_then(|i| i.end_of_turn_max_hand);
-                            if max_hand.is_none_or(|m| hand_size <= m as usize) {
-                                for effect in effects {
-                                    in_hand_eot.push((effect.clone(), ResolvedTarget::Player));
-                                }
-                            }
+                            let happens = max_hand.is_none_or(|m| hand_size <= m as usize);
+                            in_hand_eot.push(Effect::PlayEndOfTurnCard {
+                                card: hc.card.clone(),
+                                effects: if happens { effects } else { &[] },
+                            });
                         }
                     }
                 }
@@ -4911,11 +4909,25 @@ impl GameState {
                     );
                     queue_triggered(&mut self.effect_queue, triggered);
                 }
-                // 3. Snapshotted in-hand end-of-turn card effects (Burn, Decay, Doubt, Shame, Regret, Pain).
+                // 3. Snapshotted in-hand end-of-turn cards (Burn, Decay, Doubt, Shame, Pain).
                 for item in in_hand_eot {
-                    push_before_turn_barrier(&mut self.effect_queue, item);
+                    push_to_card_queue(&mut self.effect_queue, (item, ResolvedTarget::Player));
                 }
-                // 4. Post-card end-of-turn power triggers (Combust, wildcard fallbacks, LoseStrength, etc.).
+            }
+            Effect::PlayEndOfTurnCard { card, effects } => {
+                // GameActionManager.getNextAction -> AbstractPlayer.useCard with
+                // `dontTriggerOnUseCard`: no play triggers, and the card leaves the hand for the
+                // discard pile once its effect is done.
+                take_from_hand(&mut self.screen, card);
+                let dispose = Effect::DisposeCard { card: card.clone(), exhaust: false, rebound: false };
+                self.effect_queue.push_front((dispose, ResolvedTarget::NoTarget));
+                for effect in effects.iter().rev() {
+                    self.effect_queue.push_front((effect.clone(), target));
+                }
+            }
+            Effect::TriggerEndOfTurnPowers => {
+                // AbstractRoom.endTurn -> applyEndOfTurnTriggers (wildcard fallbacks like Nilry's
+                // Draw 1, LoseStrength, No Draw, etc.).
                 if let Some(Screen::Combat { player_powers, monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
                     let triggered = power_db::collect_all_triggered_effects(
                         power_db::Trigger::PlayerEndOfTurn,
@@ -5177,27 +5189,6 @@ impl GameState {
                     self.effect_queue.push_front((Effect::GainPotion(potion), ResolvedTarget::NoTarget));
                 }
             }
-            Effect::DistilledChaos => {
-                if let Some(Screen::Combat { .. }) = find_combat_in(&mut self.screen) {
-                    for _ in 0..3 {
-                        push_before_turn_barrier(&mut self.effect_queue, (Effect::DrawOneCard, ResolvedTarget::NoTarget));
-                    }
-                    push_before_turn_barrier(&mut self.effect_queue, (Effect::CollectForAutoPlay, ResolvedTarget::NoTarget));
-                }
-            }
-            Effect::CollectForAutoPlay => {
-                if let Some(Screen::Combat { hand, .. }) = find_combat_in(&mut self.screen) {
-                    let count = hand.len().min(3);
-                    let cards: Vec<Card> = hand.split_off(hand.len() - count)
-                        .into_iter()
-                        .map(|hc| hc.card)
-                        .collect();
-                    if !cards.is_empty() {
-                        self.push_screen(Screen::AutoPlaySelect { cards });
-                        return EffectResult::Paused;
-                    }
-                }
-            }
             Effect::TriggerPlayerOnPlayAny => {
                 if let Some(Screen::Combat { player_powers, .. }) = find_combat_in(&mut self.screen) {
                     let triggered = power_db::collect_triggered_effects(
@@ -5294,19 +5285,22 @@ impl GameState {
                 } else {
                     false
                 };
-                // BGDoubleAttackPower.swapOutQueueCard: the original leaves the hand as soon as
-                // its copy is queued.
-                if mode == crate::effects::QueuedCardMode::AutoPlayFromHand {
+                if let crate::effects::QueuedCardMode::AutoPlay { in_hand, then, .. } = &mut mode {
                     // BGAboutToUseCard.Patch2 runs for every queued card: `isInAutoplay`, which
-                    // would stop it, is only set later (GameActionManager.getNextAction). This
-                    // is only done for Mayhem so far. It is missing for Distilled Chaos, where
-                    // the mod also uses up the trigger-die powers; a die roll can't be open then.
+                    // would stop it, is only set later (GameActionManager.getNextAction). The
+                    // original of a repeated card comes right after its copy, which did this.
                     for effect in self.about_to_use_card_effects().into_iter().rev() {
                         self.effect_queue.push_front((effect, ResolvedTarget::NoTarget));
                     }
                     if is_repeated {
+                        // BGDoubleAttackPower.swapOutQueueCard: the original leaves the hand as
+                        // soon as its copy is queued. The copy's followUpCardChain is only the
+                        // original, whose own chain is then replaced by what is left of the
+                        // copy's: nothing. The cards that should have come next are not played
+                        // and stay in hand.
                         take_from_hand(&mut self.screen, card);
-                        mode = crate::effects::QueuedCardMode::AutoPlay { force_exhaust: false };
+                        *in_hand = false;
+                        then.clear();
                     }
                 }
                 push_to_card_queue(
@@ -5329,16 +5323,29 @@ impl GameState {
                 let card_type = info.map(|i| i.card_type).unwrap_or(card_db::CardType::Skill);
                 // AbstractPlayer.useCard removes the card from the hand before anything it queues
                 // runs. If an earlier card moved it elsewhere, it is played all the same.
-                if *mode == crate::effects::QueuedCardMode::AutoPlayFromHand {
+                if let crate::effects::QueuedCardMode::AutoPlay { in_hand: true, .. } = mode {
                     take_from_hand(&mut self.screen, card);
                 }
+                // The next card of the chain is queued behind this one's effects and disposal
+                // (AbstractBGCard.FollowUpCardChainPatch), or before its disposal if it can't be
+                // played (BGDistilledChaos.DiscardUnplayableAutoplayCardPatch).
+                let next_in_chain = match mode {
+                    crate::effects::QueuedCardMode::AutoPlay { exhaust, then, .. } => {
+                        then.split_first().map(|(next, rest)| Effect::ScheduleFollowUp {
+                            card: next.clone(),
+                            mode: crate::effects::QueuedCardMode::AutoPlay {
+                                exhaust: *exhaust,
+                                in_hand: true,
+                                then: rest.to_vec(),
+                            },
+                        })
+                    }
+                    _ => None,
+                };
                 let (cost_for_turn, cost_override, base_exhaust, is_autoplay, followup_xcost) = match mode {
-                    crate::effects::QueuedCardMode::AutoPlay { .. }
-                    | crate::effects::QueuedCardMode::AutoPlayFromHand => {
-                        let force_exhaust =
-                            *mode == crate::effects::QueuedCardMode::AutoPlay { force_exhaust: true };
+                    crate::effects::QueuedCardMode::AutoPlay { exhaust, .. } => {
                         let cft = info.map_or(card.cost, |i| i.effective_cost(card.upgraded));
-                        let ex = force_exhaust || info.map_or(false, |i| i.does_exhaust(card.upgraded));
+                        let ex = *exhaust || info.map_or(false, |i| i.does_exhaust(card.upgraded));
                         (cft, None, ex, true, None)
                     }
                     crate::effects::QueuedCardMode::FollowUp {
@@ -5409,6 +5416,9 @@ impl GameState {
                             },
                         );
                     }
+                    if let Some(next) = next_in_chain {
+                        sub_queue.push_back((next, ResolvedTarget::NoTarget));
+                    }
                     for item in sub_queue.into_iter().rev() {
                         self.effect_queue.push_front(item);
                     }
@@ -5440,6 +5450,9 @@ impl GameState {
                             },
                             ResolvedTarget::NoTarget,
                         ));
+                    }
+                    if let Some(next) = next_in_chain {
+                        self.effect_queue.push_front((next, ResolvedTarget::NoTarget));
                     }
                 }
             }
@@ -5679,7 +5692,7 @@ impl GameState {
                 if is_ethereal {
                     push_before_turn_barrier(
                         &mut self.effect_queue,
-                        (Effect::ExhaustCard { card: hc.card }, ResolvedTarget::NoTarget),
+                        (Effect::ExhaustEtherealCard { card: hc.card }, ResolvedTarget::NoTarget),
                     );
                     continue;
                 }
@@ -6384,7 +6397,7 @@ impl GameState {
 
         for sc in &mut cards {
             if !sc.card.upgraded && self.egg_for_card(&sc.card).is_some() {
-                sc.card.upgraded = true;
+                card_db::set_upgraded(&mut sc.card, true);
             }
         }
 
@@ -6409,10 +6422,7 @@ impl GameState {
             // Rare card reward
             for _ in 0..3 {
                 if let Some(id) = pools.rare_deck.draw() {
-                    cards.push(Card {
-                        id: id.clone(), name: id, cost: 0,
-                        card_type: "UNKNOWN".to_string(), upgraded: false,
-                    });
+                    cards.push(card_db::new_card(&id, false));
                 }
             }
         }
@@ -6449,7 +6459,8 @@ impl GameState {
     fn upgradeable_cards(&self) -> Vec<Card> {
         self.deck
             .iter()
-            .filter(|c| !c.upgraded && c.card_type != "CURSE" && c.card_type != "STATUS")
+            .filter(|c| !c.upgraded)
+            .filter(|c| !matches!(card_type_of(c), Some(card_db::CardType::Curse | card_db::CardType::Status)))
             .cloned()
             .collect()
     }
@@ -6567,7 +6578,7 @@ impl GameState {
                     Action::PickChoice { label: format!("Spend {}", spend), choice_index: spend }
                 }).collect()
             }
-            Screen::AutoPlaySelect { cards } => {
+            Screen::AutoPlaySelect { cards, .. } => {
                 cards.iter().enumerate().map(|(i, card)| {
                     Action::PickAutoPlay { card: card.clone(), choice_index: i as u8 }
                 }).collect()
@@ -7143,12 +7154,13 @@ fn can_use_card(
     }
     if let Some(cond) = info.and_then(|i| i.play_condition) {
         use card_db::PlayCondition::*;
+        let is_attack = |hc: &HandCard| card_type_of(&hc.card) == Some(card_db::CardType::Attack);
         let met = match cond {
-            HandAllAttacks => hand.iter().all(|hc| hc.card.card_type == "ATTACK"),
+            HandAllAttacks => hand.iter().all(is_attack),
             HandNoOtherAttacks => {
                 // From hand, the card itself is still in `hand` (<= 1);
                 // in autoplay, it has already been removed from `hand` (== 0).
-                let attack_count = hand.iter().filter(|hc| hc.card.card_type == "ATTACK").count();
+                let attack_count = hand.iter().filter(|hc| is_attack(hc)).count();
                 if autoplay { attack_count == 0 } else { attack_count <= 1 }
             }
             DrawPileEmpty => draw_pile.is_empty(),
@@ -7235,6 +7247,25 @@ enum EffectResult {
     CombatOver,
 }
 
+/// A card waiting in `GameActionManager.cardQueue`, which is only read once no action is left.
+fn is_queued_card(effect: &Effect) -> bool {
+    matches!(effect, Effect::PlayQueuedCard { .. } | Effect::PlayEndOfTurnCard { .. })
+}
+
+/// A step of the turn that starts once no action or queued card is left.
+fn is_turn_barrier(effect: &Effect) -> bool {
+    matches!(
+        effect,
+        Effect::EndPlayerTurn
+            | Effect::AutoActivatePowers
+            | Effect::TriggerEndOfTurnPowers
+            | Effect::DiscardHandAtEndOfTurn
+            | Effect::DiscardUnretainedHand(_)
+            | Effect::RunMonsterTurns
+            | Effect::StartPlayerTurn
+    )
+}
+
 /// Insert `item` before the start of `UseCardAction.update` (Weak/Vuln tick-down,
 /// `onAfterUseCard`, `onAfterCompletelyResolveCard`, card disposal, follow-up scheduling,
 /// queued cards, or turn-phase barriers) so `onUseCard` `addToBot` triggers (e.g.
@@ -7252,13 +7283,8 @@ fn push_before_use_card_finish(
                 | Effect::TriggerPlayerAfterResolve { .. }
                 | Effect::DisposeCard { .. }
                 | Effect::ScheduleFollowUp { .. }
-                | Effect::PlayQueuedCard { .. }
-                | Effect::EndPlayerTurn
-                | Effect::DiscardHandAtEndOfTurn
-                | Effect::DiscardUnretainedHand(_)
-                | Effect::RunMonsterTurns
-                | Effect::StartPlayerTurn
-        )
+        ) || is_queued_card(e)
+            || is_turn_barrier(e)
     }) {
         queue.insert(pos, item);
     } else {
@@ -7275,17 +7301,7 @@ fn push_before_turn_barrier(
     queue: &mut std::collections::VecDeque<(Effect, ResolvedTarget)>,
     item: (Effect, ResolvedTarget),
 ) {
-    if let Some(pos) = queue.iter().position(|(e, _)| {
-        matches!(
-            e,
-            Effect::PlayQueuedCard { .. }
-                | Effect::EndPlayerTurn
-                | Effect::DiscardHandAtEndOfTurn
-                | Effect::DiscardUnretainedHand(_)
-                | Effect::RunMonsterTurns
-                | Effect::StartPlayerTurn
-        )
-    }) {
+    if let Some(pos) = queue.iter().position(|(e, _)| is_queued_card(e) || is_turn_barrier(e)) {
         queue.insert(pos, item);
     } else {
         queue.push_back(item);
@@ -7298,16 +7314,7 @@ fn push_to_card_queue(
     queue: &mut std::collections::VecDeque<(Effect, ResolvedTarget)>,
     item: (Effect, ResolvedTarget),
 ) {
-    if let Some(pos) = queue.iter().position(|(e, _)| {
-        matches!(
-            e,
-            Effect::EndPlayerTurn
-                | Effect::DiscardHandAtEndOfTurn
-                | Effect::DiscardUnretainedHand(_)
-                | Effect::RunMonsterTurns
-                | Effect::StartPlayerTurn
-        )
-    }) {
+    if let Some(pos) = queue.iter().position(|(e, _)| is_turn_barrier(e)) {
         queue.insert(pos, item);
     } else {
         queue.push_back(item);
@@ -7568,6 +7575,38 @@ const MAX_ENERGY: u8 = 6;
 /// `power_db` stacking rule. `i16::MIN` always removes the power regardless of
 /// stacking rule or `keep_non_positive`.
 fn apply_power(powers: &mut Vec<crate::types::Power>, power_id: &str, amount: i32) {
+    apply_power_with_extra_cap(powers, power_id, amount, 0);
+}
+
+/// `apply_power` to a monster, whose cap can be higher while an attack is being played
+/// (`PowerInfo::extra_cap_before_tick`).
+fn apply_power_to_monster(
+    monster: &mut crate::types::Monster,
+    monster_index: usize,
+    power_id: &str,
+    amount: i32,
+    effect_queue: &std::collections::VecDeque<(Effect, ResolvedTarget)>,
+) {
+    let mut extra_cap = power_db::extra_cap_before_tick(power_id);
+    if extra_cap > 0 {
+        let ticks_soon = effect_queue.iter().any(|(effect, target)| match effect {
+            Effect::TickDownAttackPowers { vuln_indices, .. } => {
+                vuln_indices.contains(&monster_index)
+                    && match target {
+                        ResolvedTarget::Monster(i) => *i as usize == monster_index,
+                        _ => true,
+                    }
+            }
+            _ => false,
+        });
+        if !ticks_soon {
+            extra_cap = 0;
+        }
+    }
+    apply_power_with_extra_cap(&mut monster.powers, power_id, amount, extra_cap);
+}
+
+fn apply_power_with_extra_cap(powers: &mut Vec<crate::types::Power>, power_id: &str, amount: i32, extra_cap: i32) {
     if amount == i16::MIN as i32 {
         powers.retain(|p| p.id != power_id);
         return;
@@ -7583,7 +7622,7 @@ fn apply_power(powers: &mut Vec<crate::types::Power>, power_id: &str, amount: i3
             power_db::StackingRule::Separate => unreachable!(),
             power_db::StackingRule::Add => existing.amount += amount,
             power_db::StackingRule::AddCapped(cap) => {
-                existing.amount = (existing.amount + amount).min(cap);
+                existing.amount = (existing.amount + amount).min(cap + extra_cap);
             }
             power_db::StackingRule::Replace => existing.amount = amount,
             power_db::StackingRule::KeepExisting => {}
@@ -7898,13 +7937,19 @@ fn make_tick_down_attack_powers_effect(
     Effect::TickDownAttackPowers { had_weak, vuln_indices }
 }
 
-/// Move a card to the exhaust pile and queue any on-exhaust effects.
+/// Move a card to the exhaust pile and queue any on-exhaust effects: first the powers', then
+/// the card's own in front of them (`CardGroup.moveToExhaustPile`). `discarding_hand` while the
+/// hand is discarded at the end of the turn.
 fn exhaust_card(
     card: Card,
     exhaust_pile: &mut Vec<Card>,
     player_powers: &[crate::types::Power],
     effect_queue: &mut std::collections::VecDeque<(Effect, ResolvedTarget)>,
+    discarding_hand: bool,
 ) {
+    let triggered = power_db::collect_exhaust_triggered_effects(player_powers, discarding_hand);
+    queue_triggered(effect_queue, triggered);
+
     if let Some(info) = card_db::lookup(&card.id) {
         if let Some(effects) = info.effective_on_exhaust(card.upgraded) {
             for effect in effects.iter().rev() {
@@ -7913,13 +7958,6 @@ fn exhaust_card(
         }
     }
     exhaust_pile.push(card);
-
-    let triggered = power_db::collect_triggered_effects(
-        power_db::Trigger::OnExhaust,
-        player_powers,
-        ResolvedTarget::Player,
-    );
-    queue_triggered(effect_queue, triggered);
 }
 
 fn find_combat_in(screen: &mut Vec<Screen>) -> Option<&mut Screen> {
@@ -8171,23 +8209,23 @@ mod batch0_tests {
     #[test]
     fn stacking_add_default_and_removal() {
         let mut powers = Vec::new();
-        apply_power(&mut powers, "BGWeakened", 2);
-        assert_eq!(powers, vec![Power { id: "BGWeakened".into(), amount: 2 }]);
+        apply_power(&mut powers, "Metallicize", 2);
+        assert_eq!(powers, vec![Power { id: "Metallicize".into(), amount: 2 }]);
 
-        apply_power(&mut powers, "BGWeakened", 3);
-        assert_eq!(powers, vec![Power { id: "BGWeakened".into(), amount: 5 }]);
+        apply_power(&mut powers, "Metallicize", 3);
+        assert_eq!(powers, vec![Power { id: "Metallicize".into(), amount: 5 }]);
 
         // Dropping to 0 removes default power
-        apply_power(&mut powers, "BGWeakened", -5);
+        apply_power(&mut powers, "Metallicize", -5);
         assert!(powers.is_empty());
 
         // Explicit removal with i16::MIN
-        apply_power(&mut powers, "BGWeakened", 4);
-        apply_power(&mut powers, "BGWeakened", i16::MIN as i32);
+        apply_power(&mut powers, "Metallicize", 4);
+        apply_power(&mut powers, "Metallicize", i16::MIN as i32);
         assert!(powers.is_empty());
 
         // Removing absent power is a no-op
-        apply_power(&mut powers, "BGWeakened", i16::MIN as i32);
+        apply_power(&mut powers, "Metallicize", i16::MIN as i32);
         assert!(powers.is_empty());
     }
 
@@ -8500,7 +8538,7 @@ mod batch0_tests {
     #[test]
     fn cost_override_unplayable_and_autoplay() {
         // Unplayable Status (Wound, cost -2) stays unplayable even with cost override = 1.
-        // Auto-played card (PlayLastDrawnFromHand / Havoc) spends 0 energy even with
+        // Auto-played card (PlayDrawnCards / Havoc) spends 0 energy even with
         // cost override = 3 (BGConfusionPower.ConfusionUseCardPatch line 186: !c.isInAutoplay).
         let mut state = make_combat_state(
             vec![HandCard { card: make_card("Wound"), cost_override: None }],
@@ -8515,13 +8553,13 @@ mod batch0_tests {
             "Wound (cost -2) must remain unplayable under cost override"
         );
 
-        // Push a Strike onto hand and execute PlayLastDrawnFromHand (Havoc auto-play).
+        // Push a Strike onto hand and play it as Havoc's drawn card.
         if let Screen::Combat { hand, .. } = state.current_screen_mut() {
             hand.push(HandCard { card: make_card("BGStrike_R"), cost_override: None });
         }
         state
             .effect_queue
-            .push_back((Effect::PlayLastDrawnFromHand, ResolvedTarget::NoTarget));
+            .push_back((Effect::PlayDrawnCards { count: 1, exhaust: true, hand_before: 1 }, ResolvedTarget::NoTarget));
         state.drain_effect_queue();
         // Auto-play targets the only living monster (Cultist) and spends 0 energy.
         assert_eq!(combat_energy(&state), 3);
@@ -8899,11 +8937,11 @@ mod batch1_tests {
         });
         s.apply(&Action::UsePotion { slot: 0, label: "Distilled Chaos".into() });
         assert!(matches!(s.current_screen(), Screen::AutoPlaySelect { .. }));
-        // Pick BGBodySlam (drawn first from top of draw_pile, index 0):
+        // Pick BGBodySlam (drawn first from top of draw_pile, index 0), which leaves Defend for
+        // second place:
         // PlayerOnPlayAny grants +2 Block BEFORE Body Slam deals 2 dmg (20 -> 18).
+        // Then BGDefend_R: +2 Block (OnPlayAny) + 1 Block (Defend).
         s.apply(&Action::PickAutoPlay { choice_index: 0, card: make_card("BGBody Slam") });
-        // Pick BGDefend_R (remaining card at index 0): +2 Block (OnPlayAny) + 1 Block (Defend).
-        s.apply(&Action::PickAutoPlay { choice_index: 0, card: make_card("BGDefend_R") });
         if let Screen::Combat { player_block, monsters, .. } = s.current_screen() {
             assert_eq!(monsters[0].hp, 18, "Body Slam via Distilled Chaos saw +2 Block from PlayerOnPlayAny");
             assert_eq!(*player_block, 5, "2 (BodySlam OnPlayAny) + 2 (Defend OnPlayAny) + 1 (Defend)");
@@ -9759,10 +9797,8 @@ mod card_play_fixes_tests {
 
         let use_pot = use_potion_action(&s, 0);
         s.apply(&use_pot);
-        // Distilled Chaos presents AutoPlaySelect with the drawn Whirlwind+.
-        assert!(matches!(s.current_screen(), Screen::AutoPlaySelect { .. }));
-        let pick = pick_autoplay_action(&s, "BGWhirlwind");
-        s.apply(&pick);
+        // Only the Whirlwind+ was drawn, so it is played without asking for an order
+        // (BGPlayThreeDrawnCardsAction, `drawnCards.size()==1`).
 
         if let Screen::Combat { monsters, player_energy, player_powers, discard_pile, .. } = s.current_screen() {
             assert_eq!(monsters[0].hp, 7, "Confusion(2) overrides autoplay X=0 -> 2+1=3 hits (10 -> 7)");
@@ -10006,8 +10042,6 @@ mod card_play_fixes_tests {
 
         let use_pot = use_potion_action(&s, 0);
         s.apply(&use_pot);
-        let pick = pick_autoplay_action(&s, "BGDefend_R");
-        s.apply(&pick);
 
         if let Screen::Combat { player_block, player_powers, discard_pile, .. } = s.current_screen() {
             assert_eq!(*player_block, 2, "Burst repeats Distilled Chaos Defend (1 + 1 = 2 Block)");
@@ -10211,8 +10245,8 @@ mod card_play_fixes_tests {
 
         let use_pot = use_potion_action(&s, 0);
         s.apply(&use_pot);
-        // Play all three cards from AutoPlaySelect.
-        for expected_id in ["BGSeeing Red", "BGDefend_R", "BGAnger"] {
+        // Choose the order Seeing Red, Defend, Anger; the last card needs no pick.
+        for expected_id in ["BGSeeing Red", "BGDefend_R"] {
             let pick = pick_autoplay_action(&s, expected_id);
             s.apply(&pick);
         }
@@ -10342,7 +10376,7 @@ mod card_play_fixes_tests {
             panic!("expected Combat screen");
         }
 
-        // 2. Direct Havoc autoplay (`PlayLastDrawnFromHand`) on Wound while Confusion(2) is
+        // 2. Direct Havoc autoplay (`PlayDrawnCards`) on Wound while Confusion(2) is
         //    active: Wound exhausts (FeelNoPain fires), and Confusion(2) is NOT reset because
         //    onAfterCardPlayed does not fire when dontTriggerOnUseCard = true.
         let mut s2 = combat_state(
@@ -10358,7 +10392,7 @@ mod card_play_fixes_tests {
             vec![],
         );
         s2.effect_queue
-            .push_back((Effect::PlayLastDrawnFromHand, ResolvedTarget::NoTarget));
+            .push_back((Effect::PlayDrawnCards { count: 1, exhaust: true, hand_before: 0 }, ResolvedTarget::NoTarget));
         s2.drain_effect_queue();
 
         if let Screen::Combat { exhaust_pile, player_block, player_powers, .. } = s2.current_screen() {
@@ -10394,8 +10428,6 @@ mod card_play_fixes_tests {
 
         let use_pot = use_potion_action(&s, 0);
         s.apply(&use_pot);
-        let pick = pick_autoplay_action(&s, "Wound");
-        s.apply(&pick);
 
         if let Screen::Combat { discard_pile, exhaust_pile, player_powers, .. } = s.current_screen() {
             assert!(discard_pile.iter().any(|c| c.id == "Wound"), "Distilled Chaos discards Wound");

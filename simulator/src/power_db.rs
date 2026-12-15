@@ -66,6 +66,9 @@ pub enum TriggerCondition {
     HandEmpty,
     /// The power's amount is exactly this.
     AmountIs(i32),
+    /// Whether the hand is being discarded at the end of the turn
+    /// (`BGToggleDiscardingAtEndOfTurnFlagAction`).
+    DiscardingHand(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -118,8 +121,10 @@ pub enum StackingRule {
 /// A power the player can right-click (`AbstractBGPower.clickable`), once per turn.
 #[derive(Debug, Clone, Copy)]
 pub struct ClickAbility {
-    /// Effects queued once per stack.
+    /// Effects to queue. The power's amount is substituted as in `TriggeredEffect::effects`.
     pub effects: &'static [Effect],
+    /// Queue the effects once per stack instead of once.
+    pub per_stack: bool,
     /// Uses itself when the player ends the turn, if not used yet (`autoActivate`).
     pub auto_activate: bool,
 }
@@ -132,6 +137,9 @@ pub struct PowerInfo {
     pub conditional_triggers: &'static [(TriggerCondition, TriggeredEffect)],
     pub modifiers: &'static [PowerModifier],
     pub stacking: StackingRule,
+    /// How much higher an `AddCapped` cap is on a monster that is about to lose one stack to
+    /// the attack being played (`BGVulnerablePower.stackPower` with `BGVulnerableProccedPower`).
+    pub extra_cap_before_tick: i32,
     /// If true, the power is not removed when its amount is 0 or below.
     /// Explicit removal with `i16::MIN` still removes it.
     pub keep_non_positive: bool,
@@ -147,6 +155,7 @@ impl PowerInfo {
         conditional_triggers: &[],
         modifiers: &[],
         stacking: StackingRule::Add,
+        extra_cap_before_tick: 0,
         keep_non_positive: false,
         zero_if_damaged_this_turn: false,
         click: None,
@@ -209,6 +218,22 @@ macro_rules! bomb_power {
 
 static POWERS: &[PowerInfo] = &[
     PowerInfo {
+        // BGWeakPower: the constructor and stackPower both cap it at 3.
+        id: "BGWeakened",
+        stacking: StackingRule::AddCapped(3),
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        // BGVulnerablePower.stackPower: at most 3, or 4 while BGVulnerableProccedPower is on the
+        // owner. An attack puts that on a Vulnerable monster when it hits (`onAttacked`), and it
+        // takes one Vulnerable away when the card is done, so Bash on 3 leaves 3. The player
+        // never gets it. The constructor has no cap, but nothing applies more than 3 at once.
+        id: "BGVulnerable",
+        stacking: StackingRule::AddCapped(3),
+        extra_cap_before_tick: 1,
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
         id: "FeelNoPain",
         triggers: &[TriggeredEffect {
             trigger: Trigger::OnExhaust,
@@ -219,13 +244,28 @@ static POWERS: &[PowerInfo] = &[
         ..PowerInfo::DEFAULT
     },
     PowerInfo {
+        // BGDarkEmbracePower.onExhaust: draws at once (addToTop), so before the card that
+        // caused the exhaust reaches the discard pile. While the hand is being discarded at the
+        // end of the turn it draws last (addToBot).
         id: "BGDarkEmbrace",
-        triggers: &[TriggeredEffect {
-            trigger: Trigger::OnExhaust,
-            effects: &[Effect::Draw(0)],
-            front_effects: &[],
-        }],
-        modifiers: &[],
+        conditional_triggers: &[
+            (
+                TriggerCondition::DiscardingHand(false),
+                TriggeredEffect {
+                    trigger: Trigger::OnExhaust,
+                    effects: &[],
+                    front_effects: &[Effect::Draw(0)],
+                },
+            ),
+            (
+                TriggerCondition::DiscardingHand(true),
+                TriggeredEffect {
+                    trigger: Trigger::OnExhaust,
+                    effects: &[Effect::Draw(0)],
+                    front_effects: &[],
+                },
+            ),
+        ],
         ..PowerInfo::DEFAULT
     },
     PowerInfo {
@@ -266,13 +306,9 @@ static POWERS: &[PowerInfo] = &[
         ..PowerInfo::DEFAULT
     },
     PowerInfo {
+        // BGCombustPower.onRightClick: one hit for its whole amount.
         id: "BGCombust",
-        triggers: &[TriggeredEffect {
-            trigger: Trigger::PlayerEndOfTurn,
-            effects: &[Effect::DamageFixedAll(0)],
-            front_effects: &[],
-        }],
-        modifiers: &[],
+        click: Some(ClickAbility { effects: &[Effect::DamageFixedAll(0)], per_stack: false, auto_activate: true }),
         ..PowerInfo::DEFAULT
     },
     PowerInfo {
@@ -650,7 +686,11 @@ static POWERS: &[PowerInfo] = &[
     bomb_power!("BGTheBomb+", damage: 12, upgraded: true),
     PowerInfo {
         id: "BGMayhemPower",
-        click: Some(ClickAbility { effects: &[Effect::DrawThenPlay], auto_activate: true }),
+        click: Some(ClickAbility {
+            effects: &[Effect::DrawThenPlay { count: 1, exhaust: false }],
+            per_stack: true,
+            auto_activate: true,
+        }),
         ..PowerInfo::DEFAULT
     },
 ];
@@ -900,9 +940,22 @@ pub fn stacking_rule(id: &str) -> (StackingRule, bool) {
         .unwrap_or((StackingRule::Add, false))
 }
 
+/// How much higher `id`'s cap is on a monster about to lose a stack to the current attack.
+pub fn extra_cap_before_tick(id: &str) -> i32 {
+    lookup(id).map_or(0, |info| info.extra_cap_before_tick)
+}
+
 /// How `id` is used by clicking it, if it can be.
 pub fn click_ability(id: &str) -> Option<ClickAbility> {
     lookup(id).and_then(|info| info.click)
+}
+
+/// The effects of clicking `power`.
+pub fn click_effects(power: &crate::types::Power) -> Vec<Effect> {
+    let Some(ability) = click_ability(&power.id) else { return Vec::new() };
+    let times = if ability.per_stack { power.amount.max(0) as usize } else { 1 };
+    let once = ability.effects.iter().map(|effect| substitute_amount(effect, power, 0));
+    std::iter::repeat_n(once, times).flatten().collect()
 }
 
 /// Check whether any active power has the given modifier.
@@ -1073,15 +1126,16 @@ pub fn collect_all_triggered_effects_with_hand(
 ) -> TriggeredEffects {
     use crate::effects::ResolvedTarget;
     let mut result = TriggeredEffects { back: Vec::new(), front: Vec::new() };
+    let context = TriggerContext { hand_empty, ..TriggerContext::default() };
 
     // Player powers
-    collect_from_powers(trigger, player_powers, ResolvedTarget::Player, 0, hand_empty, &mut result);
+    collect_from_powers(trigger, player_powers, ResolvedTarget::Player, context, &mut result);
 
     // Monster powers in turn order
     for i in crate::screen::monster_turn_order(monsters, turn_order) {
         let monster = &monsters[i];
         if monster.state == crate::types::MonsterState::Alive {
-            collect_from_powers(trigger, &monster.powers, ResolvedTarget::Monster(i as u8), 0, hand_empty, &mut result);
+            collect_from_powers(trigger, &monster.powers, ResolvedTarget::Monster(i as u8), context, &mut result);
         }
     }
 
@@ -1109,18 +1163,40 @@ pub fn collect_triggered_effects_with_value(
     event_value: i32,
 ) -> TriggeredEffects {
     let mut result = TriggeredEffects { back: Vec::new(), front: Vec::new() };
-    collect_from_powers(trigger, powers, owner, event_value, None, &mut result);
+    let context = TriggerContext { event_value, ..TriggerContext::default() };
+    collect_from_powers(trigger, powers, owner, context, &mut result);
     result
+}
+
+/// Collect the player's `Trigger::OnExhaust` effects. `discarding_hand`: for
+/// `TriggerCondition::DiscardingHand`.
+pub fn collect_exhaust_triggered_effects(
+    player_powers: &[crate::types::Power],
+    discarding_hand: bool,
+) -> TriggeredEffects {
+    let mut result = TriggeredEffects { back: Vec::new(), front: Vec::new() };
+    let context = TriggerContext { discarding_hand, ..TriggerContext::default() };
+    collect_from_powers(Trigger::OnExhaust, player_powers, crate::effects::ResolvedTarget::Player, context, &mut result);
+    result
+}
+
+/// What happened when a trigger fired.
+#[derive(Debug, Clone, Copy, Default)]
+struct TriggerContext {
+    event_value: i32,
+    /// `None` for triggers that don't look at the hand.
+    hand_empty: Option<bool>,
+    discarding_hand: bool,
 }
 
 fn collect_from_powers(
     trigger: Trigger,
     powers: &[crate::types::Power],
     owner: crate::effects::ResolvedTarget,
-    event_value: i32,
-    hand_empty: Option<bool>,
+    context: TriggerContext,
     result: &mut TriggeredEffects,
 ) {
+    let TriggerContext { event_value, hand_empty, discarding_hand } = context;
     for power in powers {
         if let Some(info) = lookup(&power.id) {
             let conditional = info.conditional_triggers.iter().filter(|(condition, te)| {
@@ -1130,6 +1206,7 @@ fn collect_from_powers(
                             hand_empty.expect("HandEmpty on a trigger collected without the hand")
                         }
                         TriggerCondition::AmountIs(amount) => power.amount == *amount,
+                        TriggerCondition::DiscardingHand(expected) => discarding_hand == *expected,
                     }
             });
             for te in info.triggers.iter().chain(conditional.map(|(_, te)| te)) {
@@ -1190,7 +1267,7 @@ pub fn all_power_ids() -> Vec<&'static str> {
         .map(|p| p.id)
         .collect();
     // Powers used in code but not in the POWERS table
-    for extra in &["BGVulnerable", "BGWeakened", "LoseStrength"] {
+    for extra in &["LoseStrength"] {
         if !ids.contains(extra) {
             ids.push(extra);
         }

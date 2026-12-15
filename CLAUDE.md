@@ -24,7 +24,7 @@ Navigation uses push/pop. Map stays under Combat and sub-screens (HandSelect, Ta
 Powers and relics share the `Trigger` enum (renamed from `PowerTrigger`). Triggers include: `StartOfCombat`, `EndOfCombat`, `PlayerEndOfTurn`, `PlayerStartOfTurn`, `OnExhaust`, `OnGainBlock`, `MonsterOnDeath`, `PlayerOnPlay { card_type }`, etc. `collect_all_triggered_effects` scans player and monster powers; `collect_relic_triggered_effects` scans relics.
 
 ### Card Play
-`build_card_play_effects` is the shared function for all card-play paths (PlayCard, PlayLastDrawnFromHand/Havoc, PickAutoPlay/Distilled Chaos). It handles: effects, repeat (Double Tap/Burst), tick-down, disposition, and PlayerOnPlay triggers. XCost cards get raw effects queued; repeat and tick-down happen after energy selection.
+`play_card_effects` is the shared function for all card-play paths (PlayCard, and `PlayQueuedCard` for Havoc, Mayhem, Distilled Chaos and repeated cards). It handles: effects, repeat (Double Tap/Burst), tick-down, disposition, and PlayerOnPlay triggers. XCost cards get raw effects queued; repeat and tick-down happen after energy selection.
 
 ### Borrow Checker Patterns
 `find_combat_in(&mut self.screen)` is a free function (not a method) to allow simultaneous borrows of `self.screen` and `self.effect_queue`. Use this instead of `self.find_combat_mut()` when both screen and queue access is needed.

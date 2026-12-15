@@ -36,12 +36,16 @@ pub enum DamageSource {
 /// How a queued card (`GameActionManager.cardQueue`) was scheduled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueuedCardMode {
-    /// Auto-played card from Havoc (`force_exhaust = true`) or Distilled Chaos (`force_exhaust = false`).
-    AutoPlay { force_exhaust: bool },
-    /// Auto-played card that stays in hand until it is played (`BGPlayDrawnCardAction(false)`,
-    /// used by `BGMayhemPower`): the mod only removes it in `AbstractPlayer.useCard`, so cards
-    /// played before it still see it in the hand.
-    AutoPlayFromHand,
+    /// Card played for free right after it was drawn (Havoc, Mayhem, Distilled Chaos).
+    AutoPlay {
+        /// Exhaust it afterwards (`exhaustOnUseOnce`, Havoc).
+        exhaust: bool,
+        /// Is it still in hand? The mod only removes it in `AbstractPlayer.useCard`, so cards
+        /// played before it see it there. A repeat power takes it out when it queues the copy.
+        in_hand: bool,
+        /// Cards to play after it, in order (`AbstractBGCard.followUpCardChain`).
+        then: Vec<crate::types::Card>,
+    },
     /// Second (original) copy replayed after a `BGDoubleAttackPower` / `BGBurstPower` copy
     /// (`AbstractBGCard.FollowUpCardChainPatch` -> `NewQueueCardAction(..., true, true)`).
     FollowUp {
@@ -100,6 +104,18 @@ pub enum Effect {
         power_id: StaticStr,
         amount: i16,
     },
+    /// `ApplyPower` for an `ApplyPowerAction` whose stack amount differs from its power's amount:
+    /// the target gets `amount` if it doesn't have the power yet, else `stack_amount` more.
+    /// `Trigger::PlayerAppliedPower` sees `amount` either way.
+    ApplyPowerOrStack {
+        target: EffectTarget,
+        #[serde(deserialize_with = "static_data::str")]
+        power_id: StaticStr,
+        amount: i16,
+        stack_amount: i16,
+    },
+    /// For each living monster in turn order, queue these effects with it as the target.
+    ForEachEnemy(#[serde(deserialize_with = "static_data::slice")] &'static [Effect]),
     /// Remove a specific power from the target (`RemoveSpecificPowerAction`: Book of Stabbing,
     /// Bronze Automaton, Champ).
     RemovePower {
@@ -116,18 +132,20 @@ pub enum Effect {
         amount: i32,
     },
     /// Use a clickable power (`AbstractBGPower.onRightClick`): it can't be used again this turn,
-    /// and its effects are queued once per stack behind the actions already waiting.
+    /// and its effects are queued behind the actions already waiting.
     ActivatePower(String),
     /// Use every unused clickable power that activates itself at the end of the turn
-    /// (`AbstractBGPower.EndTurnPatch`), before any other end-of-turn step.
+    /// (`AbstractBGPower.EndTurnPatch`), once everything from `EndPlayerTurn` is done. Runs again
+    /// after them, for any power they added.
     AutoActivatePowers,
     Draw(u8),
-    /// Draw 1 card; if one was drawn, play it for free
-    /// (`DrawCardAction(1, BGPlayDrawnCardAction(false))`).
-    DrawThenPlay,
-    /// Play the card at the end of the hand for free, leaving it in hand until then.
-    /// Queued by `DrawThenPlay` once it knows that a card will be drawn.
-    PlayLastDrawnKeepingInHand,
+    /// Draw `count` cards, then play for free those that were drawn (`PlayDrawnCards`).
+    DrawThenPlay { count: u8, exhaust: bool },
+    /// Play for free the cards added to the hand since it held `hand_before`
+    /// (`DrawCardAction.drawnCards`), so none if the draw found none. They stay in hand until
+    /// they are played. For one draw this is `BGPlayDrawnCardAction`; for more,
+    /// `BGPlayThreeDrawnCardsAction`, which asks for the order. Only created by `DrawThenPlay`.
+    PlayDrawnCards { count: u8, exhaust: bool, hand_before: usize },
     /// Queue `effects` in front if no card in hand has this type (`ConditionalDrawAction`).
     IfNoneInHand {
         card_type: crate::card_db::CardType,
@@ -369,10 +387,6 @@ pub enum Effect {
     SelectFromExhaustToHand,
     /// Player chooses a card from the discard pile to put in hand with a cost override.
     SelectFromDiscardToHand { cost_override: Option<i8> },
-    /// Draw the top card from the draw pile and play it for free.
-    /// Exhausts it (unless it's a Power). If the card targets an enemy,
-    /// pushes a TargetSelect screen for target selection.
-    PlayTopOfDraw,
     /// Deal damage to each attacking monster, once per hit in their intent.
     FlameBarrier(i16),
     /// Gain this much Block for each monster that intends to attack, each as its own
@@ -445,6 +459,9 @@ pub enum Effect {
     },
     /// Move a card to the exhaust pile and trigger on-exhaust power effects.
     ExhaustCard { card: crate::types::Card },
+    /// `ExhaustCard` for an Ethereal card while the hand is discarded at the end of the turn
+    /// (`TriggerCondition::DiscardingHand`).
+    ExhaustEtherealCard { card: crate::types::Card },
     /// Draw exactly one card from the draw pile into hand.
     /// If the draw pile is empty, queues ShuffleDiscardIntoDraw + re-queues self.
     /// After drawing, checks for on-draw power triggers (Evolve, FireBreathing).
@@ -453,9 +470,6 @@ pub enum Effect {
     ShuffleDiscardIntoDraw,
     /// Deal fixed damage (no Strength scaling) to all non-gone enemies.
     DamageFixedAll(i16),
-    /// Pop the last card from hand and play it for free (used by PlayTopOfDraw).
-    /// Exhausts non-Power cards. Pushes TargetSelect if the card needs a target.
-    PlayLastDrawnFromHand,
     /// Push a TargetSelect screen for the player to choose an enemy target,
     /// then deal fixed damage to the chosen target (used by BGJuggernaut).
     DamageFixedTargetSelect { amount: i16, reason: crate::screen::TargetReason },
@@ -537,8 +551,19 @@ pub enum Effect {
         power_id: StaticStr,
         activate_fallback: bool,
     },
-    /// End-of-player-turn phase (relic EOT, power EOT).
+    /// First step of the end of the player's turn (`GameActionManager.callEndOfTurnActions`):
+    /// relics, powers before cards, and cards in hand such as Burn.
     EndPlayerTurn,
+    /// A card in hand plays itself at the end of the turn (`triggerOnEndOfTurnForPlayingCard`
+    /// adds it to the card queue), then goes to the discard pile.
+    PlayEndOfTurnCard {
+        card: crate::types::Card,
+        #[serde(deserialize_with = "static_data::slice")]
+        effects: &'static [Effect],
+    },
+    /// Fire `Trigger::PlayerEndOfTurn` on the powers (`AbstractRoom.endTurn`), once everything
+    /// from `EndPlayerTurn` is done.
+    TriggerEndOfTurnPowers,
     /// End-of-turn hand processing (in-hand card triggers, retain, ethereal exhaust, discard).
     DiscardHandAtEndOfTurn,
     /// Finish end-of-turn hand discard after `HandSelectAction::Retain` chose hand indices to keep.
@@ -567,12 +592,6 @@ pub enum Effect {
     SetDieRoll(u8),
     /// Fill all empty potion slots from the potion deck (Entropic Brew).
     FillPotionSlots,
-    /// Draw 3 cards, pull them from hand into an AutoPlaySelect screen,
-    /// and let the player pick the order to play them for free.
-    DistilledChaos,
-    /// Pull the last 3 drawn cards from hand into an AutoPlaySelect screen.
-    /// Queued after DrawOneCard effects by DistilledChaos.
-    CollectForAutoPlay,
     /// Fire `Trigger::PlayerOnPlayAny` on player powers (matching `AbstractPower.onAfterCardPlayed`,
     /// called from `CardGroup.triggerOnOtherCardPlayed` inside `AbstractPlayer.useCard`).
     /// Runs before the card's own queued effects.
@@ -589,8 +608,9 @@ pub enum Effect {
     /// (matching `AfterCompletelyResolveCardPower.onAfterCompletelyResolveCard` in
     /// `UseCardAction.update` after `if (purgeOnUse) return;`, e.g. `BGAngerPower`).
     TriggerPlayerAfterResolve { card_type: crate::card_db::CardType },
-    /// Schedule target selection + `CardQueueItem` enqueueing for a follow-up copy
-    /// (`AbstractBGCard.FollowUpCardChainPatch` -> `TargetSelectScreenAction` + `NewQueueCardAction`).
+    /// Schedule target selection + `CardQueueItem` enqueueing for a follow-up copy or an
+    /// auto-played card (`AbstractBGCard.FollowUpCardChainPatch` -> `TargetSelectScreenAction` +
+    /// `NewQueueCardAction`).
     ScheduleFollowUp {
         card: crate::types::Card,
         mode: QueuedCardMode,

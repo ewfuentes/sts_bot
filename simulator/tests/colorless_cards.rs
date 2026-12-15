@@ -753,12 +753,14 @@ fn mayhem_plays_from_the_hand() {
     assert!(matches!(ahead.current_screen(), Screen::HandSelect { .. }), "it puts a card back");
 }
 
-/// `AbstractBGPower.EndTurnPatch`: the powers fire before the turn ends, so what Mayhem plays
-/// decides whether the hand is empty for Panache. A card that can't be played is discarded
-/// (base game `GameActionManager.getNextAction`, `!canPlayCard && c.isInAutoplay`).
+/// `AbstractBGPower.EndTurnPatch` runs when `AbstractPlayer.updateInput` finds no action or
+/// card left, so after `GameActionManager.callEndOfTurnActions`: Panache has already looked at
+/// the hand when Mayhem plays its card, and a card Mayhem draws can't stop it. A card that
+/// can't be played is discarded (base game `GameActionManager.getNextAction`,
+/// `!canPlayCard && c.isInAutoplay`).
 #[test]
-fn mayhem_goes_before_panache() {
-    for (top, dealt) in [("BGStrike_R", 4), ("BGInjury", 3), ("BGFinesse", 0)] {
+fn mayhem_goes_after_panache() {
+    for (top, dealt) in [("BGStrike_R", 4), ("BGInjury", 3), ("BGFinesse", 3)] {
         let mut draw = vec!["BGInflame"; 6];
         draw.push(top);
         let mut state = fight(&[], &draw, 1);

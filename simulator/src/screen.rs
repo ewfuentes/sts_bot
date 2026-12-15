@@ -282,10 +282,14 @@ pub enum Screen {
         max_energy: u8,
         damage_bonus: i16,
     },
-    /// Cards drawn by Distilled Chaos waiting to be played for free.
-    /// Player picks one at a time; each is played before the next pick.
+    /// Cards drawn by Distilled Chaos, to be played for free: the player picks the order, and
+    /// nothing is played until it is complete (`BGDistilledChaosChoice` offers every order as
+    /// one choice; here it is one card per pick). The last card left needs no pick. The cards
+    /// are still in hand.
     AutoPlaySelect {
         cards: Vec<Card>,
+        /// Already picked, first to play first.
+        order: Vec<Card>,
     },
     CustomScreen {
         screen_enum: String,
@@ -336,10 +340,11 @@ impl Screen {
                     "max_energy": max_energy,
                 })
             }
-            Screen::AutoPlaySelect { cards } => {
+            Screen::AutoPlaySelect { cards, order } => {
                 serde_json::json!({
                     "type": "auto_play_select",
                     "cards": cards,
+                    "order": order,
                 })
             }
             Screen::TargetSelect { reason, .. } => {

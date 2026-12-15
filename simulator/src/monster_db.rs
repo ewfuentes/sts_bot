@@ -12,7 +12,8 @@ pub struct MonsterMove {
     ///   then queued as DamageToPlayer
     /// - Block(n): applied to the monster
     /// - ApplyPower with _Self: applied to the monster
-    /// - ApplyPower with TargetEnemy: applied to the player
+    /// - ApplyPower with Player: applied to the player (`TargetEnemy` is for the player's
+    ///   cards; here it would be the monster itself)
     pub effects: &'static [Effect],
 }
 
@@ -675,7 +676,7 @@ static MONSTERS: &[MonsterInfo] = &[
             MonsterMove {
                 name: "Siphon Soul",
                 effects: &[
-                    Effect::ApplyPower { target: EffectTarget::TargetEnemy, power_id: "BGWeakened", amount: 2 },
+                    Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGWeakened", amount: 2 },
                     Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 },
                 ],
             },
