@@ -44,13 +44,46 @@ pub enum PowerModifier {
     RepeatSkill,
     SkillsCostZero,
     SkillsExhaust,
+    /// While this power's amount > -1, overrides card play cost to `amount` (BGConfusionPower).
+    CostOverrideFromAmount,
+    /// While this power's amount <= 0, no card can be played (BGTimeWarpPower.canPlayCard).
+    PlayLimitFromAmount,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackingRule {
+    /// Add `amount` to existing power's amount (default).
+    Add,
+    /// Add `amount` to existing power's amount, capped at `max` (also caps initial application).
+    AddCapped(i32),
+    /// Replace existing power's amount with `amount`.
+    Replace,
+    /// Keep existing power unchanged (no-op if already present).
+    KeepExisting,
 }
 
 pub struct PowerInfo {
     pub id: &'static str,
     pub triggers: &'static [TriggeredEffect],
     pub modifiers: &'static [PowerModifier],
+    pub stacking: StackingRule,
+    /// If true, the power is not removed when its amount is 0 or below.
+    /// Explicit removal with `i16::MIN` still removes it.
+    pub keep_non_positive: bool,
 }
+
+impl PowerInfo {
+    const DEFAULT: Self = Self {
+        id: "",
+        triggers: &[],
+        modifiers: &[],
+        stacking: StackingRule::Add,
+        keep_non_positive: false,
+    };
+}
+
+/// Maximum Strength in the Board Game.
+pub const MAX_STRENGTH: i32 = 8;
 
 /// In a triggered `ApplyPower`, an amount replaced by minus the triggering
 /// power's amount (as 0 is replaced by its amount; `i16::MIN` removes the power).
@@ -65,6 +98,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "BGDarkEmbrace",
@@ -74,6 +108,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "Evolve",
@@ -83,6 +118,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "FireBreathing",
@@ -99,6 +135,7 @@ static POWERS: &[PowerInfo] = &[
             },
         ],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "Metallicize",
@@ -108,6 +145,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "BGCombust",
@@ -117,6 +155,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "BGBerserk",
@@ -126,6 +165,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "DemonForm",
@@ -135,11 +175,13 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "Barricade",
         triggers: &[],
         modifiers: &[PowerModifier::PreventBlockDecay],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "Blur",
@@ -153,16 +195,19 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[PowerModifier::PreventBlockDecay],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "BGAkabeko",
         triggers: &[],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "BGOneTurnRetain Cards",
         triggers: &[],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "BGJuggernaut",
@@ -172,6 +217,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "BGDoubleAttack",
@@ -181,6 +227,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[PowerModifier::RepeatAttack],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "BGBurst",
@@ -190,6 +237,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[PowerModifier::RepeatSkill],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "BGIntangible",
@@ -199,6 +247,8 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        stacking: StackingRule::KeepExisting,
+        keep_non_positive: true,
     },
     PowerInfo {
         id: "BGTriggerAnyDieAbilityPower",
@@ -211,6 +261,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "BGTrigger2DieAbilityPower",
@@ -223,6 +274,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "BGTriggerCharonsAshesPower",
@@ -235,11 +287,13 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "BGCorruption",
         triggers: &[],
         modifiers: &[PowerModifier::SkillsCostZero, PowerModifier::SkillsExhaust],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "Ritual",
@@ -249,6 +303,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     // Temporary Strength (Flex): at the end of the player's turn, lose the
     // Strength gained, then remove this power (the base game's LoseStrengthPower,
@@ -264,6 +319,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "NoDrawPower",
@@ -273,6 +329,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[PowerModifier::PreventDraw],
+        ..PowerInfo::DEFAULT
     },
     // Monster reactive powers
     PowerInfo {
@@ -285,6 +342,7 @@ static POWERS: &[PowerInfo] = &[
             ],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "BGSporeCloud",
@@ -294,6 +352,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "Angry",
@@ -303,6 +362,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "BGSharpHide",
@@ -312,6 +372,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "BGAnger",
@@ -321,6 +382,7 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "BGSplit",
@@ -335,11 +397,73 @@ static POWERS: &[PowerInfo] = &[
             front_effects: &[],
         }],
         modifiers: &[],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "Strength",
+        triggers: &[],
+        modifiers: &[],
+        stacking: StackingRule::AddCapped(MAX_STRENGTH),
+        keep_non_positive: false,
+    },
+];
+
+#[cfg(test)]
+static TEST_POWERS: &[PowerInfo] = &[
+    PowerInfo {
+        id: "__test_add_capped",
+        stacking: StackingRule::AddCapped(5),
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_replace",
+        stacking: StackingRule::Replace,
+        keep_non_positive: true,
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_keep_existing",
+        stacking: StackingRule::KeepExisting,
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_keep_non_positive",
+        stacking: StackingRule::Add,
+        keep_non_positive: true,
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_cost_override",
+        modifiers: &[PowerModifier::CostOverrideFromAmount],
+        stacking: StackingRule::Replace,
+        keep_non_positive: true,
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_play_limit",
+        modifiers: &[PowerModifier::PlayLimitFromAmount],
+        stacking: StackingRule::Replace,
+        keep_non_positive: true,
+        ..PowerInfo::DEFAULT
     },
 ];
 
 pub fn lookup(id: &str) -> Option<&'static PowerInfo> {
-    POWERS.iter().find(|p| p.id == id)
+    if let Some(info) = POWERS.iter().find(|p| p.id == id) {
+        return Some(info);
+    }
+    #[cfg(test)]
+    if let Some(info) = TEST_POWERS.iter().find(|p| p.id == id) {
+        return Some(info);
+    }
+    None
+}
+
+/// Stacking rule and non-positive retention for `id` (defaults: Add, remove at <= 0).
+pub fn stacking_rule(id: &str) -> (StackingRule, bool) {
+    lookup(id)
+        .map(|info| (info.stacking, info.keep_non_positive))
+        .unwrap_or((StackingRule::Add, false))
 }
 
 /// Check whether any active power has the given modifier.
@@ -362,38 +486,109 @@ pub fn find_active_modifier(modifier: PowerModifier, powers: &[crate::types::Pow
     }).map(|p| p.id.clone())
 }
 
-/// Compute the effective cost of a card after applying cost-modifying powers.
-/// Pure query — does not consume any powers.
+/// If any power with `CostOverrideFromAmount` has `amount > -1`, return that cost
+/// (`BGConfusionPower.hasEnoughEnergyPatch`, `BGConfusionPower.ConfusionUseCardPatch`,
+/// `BGXCostCardAction` constructor).
+pub fn cost_override(powers: &[crate::types::Power]) -> Option<i8> {
+    powers.iter().find_map(|power| {
+        if power.amount > -1
+            && lookup(&power.id)
+                .map(|info| info.modifiers.contains(&PowerModifier::CostOverrideFromAmount))
+                .unwrap_or(false)
+        {
+            Some(power.amount.clamp(0, i8::MAX as i32) as i8)
+        } else {
+            None
+        }
+    })
+}
+
+/// Check whether card play is currently allowed by all `PlayLimitFromAmount` powers
+/// (`BGTimeWarpPower.canPlayCard`: returns false when `amount <= 0`).
+pub fn can_play_cards(powers: &[crate::types::Power]) -> bool {
+    !powers.iter().any(|power| {
+        power.amount <= 0
+            && lookup(&power.id)
+                .map(|info| info.modifiers.contains(&PowerModifier::PlayLimitFromAmount))
+                .unwrap_or(false)
+    })
+}
+
+/// Check whether the player can afford to play a card with `base_cost` and `card_type`
+/// given `powers` and current `energy`.
+///
+/// Matches `AbstractCard.hasEnoughEnergy` + `BGConfusionPower.hasEnoughEnergyPatch`:
+/// - `base_cost < -1` (unplayable Status/Curse) is never affordable.
+/// - `SkillsCostZero` (`BGCorruptionPower.freeToPlayPatch`) makes Skills free.
+/// - `base_cost == -1` (X-cost) has `costForTurn == -1 <= energy`, so always affordable.
+/// - If `CostOverrideFromAmount` has `amount > 0` and `energy >= amount`, returns `true`
+///   (`BGConfusionPower.hasEnoughEnergyPatch`); otherwise continues to `energy >= base_cost`.
+///   (`BGConfusionPower.canPlay` does not override `AbstractPower.canPlayCard`, so an active
+///   cost override never rejects a card that `energy >= base_cost` would allow.)
+pub fn can_afford(
+    base_cost: i8,
+    card_type: crate::card_db::CardType,
+    powers: &[crate::types::Power],
+    energy: u8,
+) -> bool {
+    if base_cost < -1 {
+        return false;
+    }
+    if card_type == crate::card_db::CardType::Skill
+        && has_modifier(PowerModifier::SkillsCostZero, powers)
+    {
+        return true;
+    }
+    if base_cost == -1 {
+        return true;
+    }
+    if let Some(override_cost) = cost_override(powers) {
+        if override_cost > 0 && energy as i8 >= override_cost {
+            return true;
+        }
+    }
+    energy as i8 >= base_cost
+}
+
+/// Compute the energy cost paid when playing a card after applying cost-modifying powers.
+/// Used by `Action::PlayCard`; affordability is checked separately by `can_afford`
+/// (in the mod, `BGConfusionPower.hasEnoughEnergyPatch` and `ConfusionUseCardPatch` can
+/// disagree when `energy < override_cost` but `energy >= base_cost`, clamping energy at 0).
 pub fn get_modified_cost(
     base_cost: i8,
     card_type: crate::card_db::CardType,
     powers: &[crate::types::Power],
 ) -> i8 {
-    if base_cost < 0 {
+    // Unplayable cards (Status/Curse, cost -2) remain unplayable.
+    if base_cost < -1 {
         return base_cost;
     }
 
+    // X-cost cards (base_cost == -1): an active CostOverrideFromAmount power fixes
+    // exactEnergyCost = power.amount (`BGXCostCardAction` constructor, lines 82-88).
+    if base_cost == -1 {
+        if let Some(override_cost) = cost_override(powers) {
+            return override_cost;
+        }
+        return -1;
+    }
+
+    // Corruption (`SkillsCostZero` -> `BGCorruptionPower.freeToPlayPatch`) makes Skills
+    // `freeToPlay() == true`, which skips energy spend in
+    // `BGConfusionPower.ConfusionUseCardPatch` (line 186: `!c.freeToPlay()`).
     if card_type == crate::card_db::CardType::Skill
         && has_modifier(PowerModifier::SkillsCostZero, powers)
     {
         return 0;
     }
 
+    // Active CostOverrideFromAmount (`BGConfusionPower`, amount > -1) overrides both
+    // printed cost and per-turn cost overrides (`c.costForTurn > -1`).
+    if let Some(override_cost) = cost_override(powers) {
+        return override_cost;
+    }
+
     base_cost
-}
-
-/// Compute the effective cost and consume any one-shot cost-modifying powers.
-/// Call this at play time (not for playability checks).
-pub fn apply_cost_modification(
-    base_cost: i8,
-    card_type: crate::card_db::CardType,
-    powers: &mut Vec<crate::types::Power>,
-) -> i8 {
-    let cost = get_modified_cost(base_cost, card_type, powers);
-
-    // Future: consume one-shot powers here (FreeAttack, Confusion)
-
-    cost
 }
 
 pub struct TriggeredEffects {
@@ -488,8 +683,15 @@ fn substitute_amount(effect: &Effect, power: &crate::types::Power) -> Effect {
 }
 
 /// Return a sorted list of all known power IDs.
+/// Preserves the exact list and order used by the network's embedding table:
+/// `Strength` is in `POWERS` for its stacking cap, but excluded here so the
+/// embedding table does not shift.
 pub fn all_power_ids() -> Vec<&'static str> {
-    let mut ids: Vec<&str> = POWERS.iter().map(|p| p.id).collect();
+    let mut ids: Vec<&str> = POWERS
+        .iter()
+        .map(|p| p.id)
+        .filter(|&id| id != "Strength")
+        .collect();
     // Powers used in code but not in the POWERS table
     for extra in &["BGWeakened", "LoseStrength"] {
         if !ids.contains(extra) {

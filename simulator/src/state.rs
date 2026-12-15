@@ -1691,14 +1691,19 @@ impl GameState {
                     let card = hc.card;
                     let info = card_db::lookup(&card.id).unwrap_or_else(|| panic!("card not found in card_db: {}", card.id));
 
-                    // Compute energy cost (deducted via Effect::SpendEnergy below)
+                    // Compute energy cost paid (deducted via Effect::SpendEnergy below).
+                    // Affordability is checked separately in `combat_actions` via `can_afford`.
                     let base_cost = cost_override.unwrap_or_else(|| info.effective_cost(card.upgraded));
-                    let cost = power_db::apply_cost_modification(base_cost, info.card_type, player_powers);
-                    if cost >= 0 {
+                    let cost = power_db::get_modified_cost(base_cost, info.card_type, player_powers);
+                    // X-cost cards (`base_cost == -1`) handle their own energy spend in `Effect::XCost`
+                    // (matching `BGConfusionPower.ConfusionUseCardPatch`: `c.costForTurn > -1`).
+                    if base_cost != -1 && cost >= 0 {
                         energy_to_spend = cost as u8;
                     }
 
-                    let attack_bonus = attack_relic_bonus(&self.relics, &card, cost, false);
+                    // BGWristBlade.atDamageModify checks `c.costForTurn == 0`, which Confusion
+                    // does not modify; pass `base_cost` (which already includes `cost_override`).
+                    let attack_bonus = attack_relic_bonus(&self.relics, &card, base_cost, false);
                     let raw_effects = info.effective_effects(card.upgraded);
                     let modified_effects: Vec<Effect> = raw_effects
                         .iter()
@@ -2486,18 +2491,15 @@ impl GameState {
                 if let Some(Screen::Combat { player_powers, monsters, took_damage_this_turn, .. }) = find_combat_in(&mut self.screen) {
                     let took_dmg = *took_damage_this_turn;
                     let apply_to_player = |powers: &mut Vec<crate::types::Power>| {
-                        if *power_id == "BGIntangible" && *amount != i16::MIN {
-                            // BGInvinciblePlayerPower constructor: amount = 0 if player already
-                            // took damage this turn, else 1; stackPower is a no-op.
-                            if !powers.iter().any(|p| p.id == "BGIntangible") {
-                                powers.push(crate::types::Power {
-                                    id: "BGIntangible".to_string(),
-                                    amount: if took_dmg { 0 } else { 1 },
-                                });
-                            }
+                        // BGInvinciblePlayerPower constructor: starting amount is 0 if player
+                        // already took damage this turn, else 1. KeepExisting stacking and
+                        // non-positive retention are declared in `power_db`.
+                        let effective_amount = if *power_id == "BGIntangible" && *amount != i16::MIN {
+                            if took_dmg { 0 } else { 1 }
                         } else {
-                            apply_power(powers, power_id, *amount as i32);
-                        }
+                            *amount as i32
+                        };
+                        apply_power(powers, power_id, effective_amount);
                     };
                     match effect_target {
                         EffectTarget::TargetEnemy => {
@@ -3545,7 +3547,35 @@ impl GameState {
                 return EffectResult::Paused;
             }
             Effect::XCost { per_energy, bonus, card_type } => {
-                if let Some(Screen::Combat { player_energy, .. }) = self.screen.last() {
+                let fixed_cost = match self.screen.last() {
+                    Some(Screen::Combat { player_powers, .. }) => power_db::cost_override(player_powers),
+                    _ => None,
+                };
+                if let Some(fixed) = fixed_cost {
+                    // BGXCostCardAction constructor (lines 82-88) & update() (lines 120-154):
+                    // while a CostOverrideFromAmount power (BGConfusionPower) is active
+                    // (amount > -1), exactEnergyCost = minEnergy = maxEnergy = amount and
+                    // dontExpendResources = false; the single choice executes immediately
+                    // without opening XCostSelect.
+                    let spend = fixed.max(0) as u8;
+                    let reps = (spend as i16 + bonus).max(0);
+                    let mut resolved_effects = Vec::new();
+                    for _ in 0..reps {
+                        for e in per_energy.iter() {
+                            resolved_effects.push(e.clone());
+                        }
+                    }
+                    let mut sub_queue = std::collections::VecDeque::new();
+                    if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                        play_card_effects(&resolved_effects, *card_type, target, player_powers, monsters, &mut sub_queue);
+                    }
+                    for item in sub_queue.into_iter().rev() {
+                        self.effect_queue.push_front(item);
+                    }
+                    if spend > 0 {
+                        self.effect_queue.push_front((Effect::SpendEnergy(spend), ResolvedTarget::NoTarget));
+                    }
+                } else if let Some(Screen::Combat { player_energy, .. }) = self.screen.last() {
                     let max_energy = *player_energy;
                     self.push_screen(Screen::XCostSelect {
                         per_energy: per_energy.to_vec(),
@@ -5727,6 +5757,10 @@ fn card_type_of(card: &Card) -> Option<card_db::CardType> {
 
 fn combat_actions(hand: &[HandCard], monsters: &[Monster], energy: u8, draw_pile: &[Card], player_powers: &[crate::types::Power]) -> Vec<Action> {
     let mut actions = Vec::new();
+    if !power_db::can_play_cards(player_powers) {
+        actions.push(Action::EndTurn);
+        return actions;
+    }
     let live_monsters: Vec<(u8, &Monster)> = monsters
         .iter()
         .enumerate()
@@ -5746,9 +5780,7 @@ fn combat_actions(hand: &[HandCard], monsters: &[Monster], energy: u8, draw_pile
                 .unwrap_or(hc.card.cost)
         });
         let card_type = info.map(|i| i.card_type).unwrap_or(card_db::CardType::Skill);
-        let cost = power_db::get_modified_cost(base_cost, card_type, player_powers);
-        let is_x_cost = cost == -1;
-        if !is_x_cost && (cost < 0 || cost > energy as i8) {
+        if !power_db::can_afford(base_cost, card_type, player_powers, energy) {
             continue;
         }
         // Check play condition
@@ -5991,30 +6023,45 @@ fn calculate_damage(base: i16, attacker_powers: &[crate::types::Power], defender
     dmg.floor().max(0.0) as u16
 }
 
-/// Maximum value for the Strength power.
-const MAX_STRENGTH: i32 = 8;
+use crate::power_db::MAX_STRENGTH;
 const MAX_BLOCK: u16 = 20;
 /// Maximum Energy in the Board Game (BGIceCream.EnergyPanelMaxEnergyPatch).
 const MAX_ENERGY: u8 = 6;
 
-/// Add or stack a power on a creature's power list.
-/// Strength is capped at MAX_STRENGTH.
+/// Add, stack, or remove a power on a creature's power list according to its
+/// `power_db` stacking rule. `i16::MIN` always removes the power regardless of
+/// stacking rule or `keep_non_positive`.
 fn apply_power(powers: &mut Vec<crate::types::Power>, power_id: &str, amount: i32) {
+    if amount == i16::MIN as i32 {
+        powers.retain(|p| p.id != power_id);
+        return;
+    }
+
+    let (rule, keep_non_positive) = power_db::stacking_rule(power_id);
     if let Some(existing) = powers.iter_mut().find(|p| p.id == power_id) {
-        existing.amount += amount;
-        if power_id == "Strength" {
-            existing.amount = existing.amount.min(MAX_STRENGTH);
+        match rule {
+            power_db::StackingRule::Add => existing.amount += amount,
+            power_db::StackingRule::AddCapped(cap) => {
+                existing.amount = (existing.amount + amount).min(cap);
+            }
+            power_db::StackingRule::Replace => existing.amount = amount,
+            power_db::StackingRule::KeepExisting => {}
         }
     } else {
-        let capped = if power_id == "Strength" { amount.min(MAX_STRENGTH) } else { amount };
+        let initial = match rule {
+            power_db::StackingRule::AddCapped(cap) => amount.min(cap),
+            power_db::StackingRule::Add
+            | power_db::StackingRule::Replace
+            | power_db::StackingRule::KeepExisting => amount,
+        };
         powers.push(crate::types::Power {
             id: power_id.to_string(),
-            amount: capped,
+            amount: initial,
         });
     }
-    // Remove the power if it dropped to 0 or below
-    if let Some(pos) = powers.iter().position(|p| p.id == power_id && p.amount <= 0) {
-        powers.remove(pos);
+
+    if !keep_non_positive {
+        powers.retain(|p| !(p.id == power_id && p.amount <= 0));
     }
 }
 
@@ -6256,3 +6303,529 @@ fn generate_neow_screen(rng: &mut crate::rng::Rng) -> Screen {
     Screen::Neow { options }
 }
 
+#[cfg(test)]
+mod batch0_tests {
+    use super::*;
+    use crate::types::Power;
+
+    fn make_card(id: &str) -> Card {
+        let info = card_db::lookup(id).unwrap();
+        let card_type = match info.card_type {
+            card_db::CardType::Attack => "ATTACK",
+            card_db::CardType::Skill => "SKILL",
+            card_db::CardType::Power => "POWER",
+            card_db::CardType::Status => "STATUS",
+            card_db::CardType::Curse => "CURSE",
+        };
+        Card {
+            id: id.to_string(),
+            name: id.to_string(),
+            cost: info.cost,
+            card_type: card_type.to_string(),
+            upgraded: false,
+        }
+    }
+
+    fn make_combat_state(hand: Vec<HandCard>, energy: u8, player_powers: Vec<Power>) -> GameState {
+        let json = serde_json::json!({
+            "hp": 10,
+            "max_hp": 10,
+            "gold": 0,
+            "floor": 1,
+            "act": 1,
+            "ascension": 0,
+            "deck": [],
+            "relics": [],
+            "potions": [null, null],
+            "actions": [],
+            "screen": {
+                "type": "combat",
+                "encounter": "BoardGame:Cultist",
+                "monsters": [{
+                    "id": "BGCultist",
+                    "name": "Cultist",
+                    "hp": 10,
+                    "max_hp": 10,
+                    "block": 0,
+                    "intent": "BUFF",
+                    "damage": null,
+                    "hits": 1,
+                    "powers": [],
+                    "state": "alive",
+                    "move_index": 0
+                }],
+                "hand": hand,
+                "draw_pile": [],
+                "discard_pile": [],
+                "exhaust_pile": [],
+                "player_block": 0,
+                "player_energy": energy,
+                "player_powers": player_powers,
+                "turn": 1,
+                "die_roll": 3,
+                "die_locked": true
+            }
+        });
+        GameState::from_json(&json.to_string()).unwrap()
+    }
+
+    fn combat_energy(state: &GameState) -> u8 {
+        match state.current_screen() {
+            Screen::Combat { player_energy, .. } => *player_energy,
+            other => panic!("expected Combat screen, got {:?}", other),
+        }
+    }
+
+    fn combat_monster_hp(state: &GameState, idx: usize) -> u16 {
+        match state.current_screen() {
+            Screen::Combat { monsters, .. } => monsters[idx].hp,
+            other => panic!("expected Combat screen, got {:?}", other),
+        }
+    }
+
+    fn combat_block(state: &GameState) -> u16 {
+        match state.current_screen() {
+            Screen::Combat { player_block, .. } => *player_block,
+            other => panic!("expected Combat screen, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn all_power_ids_unchanged() {
+        let expected = vec![
+            "Angry",
+            "BGAkabeko",
+            "BGAnger",
+            "BGBerserk",
+            "BGBurst",
+            "BGCombust",
+            "BGCorruption",
+            "BGCurlUp",
+            "BGDarkEmbrace",
+            "BGDoubleAttack",
+            "BGIntangible",
+            "BGJuggernaut",
+            "BGOneTurnRetain Cards",
+            "BGSharpHide",
+            "BGSplit",
+            "BGSporeCloud",
+            "BGTrigger2DieAbilityPower",
+            "BGTriggerAnyDieAbilityPower",
+            "BGTriggerCharonsAshesPower",
+            "BGWeakened",
+            "Barricade",
+            "Blur",
+            "DemonForm",
+            "Evolve",
+            "FeelNoPain",
+            "FireBreathing",
+            "LoseStrength",
+            "Metallicize",
+            "NoDrawPower",
+            "Ritual",
+        ];
+        assert_eq!(power_db::all_power_ids(), expected);
+    }
+
+    #[test]
+    fn stacking_add_default_and_removal() {
+        let mut powers = Vec::new();
+        apply_power(&mut powers, "BGWeakened", 2);
+        assert_eq!(powers, vec![Power { id: "BGWeakened".into(), amount: 2 }]);
+
+        apply_power(&mut powers, "BGWeakened", 3);
+        assert_eq!(powers, vec![Power { id: "BGWeakened".into(), amount: 5 }]);
+
+        // Dropping to 0 removes default power
+        apply_power(&mut powers, "BGWeakened", -5);
+        assert!(powers.is_empty());
+
+        // Explicit removal with i16::MIN
+        apply_power(&mut powers, "BGWeakened", 4);
+        apply_power(&mut powers, "BGWeakened", i16::MIN as i32);
+        assert!(powers.is_empty());
+
+        // Removing absent power is a no-op
+        apply_power(&mut powers, "BGWeakened", i16::MIN as i32);
+        assert!(powers.is_empty());
+    }
+
+    #[test]
+    fn stacking_add_capped() {
+        let mut powers = Vec::new();
+
+        // Strength cap is 8
+        apply_power(&mut powers, "Strength", 6);
+        apply_power(&mut powers, "Strength", 5);
+        assert_eq!(powers, vec![Power { id: "Strength".into(), amount: 8 }]);
+
+        // Initial application also respects cap
+        let mut capped = Vec::new();
+        apply_power(&mut capped, "__test_add_capped", 10);
+        assert_eq!(capped, vec![Power { id: "__test_add_capped".into(), amount: 5 }]);
+
+        // Negative delta reduces below cap and removes at <= 0
+        apply_power(&mut capped, "__test_add_capped", -3);
+        assert_eq!(capped, vec![Power { id: "__test_add_capped".into(), amount: 2 }]);
+        apply_power(&mut capped, "__test_add_capped", -2);
+        assert!(capped.is_empty());
+
+        // Removal with i16::MIN
+        apply_power(&mut capped, "__test_add_capped", 4);
+        apply_power(&mut capped, "__test_add_capped", i16::MIN as i32);
+        assert!(capped.is_empty());
+    }
+
+    #[test]
+    fn stacking_replace_and_keep_non_positive() {
+        // Models BGConfusionPower.stackPower / BGTimeWarpPower.stackPower:
+        // replaces amount and stays at 0 and -1.
+        let mut powers = Vec::new();
+        apply_power(&mut powers, "__test_replace", 3);
+        assert_eq!(powers, vec![Power { id: "__test_replace".into(), amount: 3 }]);
+
+        apply_power(&mut powers, "__test_replace", 1);
+        assert_eq!(powers, vec![Power { id: "__test_replace".into(), amount: 1 }]);
+
+        // Stays at 0
+        apply_power(&mut powers, "__test_replace", 0);
+        assert_eq!(powers, vec![Power { id: "__test_replace".into(), amount: 0 }]);
+
+        // Stays at -1
+        apply_power(&mut powers, "__test_replace", -1);
+        assert_eq!(powers, vec![Power { id: "__test_replace".into(), amount: -1 }]);
+
+        // i16::MIN still removes it
+        apply_power(&mut powers, "__test_replace", i16::MIN as i32);
+        assert!(powers.is_empty());
+    }
+
+    #[test]
+    fn stacking_keep_existing_and_non_positive_add() {
+        // KeepExisting (models BGInvinciblePlayerPower.stackPower no-op)
+        let mut powers = Vec::new();
+        apply_power(&mut powers, "__test_keep_existing", 2);
+        apply_power(&mut powers, "__test_keep_existing", 5);
+        assert_eq!(powers, vec![Power { id: "__test_keep_existing".into(), amount: 2 }]);
+        apply_power(&mut powers, "__test_keep_existing", i16::MIN as i32);
+        assert!(powers.is_empty());
+
+        // BGIntangible: KeepExisting + keep_non_positive
+        apply_power(&mut powers, "BGIntangible", 0);
+        assert_eq!(powers, vec![Power { id: "BGIntangible".into(), amount: 0 }]);
+        apply_power(&mut powers, "BGIntangible", 1);
+        assert_eq!(powers, vec![Power { id: "BGIntangible".into(), amount: 0 }]);
+        apply_power(&mut powers, "BGIntangible", i16::MIN as i32);
+        assert!(powers.is_empty());
+
+        // Add + keep_non_positive: stays at 0 and -1, removed by i16::MIN
+        apply_power(&mut powers, "__test_keep_non_positive", 1);
+        apply_power(&mut powers, "__test_keep_non_positive", -1);
+        assert_eq!(powers, vec![Power { id: "__test_keep_non_positive".into(), amount: 0 }]);
+        apply_power(&mut powers, "__test_keep_non_positive", -1);
+        assert_eq!(powers, vec![Power { id: "__test_keep_non_positive".into(), amount: -1 }]);
+        apply_power(&mut powers, "__test_keep_non_positive", i16::MIN as i32);
+        assert!(powers.is_empty());
+    }
+
+    #[test]
+    fn cost_override_affordability_and_spend() {
+        // Derived from AbstractCard.hasEnoughEnergy + BGConfusionPower.hasEnoughEnergyPatch
+        // (returns true if amount > 0 && energy >= amount, else continues to energy >= costForTurn;
+        // BGConfusionPower.canPlay does not override AbstractPower.canPlayCard) and
+        // BGConfusionPower.ConfusionUseCardPatch (spends `amount`, clamped at 0 by EnergyPanel.useEnergy).
+
+        // 1. Strike (cost 1), 2 energy, amount 3 -> playable (2 >= 1), spends 3 clamped to 0.
+        let mut s = make_combat_state(
+            vec![HandCard { card: make_card("BGStrike_R"), cost_override: None }],
+            2,
+            vec![Power { id: "__test_cost_override".into(), amount: 3 }],
+        );
+        let play_strike = s
+            .available_actions()
+            .into_iter()
+            .find(|a| matches!(a, Action::PlayCard { card, .. } if card.id == "BGStrike_R"))
+            .expect("Strike should be playable at 2 energy (2 >= printed cost 1)");
+        s.apply(&play_strike);
+        assert_eq!(combat_energy(&s), 0);
+
+        // 2. Strike (cost 1), 0 energy, amount 3 -> not playable (0 < 3 and 0 < 1).
+        let s = make_combat_state(
+            vec![HandCard { card: make_card("BGStrike_R"), cost_override: None }],
+            0,
+            vec![Power { id: "__test_cost_override".into(), amount: 3 }],
+        );
+        assert!(!s.available_actions().iter().any(|a| matches!(a, Action::PlayCard { .. })));
+
+        // 3. Anger (cost 0), 0 energy, amount 3 -> playable (0 >= 0), 0 energy left.
+        let mut s = make_combat_state(
+            vec![HandCard { card: make_card("BGAnger"), cost_override: None }],
+            0,
+            vec![Power { id: "__test_cost_override".into(), amount: 3 }],
+        );
+        let play_anger = s
+            .available_actions()
+            .into_iter()
+            .find(|a| matches!(a, Action::PlayCard { card, .. } if card.id == "BGAnger"))
+            .expect("Anger (cost 0) should be playable at 0 energy under amount 3");
+        s.apply(&play_anger);
+        assert_eq!(combat_energy(&s), 0);
+
+        // 4. Liquid Memories Bash (cost_override = Some(0)), 0 energy, amount 3 -> playable (0 >= 0).
+        let s = make_combat_state(
+            vec![HandCard { card: make_card("BGBash"), cost_override: Some(0) }],
+            0,
+            vec![Power { id: "__test_cost_override".into(), amount: 3 }],
+        );
+        assert!(
+            s.available_actions()
+                .iter()
+                .any(|a| matches!(a, Action::PlayCard { card, .. } if card.id == "BGBash")),
+            "Liquid Memories Bash (cost_override 0) should be playable at 0 energy under amount 3"
+        );
+
+        // 5. Bash (cost 2), 1 energy, amount 1 -> playable (1 >= override 1), spends 1 -> 0 left.
+        let mut s = make_combat_state(
+            vec![HandCard { card: make_card("BGBash"), cost_override: None }],
+            1,
+            vec![Power { id: "__test_cost_override".into(), amount: 1 }],
+        );
+        let play_bash = s
+            .available_actions()
+            .into_iter()
+            .find(|a| matches!(a, Action::PlayCard { card, .. } if card.id == "BGBash"))
+            .expect("Bash should be playable at 1 energy when cost override is 1");
+        s.apply(&play_bash);
+        assert_eq!(combat_energy(&s), 0);
+
+        // 6. Bash (cost 2), 1 energy, amount 3 -> not playable (1 < 3 and 1 < 2).
+        let s = make_combat_state(
+            vec![HandCard { card: make_card("BGBash"), cost_override: None }],
+            1,
+            vec![Power { id: "__test_cost_override".into(), amount: 3 }],
+        );
+        assert!(!s.available_actions().iter().any(|a| matches!(a, Action::PlayCard { .. })));
+
+        // 7. When override power is at -1 (inactive, BGConfusionPower.onAfterCardPlayed),
+        // printed costs and cost_override = Some(0) apply normally.
+        let s = make_combat_state(
+            vec![
+                HandCard { card: make_card("BGStrike_R"), cost_override: None },
+                HandCard { card: make_card("BGAnger"), cost_override: None },
+                HandCard { card: make_card("BGBash"), cost_override: Some(0) },
+            ],
+            0,
+            vec![Power { id: "__test_cost_override".into(), amount: -1 }],
+        );
+        let playable_ids: Vec<String> = s
+            .available_actions()
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::PlayCard { card, .. } => Some(card.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(playable_ids, vec!["BGAnger", "BGBash"]);
+    }
+
+    #[test]
+    fn cost_override_x_cost_card() {
+        // Derived from AbstractCard.hasEnoughEnergy (costForTurn == -1 <= energy -> always true),
+        // BGConfusionPower.ConfusionUseCardPatch (c.costForTurn > -1 is false for X-cost),
+        // and BGXCostCardAction constructor (lines 82-88: exactEnergyCost = minEnergy =
+        // maxEnergy = p.amount, dontExpendResources = false).
+        let hand = vec![HandCard { card: make_card("BGWhirlwind"), cost_override: None }];
+
+        // At 1 energy and at 0 energy with amount 2: Whirlwind is playable, executes immediately
+        // without XCostSelect, hits twice (Cultist 10 -> 8 HP), and leaves 0 energy.
+        for start_energy in [1u8, 0u8] {
+            let mut state = make_combat_state(
+                hand.clone(),
+                start_energy,
+                vec![Power { id: "__test_cost_override".into(), amount: 2 }],
+            );
+            let play_ww = state
+                .available_actions()
+                .into_iter()
+                .find(|a| matches!(a, Action::PlayCard { card, .. } if card.id == "BGWhirlwind"))
+                .unwrap_or_else(|| {
+                    panic!("BGWhirlwind should be playable at {} energy under amount 2", start_energy)
+                });
+            state.apply(&play_ww);
+            assert!(
+                matches!(state.current_screen(), Screen::Combat { .. }),
+                "BGWhirlwind under cost override should not open XCostSelect"
+            );
+            assert_eq!(combat_energy(&state), 0);
+            assert_eq!(combat_monster_hp(&state, 0), 8);
+        }
+
+        // At 3 energy with amount 2: hits twice and leaves 1 energy.
+        let mut state = make_combat_state(
+            hand,
+            3,
+            vec![Power { id: "__test_cost_override".into(), amount: 2 }],
+        );
+        let play_ww = state
+            .available_actions()
+            .into_iter()
+            .find(|a| matches!(a, Action::PlayCard { card, .. } if card.id == "BGWhirlwind"))
+            .expect("BGWhirlwind should be playable at 3 energy under amount 2");
+        state.apply(&play_ww);
+        assert_eq!(combat_energy(&state), 1);
+        assert_eq!(combat_monster_hp(&state, 0), 8);
+    }
+
+    #[test]
+    fn cost_override_wrist_blade_uses_base_cost() {
+        // Derived from BGWristBlade.atDamageModify: checks `c.costForTurn == 0`, which
+        // Confusion does not modify. With Wrist Blade and cost override = 2:
+        // - Anger (base_cost 0, printed 1 dmg) still gets +1 -> 2 damage.
+        // - Strike (base_cost 1, printed 1 dmg) does not -> 1 damage.
+        let make_wb_state = |card_id: &str| {
+            let mut s = make_combat_state(
+                vec![HandCard { card: make_card(card_id), cost_override: None }],
+                2,
+                vec![Power { id: "__test_cost_override".into(), amount: 2 }],
+            );
+            s.relics.push(Relic {
+                id: "BGWristBlade".to_string(),
+                name: "Wrist Blade".to_string(),
+                counter: -1,
+                clickable: false,
+                pulsing: false,
+            });
+            s
+        };
+
+        let mut s_anger = make_wb_state("BGAnger");
+        let play_anger = s_anger
+            .available_actions()
+            .into_iter()
+            .find(|a| matches!(a, Action::PlayCard { card, .. } if card.id == "BGAnger"))
+            .unwrap();
+        s_anger.apply(&play_anger);
+        assert_eq!(combat_monster_hp(&s_anger, 0), 8, "Anger should get +1 from Wrist Blade");
+        assert_eq!(combat_energy(&s_anger), 0);
+
+        let mut s_strike = make_wb_state("BGStrike_R");
+        let play_strike = s_strike
+            .available_actions()
+            .into_iter()
+            .find(|a| matches!(a, Action::PlayCard { card, .. } if card.id == "BGStrike_R"))
+            .unwrap();
+        s_strike.apply(&play_strike);
+        assert_eq!(combat_monster_hp(&s_strike, 0), 9, "Strike should not get +1 from Wrist Blade");
+        assert_eq!(combat_energy(&s_strike), 0);
+    }
+
+    #[test]
+    fn cost_override_with_corruption() {
+        // Derived from BGCorruptionPower.freeToPlayPatch (Skills have freeToPlay() == true),
+        // BGConfusionPower.java line 2 ("Confusion+Corruption ... skills cost 0"), and
+        // BGConfusionPower.ConfusionUseCardPatch line 186 (!c.freeToPlay()).
+        let hand = vec![
+            HandCard { card: make_card("BGDefend_R"), cost_override: None },
+            HandCard { card: make_card("BGStrike_R"), cost_override: None },
+        ];
+        let mut state = make_combat_state(
+            hand,
+            0,
+            vec![
+                Power { id: "BGCorruption".into(), amount: 1 },
+                Power { id: "__test_cost_override".into(), amount: 3 },
+            ],
+        );
+        let actions = state.available_actions();
+        let playable_ids: Vec<String> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::PlayCard { card, .. } => Some(card.id.clone()),
+                _ => None,
+            })
+            .collect();
+        // Skill is free (0 energy) despite override = 3; Attack still needs 1 or 3 energy (unaffordable at 0).
+        assert_eq!(playable_ids, vec!["BGDefend_R"]);
+
+        let play_defend = actions
+            .into_iter()
+            .find(|a| matches!(a, Action::PlayCard { card, .. } if card.id == "BGDefend_R"))
+            .unwrap();
+        state.apply(&play_defend);
+        assert_eq!(combat_energy(&state), 0);
+        assert_eq!(combat_block(&state), 1);
+    }
+
+    #[test]
+    fn cost_override_unplayable_and_autoplay() {
+        // Unplayable Status (Wound, cost -2) stays unplayable even with cost override = 1.
+        // Auto-played card (PlayLastDrawnFromHand / Havoc) spends 0 energy even with
+        // cost override = 3 (BGConfusionPower.ConfusionUseCardPatch line 186: !c.isInAutoplay).
+        let mut state = make_combat_state(
+            vec![HandCard { card: make_card("Wound"), cost_override: None }],
+            3,
+            vec![Power { id: "__test_cost_override".into(), amount: 3 }],
+        );
+        assert!(
+            !state
+                .available_actions()
+                .iter()
+                .any(|a| matches!(a, Action::PlayCard { .. })),
+            "Wound (cost -2) must remain unplayable under cost override"
+        );
+
+        // Push a Strike onto hand and execute PlayLastDrawnFromHand (Havoc auto-play).
+        if let Screen::Combat { hand, .. } = state.current_screen_mut() {
+            hand.push(HandCard { card: make_card("BGStrike_R"), cost_override: None });
+        }
+        state
+            .effect_queue
+            .push_back((Effect::PlayLastDrawnFromHand, ResolvedTarget::NoTarget));
+        state.drain_effect_queue();
+        // Auto-play targets the only living monster (Cultist) and spends 0 energy.
+        assert_eq!(combat_energy(&state), 3);
+        assert_eq!(combat_monster_hp(&state, 0), 9);
+    }
+
+    #[test]
+    fn play_limit_blocks_cards_at_zero_and_allows_end_turn() {
+        // Derived from BGTimeWarpPower.canPlayCard: returns false when amount <= 0.
+        let hand = vec![
+            HandCard { card: make_card("BGStrike_R"), cost_override: None },
+            HandCard { card: make_card("BGAnger"), cost_override: None },
+        ];
+
+        // At amount = 1, cards are playable.
+        let state_ok = make_combat_state(
+            hand.clone(),
+            3,
+            vec![Power { id: "__test_play_limit".into(), amount: 1 }],
+        );
+        assert!(
+            state_ok
+                .available_actions()
+                .iter()
+                .any(|a| matches!(a, Action::PlayCard { .. }))
+        );
+
+        // At amount = 0, no PlayCard actions are offered, EndTurn is still offered.
+        let state_zero = make_combat_state(
+            hand.clone(),
+            3,
+            vec![Power { id: "__test_play_limit".into(), amount: 0 }],
+        );
+        let actions_zero = state_zero.available_actions();
+        assert!(!actions_zero.iter().any(|a| matches!(a, Action::PlayCard { .. })));
+        assert_eq!(actions_zero, vec![Action::EndTurn]);
+
+        // At amount = -1, still no PlayCard actions, EndTurn still offered.
+        let state_neg = make_combat_state(
+            hand,
+            3,
+            vec![Power { id: "__test_play_limit".into(), amount: -1 }],
+        );
+        let actions_neg = state_neg.available_actions();
+        assert!(!actions_neg.iter().any(|a| matches!(a, Action::PlayCard { .. })));
+        assert_eq!(actions_neg, vec![Action::EndTurn]);
+    }
+}
