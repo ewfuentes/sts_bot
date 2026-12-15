@@ -44,6 +44,7 @@ Arena-based tree (`Vec<MctsNode>` with index references). Polynomial UCB bonus p
 
 ## What's Implemented
 - 66 Ironclad cards with rarities (Basic/Common/Uncommon/Rare)
+- 22 colorless cards (`BGColorless`), in the shop's 3 colorless slots and Neow's colorless rewards
 - 21 Act 1 monsters (all encounters including bosses)
 - 21 potions (all Act 1)
 - 12 Act 1 events (5 easy, 4 medium, 3 die-roll with die-modifier relic & Red Mask support)
@@ -57,7 +58,6 @@ Arena-based tree (`Vec<MctsNode>` with index references). Polynomial UCB bonus p
 - `GameState::new_ironclad_game(seed)` for fresh games
 
 ## What's Missing
-- Colorless cards (`BGColorless` — shop's 3 colorless slots and the 6 colorless-unlock Neow cards are omitted until colorless cards are implemented)
 - Neow post-blessing Quick Start options (`BGNeowEvent` / `BGNeowQuickStart`, skip to Act 2/3/4 — omitted since only Act 1 exists)
 - A3+ events
 - Other characters (Silent, Defect, Watcher)

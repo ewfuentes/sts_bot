@@ -87,6 +87,71 @@ fn pick(state: &mut GameState, prefix: &str) {
     state.apply(&matching[0]);
 }
 
+/// The potion discards and uses on offer.
+fn discards(state: &GameState) -> Vec<Action> {
+    state.available_actions().into_iter()
+        .filter(|a| matches!(a, Action::DiscardPotion { .. } | Action::UsePotion { .. }))
+        .collect()
+}
+
+/// `potions/AbstractBGPotion.java:21-33`: potions are locked in the N'loth and Joust rooms and
+/// nowhere else, until the player enters the next room.
+#[test]
+fn potions_are_locked_only_at_nloth_and_the_joust() {
+    for id in event_db::act2_event_ids() {
+        let mut state = at_event(id, |s| s.potions = vec![potion(FIRE), None]);
+        let locked = ["BGNloth", "BGTheJoust"].contains(&id);
+        assert_eq!(discards(&state).is_empty(), locked, "{id}");
+        if locked {
+            pick(&mut state, "Leave");
+            assert_on_map(&state);
+            assert!(discards(&state).is_empty(), "still in the room");
+            let travel = state.available_actions().into_iter()
+                .find(|a| matches!(a, Action::TravelTo { .. }))
+                .unwrap();
+            state.apply(&travel);
+            assert!(!discards(&state).is_empty(), "in the next room");
+        }
+    }
+}
+
+/// A Gambler's Brew that is gone when its button is pressed changes nothing: the Wheel's roll
+/// stands (`BGGremlinWheelGame.java:293-320`), and Lab, Accursed Blacksmith and the Joust are
+/// lost (`slot>-1 && buttonPressed==1` in their `buttonEffect`).
+#[test]
+fn gamblers_brew_gone_when_picked() {
+    let brew_choices = |id: &str, option: &str| {
+        (0..200).find_map(|node_seed| {
+            let mut state = before_event(id, node_seed);
+            state.potions = vec![potion(BREW), None];
+            state.misc_rng = Rng::from_seed(node_seed);
+            enter(&mut state);
+            pick(&mut state, option);
+            let offered = state.available_actions().iter().any(|a| {
+                matches!(a, Action::PickChoice { label, .. } if label.starts_with("Use Gambler's Brew"))
+            });
+            offered.then_some(state)
+        }).unwrap_or_else(|| panic!("{id}: no roll offered the Brew"))
+    };
+    let summary = |s: &GameState| {
+        (s.hp, s.max_hp, s.gold, s.deck.clone(), s.relics.clone(), s.screen.clone().into_iter().map(|s| format!("{s:?}")).collect::<Vec<_>>())
+    };
+    for (id, option, keep) in [
+        ("BGTheJoust", "Bet 2 Gold", "Accept loss"),
+        ("BGLab", "", "Accept loss"),
+        ("BGAccursed Blacksmith", "Rummage", "Accept loss"),
+        ("BGWheel of Change", "Spin", "Keep roll"),
+    ] {
+        let mut without = brew_choices(id, option);
+        assert_eq!(without.potions[0], potion(BREW), "{id}: only spent when picked");
+        without.potions = vec![None, None];
+        let mut kept = without.clone();
+        pick(&mut without, "Use Gambler's Brew");
+        pick(&mut kept, keep);
+        assert_eq!(summary(&without), summary(&kept), "{id}");
+    }
+}
+
 /// Pick a card of the open grid with this purpose.
 fn pick_grid(state: &mut GameState, purpose: &str, card_id: &str) {
     match state.current_screen() {
@@ -131,7 +196,9 @@ fn rewards(state: &GameState) -> &[Reward] {
 }
 
 fn round_trip(state: &GameState) -> GameState {
-    let restored = GameState::from_json(&state.to_json_with_stack().unwrap()).unwrap();
+    let mut restored = GameState::from_json(&state.to_json_with_stack().unwrap()).unwrap();
+    // The nodes' events aren't serialized, and some of them lock the potions.
+    restored.map = state.map.clone();
     assert_eq!(restored.available_actions(), state.available_actions());
     assert_eq!(restored.effect_queue, state.effect_queue);
     assert_eq!(restored.waiting_effects, state.waiting_effects);
@@ -596,18 +663,13 @@ fn nloth_potion_and_leave() {
     assert!(is_rare(&state.deck.last().unwrap().id));
     assert_on_map(&state);
 
-    // The buttons go by position among the potions held when clicked (lines 128-137).
-    let mut shifted = start.clone();
-    pick(&mut shifted, "Give a Potion");
-    shifted.apply(&Action::DiscardPotion { slot: 0 });
-    let mut first = shifted.clone();
-    pick(&mut first, &format!("Give potion: {BLOCK}"));
-    assert_eq!(first.potions, [None, None, None]);
-    assert_eq!(first.deck.len(), start.deck.len() + 1);
-    pick(&mut shifted, &format!("Give potion: {FIRE}"));
-    assert_eq!(shifted.potions, [None, None, potion(FIRE)]);
-    assert_eq!(shifted.deck.len(), start.deck.len(), "p == null: no card (line 138)");
-    assert_on_map(&shifted);
+    // Potions can't be discarded here, not even once the event is over
+    // (potions/AbstractBGPotion.java:21-33 checks the room's event).
+    let mut choosing = start.clone();
+    pick(&mut choosing, "Give a Potion");
+    for s in [&start, &choosing, &state] {
+        assert!(discards(s).is_empty());
+    }
 
     let mut leave = at_event("BGNloth", |_| {});
     assert_eq!(choices(&leave), ["Leave"]);
@@ -753,13 +815,8 @@ fn joust_bet_a_relic() {
 fn joust_bet_a_potion() {
     let mut state = joust(&[6], |s| s.potions = vec![potion(BLOCK), potion(FIRE)]);
     pick(&mut state, "Bet a Potion");
-    // Discarding a potion while choosing doesn't start the joust; the second button then
-    // points at nothing, and the joust goes ahead anyway (line 260's TODO).
-    let mut discarded = state.clone();
-    discarded.apply(&Action::DiscardPotion { slot: 0 });
-    assert_eq!((discarded.gold, choices(&discarded).len()), (10, 2));
-    pick(&mut discarded, &format!("Give potion: {FIRE}"));
-    assert_eq!((discarded.gold, &discarded.potions[..]), (16, &[None, potion(FIRE)][..]));
+    // Potions can't be discarded here (potions/AbstractBGPotion.java:21-33).
+    assert!(discards(&state).is_empty());
 
     pick(&mut state, &format!("Give potion: {BLOCK}"));
     assert_eq!((state.gold, &state.potions[..]), (16, &[None, potion(FIRE)][..]));
@@ -1044,7 +1101,6 @@ fn every_paused_event_survives_json() {
             // Pools and RNGs aren't serialized.
             b.reward_pools = a.reward_pools.clone();
             b.misc_rng = a.misc_rng.clone();
-            b.map = a.map.clone();
             a.apply(&action);
             b.apply(&action);
             if a.active_combat().is_none() {

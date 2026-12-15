@@ -296,7 +296,7 @@ fn mod_shop_layout_and_prices_match_merchant_and_shop_screen_patches() {
     assert_eq!(potion_db::price_of("BoardGame:BGGhostInAJar"), 4);
 
     // Travel into generated shops across many seeds and verify:
-    // - 3 colored cards (colorless slots omitted while BGColorless unimplemented)
+    // - 3 colored cards, then 3 colorless ones, the last in its own row (BGMerchant.java:50-68)
     // - Cards priced strictly by rarity: Common/Basic=2, Uncommon=3, Rare=6
     // - First relic discounted by 1 (BGShopScreen.ShopScreenInitRelicsPatch)
     // - Vanilla 0.95-1.05 jitter lets Incense Burner (base 11) vary across 10..=12
@@ -332,8 +332,10 @@ fn mod_shop_layout_and_prices_match_merchant_and_shop_screen_patches() {
         let Screen::Shop { cards, relics, potions, purge_cost } = s.current_screen() else {
             panic!("expected Shop");
         };
-        assert_eq!(cards.len(), 3, "BGMerchant offers 3 colored cards (3 colorless slots omitted)");
-        for sc in cards {
+        assert_eq!(cards.len(), 6, "BGMerchant offers 3 colored and 3 colorless cards");
+        for (i, sc) in cards.iter().enumerate() {
+            assert_eq!(card_db::lookup(&sc.card.id).unwrap().colorless, i >= 3, "{} in slot {i}", sc.card.id);
+            assert_eq!(sc.second_row, i == 5);
             let expected = match card_db::lookup(&sc.card.id).unwrap().rarity {
                 card_db::CardRarity::Basic | card_db::CardRarity::Common => 2,
                 card_db::CardRarity::Uncommon => 3,
@@ -366,6 +368,7 @@ fn mod_shop_layout_and_prices_match_merchant_and_shop_screen_patches() {
         "BGAnger".into(),
         "BGBattle Trance".into(),
     ]);
+    basic_shop.reward_pools.as_mut().unwrap().colorless_deck = Pool::ordered(vec![]);
     let bmap = ActMap::new(vec![MapNode {
         x: 0,
         y: 0,

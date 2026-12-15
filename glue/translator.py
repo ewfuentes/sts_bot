@@ -196,6 +196,19 @@ def _translate_card(card):
     }
 
 
+def _translate_player_power(power):
+    """A power as the simulator names it. CommunicationMod adds a "damage" field for the
+    powers that have one."""
+    pid, amount = power["id"], power.get("amount", 0)
+    if pid.startswith("BGTheBomb"):
+        # BGTheBombPower numbers its IDs; the simulator tells bombs apart by their damage.
+        pid = "BGTheBomb+" if power.get("damage") == 12 else "BGTheBomb"
+    elif pid == "BGPanachePower":
+        # Its amount is always 0 in the mod; the simulator keeps the damage there.
+        amount = power.get("damage", amount)
+    return {"id": pid, "amount": amount}
+
+
 def _clickable_relic_usable(relic, game):
     """Mirror the simulator's clickable-relic usability / no-op gates on live CommunicationMod JSON."""
     rid = relic.get("id", "")
@@ -858,7 +871,7 @@ def _translate_combat(game):
         "player_block": player.get("block", 0),
         "player_energy": player.get("energy", 0),
         "player_powers": [
-            {"id": p["id"], "amount": p.get("amount", 0)}
+            _translate_player_power(p)
             for p in player.get("powers", [])
         ],
         "player_orbs": [

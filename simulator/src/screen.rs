@@ -181,6 +181,9 @@ pub enum Screen {
         /// Per-relic combat state (parallel to `GameState.relics`).
         #[serde(default)]
         relic_states: Vec<CombatRelicState>,
+        /// IDs of the clickable powers already used this turn (`AbstractBGPower.onCooldown`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        used_powers: Vec<String>,
         /// Set for a fight inside an event room.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         event_rewards: Option<EventCombatRewards>,
@@ -387,6 +390,7 @@ impl Screen {
             die_locked: true,
             took_damage_this_turn: false,
             relic_states: vec![],
+            used_powers: vec![],
             event_rewards: None,
             rng: crate::rng::Rng::from_seed(seed),
         }
@@ -457,6 +461,10 @@ pub struct ShopCard {
     #[serde(flatten)]
     pub card: Card,
     pub price: Option<u16>,
+    /// The third colorless card, which the mod keeps in its own list
+    /// (`shopScreen.colorlessCards`); the other five are all in `coloredCards`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub second_row: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

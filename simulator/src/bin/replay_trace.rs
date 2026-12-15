@@ -118,6 +118,7 @@ fn strip_spare_encounters(s: &str) -> String {
 fn normalize_trace_text(raw: &str) -> String {
     let s = strip_spare_encounters(raw)
         .replace(", event_rewards: None", "")
+        .replace(", used_powers: []", "")
         .replace("DeadPendingSummon", "HalfDead")
         .replace(", lethal_response_used: false", "")
         .replace(", cannot_lose: false", "")
@@ -461,6 +462,8 @@ enum Job {
     FullAct2 { seed: u64, hp: Option<u16> },
     Encounter { enc_id: &'static str, seed: u64 },
     RandomDeck { enc_id: &'static str, seed: u64 },
+    /// `RandomDeck` with colorless cards mixed into the deck.
+    ColorlessDeck { enc_id: &'static str, seed: u64 },
 }
 
 fn act1_encounters() -> Vec<&'static str> {
@@ -515,7 +518,13 @@ fn main() {
     let step_limit: u32 = positional.get(1).and_then(|s| s.parse().ok()).unwrap_or(2000);
 
     let encounters = act1_encounters();
-    let all_cards = card_db::all_card_ids();
+    // The "random_deck" groups keep to the class cards, so their hashes stay comparable with
+    // those from before the colorless cards. "colorless_deck" decks mix in colorless cards,
+    // about half of each deck.
+    let colorless_cards = card_db::colorless_card_ids();
+    let class_cards: Vec<&str> =
+        card_db::all_card_ids().into_iter().filter(|id| !colorless_cards.contains(id)).collect();
+    let mixed_cards = [&class_cards[..], &colorless_cards.repeat(class_cards.len() / colorless_cards.len())].concat();
     let all_relics = relic_db::implemented_relic_ids();
     let all_potions = potion_db::all_potion_ids();
 
@@ -559,6 +568,11 @@ fn main() {
     for hp in [None, Some(500)] {
         for seed in 0..games_per_kind {
             jobs.push(Job::FullAct2 { seed, hp });
+        }
+    }
+    for &enc_id in encounters.iter().chain(&act2_encounters).chain(&act2_elites_and_bosses) {
+        for seed in 0..games_per_kind {
+            jobs.push(Job::ColorlessDeck { enc_id, seed });
         }
     }
 
@@ -605,11 +619,21 @@ fn main() {
                 let state = make_random_deck_encounter(
                     seed,
                     enc_id,
-                    &all_cards,
+                    &class_cards,
                     &all_relics,
                     &all_potions,
                 );
                 run_trace(format!("random_deck:{}", enc_id), seed, state, step_limit)
+            }
+            Job::ColorlessDeck { enc_id, seed } => {
+                let state = make_random_deck_encounter(
+                    seed,
+                    enc_id,
+                    &mixed_cards,
+                    &all_relics,
+                    &all_potions,
+                );
+                run_trace(format!("colorless_deck:{}", enc_id), seed, state, step_limit)
             }
         })
         .collect();

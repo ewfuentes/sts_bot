@@ -24,6 +24,13 @@ pub enum DamageSource {
     /// through calculate_damage which adds 1x Strength, so multiplier should be
     /// the desired total minus 1 (e.g. 2 for Heavy Blade's 3x scaling).
     StrengthMultiplier { base: i16, multiplier: i16 },
+    /// `bonus` + the number of cards in hand, not counting the card itself
+    /// (`BGMindBlast.applyPowers`). A played card has left the hand by the time this is read.
+    HandSize { bonus: i16 },
+    /// `base`, plus `bonus` on the first turn of combat (`BGDramaticEntrance`).
+    FirstTurn { base: i16, bonus: i16 },
+    /// `base`, plus `bonus` while the player has at least `min_gold` (`BGHandOfGreed`).
+    MinGold { base: i16, bonus: i16, min_gold: u16 },
 }
 
 /// How a queued card (`GameActionManager.cardQueue`) was scheduled.
@@ -31,6 +38,10 @@ pub enum DamageSource {
 pub enum QueuedCardMode {
     /// Auto-played card from Havoc (`force_exhaust = true`) or Distilled Chaos (`force_exhaust = false`).
     AutoPlay { force_exhaust: bool },
+    /// Auto-played card that stays in hand until it is played (`BGPlayDrawnCardAction(false)`,
+    /// used by `BGMayhemPower`): the mod only removes it in `AbstractPlayer.useCard`, so cards
+    /// played before it still see it in the hand.
+    AutoPlayFromHand,
     /// Second (original) copy replayed after a `BGDoubleAttackPower` / `BGBurstPower` copy
     /// (`AbstractBGCard.FollowUpCardChainPatch` -> `NewQueueCardAction(..., true, true)`).
     FollowUp {
@@ -75,6 +86,9 @@ pub enum Effect {
     DamageBasedOn(DamageSource),
     /// Same as `DamageBasedOn` with an added relic attack bonus (Strike Dummy / Wrist Blade).
     DamageBasedOnWithBonus { source: DamageSource, bonus: i16 },
+    /// Attack damage to every enemy derived from game state, plus `bonus` (0 in card data;
+    /// Strike Dummy / Wrist Blade otherwise). The base is read once, before the first enemy is hit.
+    DamageAllBasedOn { source: DamageSource, bonus: i16 },
     /// If the target monster is dead, gain Strength (capped).
     StrengthIfTargetDead(i16),
     Block(i16),
@@ -93,7 +107,47 @@ pub enum Effect {
         #[serde(deserialize_with = "static_data::str")]
         power_id: StaticStr,
     },
+    /// Reduce by 1 the player's first instance of `power_id` whose amount is `amount`, and remove
+    /// it at 0 (`ReducePowerAction` on one `BGTheBombPower`). For powers that keep several
+    /// instances (`StackingRule::Separate`). In a trigger, `amount: 0` becomes the power's amount.
+    ReducePowerInstance {
+        #[serde(deserialize_with = "static_data::str")]
+        power_id: StaticStr,
+        amount: i32,
+    },
+    /// Use a clickable power (`AbstractBGPower.onRightClick`): it can't be used again this turn,
+    /// and its effects are queued once per stack behind the actions already waiting.
+    ActivatePower(String),
+    /// Use every unused clickable power that activates itself at the end of the turn
+    /// (`AbstractBGPower.EndTurnPatch`), before any other end-of-turn step.
+    AutoActivatePowers,
     Draw(u8),
+    /// Draw 1 card; if one was drawn, play it for free
+    /// (`DrawCardAction(1, BGPlayDrawnCardAction(false))`).
+    DrawThenPlay,
+    /// Play the card at the end of the hand for free, leaving it in hand until then.
+    /// Queued by `DrawThenPlay` once it knows that a card will be drawn.
+    PlayLastDrawnKeepingInHand,
+    /// Queue `effects` in front if no card in hand has this type (`ConditionalDrawAction`).
+    IfNoneInHand {
+        card_type: crate::card_db::CardType,
+        #[serde(deserialize_with = "static_data::slice")]
+        effects: &'static [Effect],
+    },
+    /// Effects a card only queues if the hand isn't empty while it is being used
+    /// (`BGThinkingAhead.use`). The card itself counts, unless a power repeats it: its copies
+    /// are played from outside the hand. `play_card_effects` replaces this when the card is played.
+    IfHandNotEmptyInUse(
+        #[serde(deserialize_with = "static_data::slice")] &'static [Effect],
+    ),
+    /// If a potion with this ID is held, destroy it and queue `then`, else queue `otherwise`.
+    /// Only created at runtime (the Gambler's Brew choice of an event's die roll).
+    SpendPotion {
+        #[serde(deserialize_with = "static_data::str")]
+        potion_id: StaticStr,
+        then: Vec<Effect>,
+        otherwise: Vec<Effect>,
+    },
     GainEnergy(u8),
     /// Spend energy when playing a card (routes card-play energy deduction through Effects).
     SpendEnergy(u8),
@@ -292,6 +346,21 @@ pub enum Effect {
         pile: Pile,
         count: u8,
     },
+    /// Put a card at the bottom of a pile (`CardGroup.addToBottom`).
+    PutCardAtBottom {
+        #[serde(deserialize_with = "static_data::str")]
+        card_id: StaticStr,
+        upgraded: bool,
+        pile: Pile,
+    },
+    /// Exhaust the lowest copy of this card in `pile`, if it is still there
+    /// (`ExhaustSpecificCardAction`).
+    ExhaustFromPile {
+        #[serde(deserialize_with = "static_data::str")]
+        card_id: StaticStr,
+        upgraded: bool,
+        pile: Pile,
+    },
     /// Player chooses card(s) from hand and applies an action to each.
     SelectFromHand { min: u8, max: u8, action: HandSelectAction },
     /// Player chooses a card from the discard pile to put on top of draw pile.
@@ -306,6 +375,9 @@ pub enum Effect {
     PlayTopOfDraw,
     /// Deal damage to each attacking monster, once per hit in their intent.
     FlameBarrier(i16),
+    /// Gain this much Block for each monster that intends to attack, each as its own
+    /// Block gain (`BGDarkShacklesAction`).
+    BlockPerAttacker(i16),
     /// Double the player's current block.
     DoubleBlock,
     /// Gain temporary strength (capped at MAX_STRENGTH). Applies both Strength

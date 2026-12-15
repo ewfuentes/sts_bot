@@ -643,9 +643,9 @@ fn molten_and_toxic_eggs_spend_on_act1_elite_exempt_act2_elite_and_only_reset_sh
     skl1.upgraded = true;
     state.push_screen(Screen::Shop {
         cards: vec![
-            ShopCard { card: atk1.clone(), price: Some(2) },
-            ShopCard { card: atk2.clone(), price: Some(2) },
-            ShopCard { card: skl1.clone(), price: Some(2) },
+            ShopCard { card: atk1.clone(), price: Some(2), second_row: false },
+            ShopCard { card: atk2.clone(), price: Some(2), second_row: false },
+            ShopCard { card: skl1.clone(), price: Some(2), second_row: false },
         ],
         relics: vec![],
         potions: vec![],

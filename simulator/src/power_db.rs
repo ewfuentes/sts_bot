@@ -47,6 +47,25 @@ pub enum Trigger {
     /// Fires after a played card's effects resolve (`AbstractPower.onAfterUseCard` in
     /// `UseCardAction.update`). Player and monster powers.
     PlayerAfterPlay,
+    /// Player used a card of any type that is not purged on use (`AbstractPower.onUseCard` with
+    /// a `!card.purgeOnUse` check, as in `BGFreeCardPower`). Fires for auto-played cards, and
+    /// once per repeated card (the purged first copy doesn't count; nor does Anger, which
+    /// purges itself). Player powers only.
+    PlayerOnUseUnpurged,
+    /// The player applied `power_id` to a monster (`AbstractPower.onApplyPower` with the player
+    /// as source), from a card, potion or relic. Collected before the power is applied, so the
+    /// event value is the amount applied, not the stack's growth. Player powers only;
+    /// `TargetEnemy` in its effects is the monster.
+    PlayerAppliedPower { power_id: &'static str },
+}
+
+/// Condition on a triggered effect, checked when the trigger fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerCondition {
+    /// The player's hand is empty.
+    HandEmpty,
+    /// The power's amount is exactly this.
+    AmountIs(i32),
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +94,11 @@ pub enum PowerModifier {
     /// Caps NORMAL attack damage received above 1 to 1 after Strength, Weak, and Vulnerable
     /// and before Block (`BGFlightPower.atDamageFinalReceive`). Thorns and HP loss unaffected.
     CapAttackDamageAtOne,
+    /// Every card is free to play (`BGFreeCardPower`'s `freeToPlay` patch).
+    AllCardsFree,
+    /// The player's starter Strikes and Defends get this power's amount as extra base damage or
+    /// Block (`BGApotheosisPower`).
+    StarterCardBonus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,25 +111,45 @@ pub enum StackingRule {
     Replace,
     /// Keep existing power unchanged (no-op if already present).
     KeepExisting,
+    /// Every application is its own instance (powers the mod gives a fresh ID each time).
+    Separate,
+}
+
+/// A power the player can right-click (`AbstractBGPower.clickable`), once per turn.
+#[derive(Debug, Clone, Copy)]
+pub struct ClickAbility {
+    /// Effects queued once per stack.
+    pub effects: &'static [Effect],
+    /// Uses itself when the player ends the turn, if not used yet (`autoActivate`).
+    pub auto_activate: bool,
 }
 
 pub struct PowerInfo {
     pub id: &'static str,
     pub triggers: &'static [TriggeredEffect],
+    /// Like `triggers`, but only if the condition holds when the trigger fires. Collected
+    /// after this power's `triggers`.
+    pub conditional_triggers: &'static [(TriggerCondition, TriggeredEffect)],
     pub modifiers: &'static [PowerModifier],
     pub stacking: StackingRule,
     /// If true, the power is not removed when its amount is 0 or below.
     /// Explicit removal with `i16::MIN` still removes it.
     pub keep_non_positive: bool,
+    /// If true, the power starts at 0 when the player already took damage this turn.
+    pub zero_if_damaged_this_turn: bool,
+    pub click: Option<ClickAbility>,
 }
 
 impl PowerInfo {
     const DEFAULT: Self = Self {
         id: "",
         triggers: &[],
+        conditional_triggers: &[],
         modifiers: &[],
         stacking: StackingRule::Add,
         keep_non_positive: false,
+        zero_if_damaged_this_turn: false,
+        click: None,
     };
 }
 
@@ -120,8 +164,48 @@ const NEGATED_AMOUNT: i16 = i16::MIN + 1;
 /// damage dealt, for `BGShiftingPower` granting Block equal to damage taken).
 pub const EVENT_VALUE: i16 = i16::MIN + 2;
 
+/// In a triggered effect, an amount replaced by the power's amount times the event value
+/// (`BGSadisticPower`).
+const AMOUNT_TIMES_EVENT: i16 = i16::MIN + 3;
+
 /// Same as `EVENT_VALUE` for `u16`-parameterized effects (`MonsterBlock`).
 pub const EVENT_VALUE_U16: u16 = u16::MAX;
+
+/// `BGTheBombPower.atEndOfTurnPreEndTurnCards`: count down; on the last turn also damage every
+/// enemy, and exhaust a copy of the card, which goes into the discard pile at once.
+macro_rules! bomb_power {
+    ($id:literal, damage: $damage:literal, upgraded: $upgraded:literal) => {
+        PowerInfo {
+            id: $id,
+            triggers: &[TriggeredEffect {
+                trigger: Trigger::PlayerEndOfTurnPreCards,
+                effects: &[Effect::ReducePowerInstance { power_id: $id, amount: 0 }],
+                front_effects: &[],
+            }],
+            conditional_triggers: &[(
+                TriggerCondition::AmountIs(1),
+                TriggeredEffect {
+                    trigger: Trigger::PlayerEndOfTurnPreCards,
+                    effects: &[
+                        Effect::DamageFixedAll($damage),
+                        Effect::ExhaustFromPile {
+                            card_id: "BGThe Bomb",
+                            upgraded: $upgraded,
+                            pile: crate::effects::Pile::Discard,
+                        },
+                    ],
+                    front_effects: &[Effect::PutCardAtBottom {
+                        card_id: "BGThe Bomb",
+                        upgraded: $upgraded,
+                        pile: crate::effects::Pile::Discard,
+                    }],
+                },
+            )],
+            stacking: StackingRule::Separate,
+            ..PowerInfo::DEFAULT
+        }
+    };
+}
 
 static POWERS: &[PowerInfo] = &[
     PowerInfo {
@@ -283,6 +367,9 @@ static POWERS: &[PowerInfo] = &[
         modifiers: &[],
         stacking: StackingRule::KeepExisting,
         keep_non_positive: true,
+        // BGInvinciblePlayerPower's constructor: amount 0 instead of 1.
+        zero_if_damaged_this_turn: true,
+        ..PowerInfo::DEFAULT
     },
     PowerInfo {
         id: "BGTriggerAnyDieAbilityPower",
@@ -429,7 +516,7 @@ static POWERS: &[PowerInfo] = &[
         triggers: &[],
         modifiers: &[],
         stacking: StackingRule::AddCapped(MAX_STRENGTH),
-        keep_non_positive: false,
+        ..PowerInfo::DEFAULT
     },
     // Act 2 hallway powers
     PowerInfo {
@@ -476,6 +563,95 @@ static POWERS: &[PowerInfo] = &[
         modifiers: &[PowerModifier::CostOverrideFromAmount],
         stacking: StackingRule::Replace,
         keep_non_positive: true,
+        ..PowerInfo::DEFAULT
+    },
+    // Powers of the colorless cards
+    PowerInfo {
+        // BGApotheosisPower: a second copy stacks 0 (cards/BGColorless/BGApotheosis.use).
+        id: "BGApotheosisPower",
+        modifiers: &[PowerModifier::StarterCardBonus],
+        stacking: StackingRule::KeepExisting,
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        // BGFreeCardPower (Madness): the next card is free. `onUseCard` removes it with
+        // addToTop, so before the card's own effects.
+        id: "BGFreeCardPower",
+        triggers: &[
+            TriggeredEffect {
+                trigger: Trigger::PlayerOnUseUnpurged,
+                effects: &[],
+                front_effects: &[Effect::ApplyPower {
+                    target: crate::effects::EffectTarget::_Self,
+                    power_id: "BGFreeCardPower",
+                    amount: i16::MIN,
+                }],
+            },
+            TriggeredEffect {
+                trigger: Trigger::PlayerEndOfTurn,
+                effects: &[Effect::ApplyPower {
+                    target: crate::effects::EffectTarget::_Self,
+                    power_id: "BGFreeCardPower",
+                    amount: i16::MIN,
+                }],
+                front_effects: &[],
+            },
+        ],
+        modifiers: &[PowerModifier::AllCardsFree],
+        stacking: StackingRule::AddCapped(1),
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        // BGSadisticPower.onApplyPower. (It also skips targets with Artifact, which no
+        // implemented monster has.)
+        id: "BGSadisticPower",
+        triggers: &[
+            TriggeredEffect {
+                trigger: Trigger::PlayerAppliedPower { power_id: "BGWeakened" },
+                effects: &[Effect::DamageFixed(AMOUNT_TIMES_EVENT)],
+                front_effects: &[],
+            },
+            TriggeredEffect {
+                trigger: Trigger::PlayerAppliedPower { power_id: "BGVulnerable" },
+                effects: &[Effect::DamageFixed(AMOUNT_TIMES_EVENT)],
+                front_effects: &[],
+            },
+            TriggeredEffect {
+                trigger: Trigger::PlayerAppliedPower { power_id: "BGPoison" },
+                effects: &[Effect::DamageFixed(AMOUNT_TIMES_EVENT)],
+                front_effects: &[],
+            },
+        ],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        // BGPanachePower. The amount here is its damage; the mod keeps that in a separate field
+        // and shows an amount of 0.
+        id: "BGPanachePower",
+        conditional_triggers: &[(
+            TriggerCondition::HandEmpty,
+            TriggeredEffect {
+                trigger: Trigger::PlayerEndOfTurnPreCards,
+                effects: &[Effect::DamageFixedAll(0)],
+                front_effects: &[],
+            },
+        )],
+        ..PowerInfo::DEFAULT
+    },
+    // BGTheBombPower: the mod numbers the IDs ("BGTheBomb0", "BGTheBomb1", ...), so bombs never
+    // stack. The amount is the turns left. The damage and the card it returns depend only on
+    // whether the card was upgraded, so each has its own ID.
+    //
+    // Batch 8 (BGCuriosityPower, Awakened One): the turn it goes off also queues -1
+    // "BGUncappedStrengthPower" on each monster with BGCuriosityPower, after the exhaust, and
+    // lowers BGTheDieRelic.powersPlayedThisCombat by 1 (BGTheBombPower.java:58-69). Neither
+    // exists here yet.
+    bomb_power!("BGTheBomb", damage: 10, upgraded: false),
+    bomb_power!("BGTheBomb+", damage: 12, upgraded: true),
+    PowerInfo {
+        id: "BGMayhemPower",
+        click: Some(ClickAbility { effects: &[Effect::DrawThenPlay], auto_activate: true }),
+        ..PowerInfo::DEFAULT
     },
 ];
 
@@ -724,6 +900,11 @@ pub fn stacking_rule(id: &str) -> (StackingRule, bool) {
         .unwrap_or((StackingRule::Add, false))
 }
 
+/// How `id` is used by clicking it, if it can be.
+pub fn click_ability(id: &str) -> Option<ClickAbility> {
+    lookup(id).and_then(|info| info.click)
+}
+
 /// Check whether any active power has the given modifier.
 pub fn has_modifier(modifier: PowerModifier, powers: &[crate::types::Power]) -> bool {
     powers.iter().any(|power| {
@@ -761,6 +942,23 @@ pub fn cost_override(powers: &[crate::types::Power]) -> Option<i8> {
     })
 }
 
+/// Whether a power makes cards of this type free (`AbstractCard.freeToPlay` with the patches of
+/// `BGCorruptionPower` and `BGFreeCardPower`).
+pub fn is_free_to_play(card_type: crate::card_db::CardType, powers: &[crate::types::Power]) -> bool {
+    has_modifier(PowerModifier::AllCardsFree, powers)
+        || (card_type == crate::card_db::CardType::Skill
+            && has_modifier(PowerModifier::SkillsCostZero, powers))
+}
+
+/// Extra base damage or Block of the player's starter Strikes and Defends.
+pub fn starter_card_bonus(powers: &[crate::types::Power]) -> i16 {
+    powers
+        .iter()
+        .filter(|p| lookup(&p.id).is_some_and(|i| i.modifiers.contains(&PowerModifier::StarterCardBonus)))
+        .map(|p| p.amount as i16)
+        .sum()
+}
+
 /// Check whether card play is currently allowed by all `PlayLimitFromAmount` powers
 /// (`BGTimeWarpPower.canPlayCard`: returns false when `amount <= 0`).
 pub fn can_play_cards(powers: &[crate::types::Power]) -> bool {
@@ -783,6 +981,7 @@ pub fn can_play_cards(powers: &[crate::types::Power]) -> bool {
 ///   (`BGConfusionPower.hasEnoughEnergyPatch`); otherwise continues to `energy >= base_cost`.
 ///   (`BGConfusionPower.canPlay` does not override `AbstractPower.canPlayCard`, so an active
 ///   cost override never rejects a card that `energy >= base_cost` would allow.)
+/// - `AllCardsFree` (`BGFreeCardPower.freeToPlayPatch`) makes every card free.
 pub fn can_afford(
     base_cost: i8,
     card_type: crate::card_db::CardType,
@@ -792,9 +991,7 @@ pub fn can_afford(
     if base_cost < -1 {
         return false;
     }
-    if card_type == crate::card_db::CardType::Skill
-        && has_modifier(PowerModifier::SkillsCostZero, powers)
-    {
+    if is_free_to_play(card_type, powers) {
         return true;
     }
     if base_cost == -1 {
@@ -834,9 +1031,8 @@ pub fn get_modified_cost(
     // Corruption (`SkillsCostZero` -> `BGCorruptionPower.freeToPlayPatch`) makes Skills
     // `freeToPlay() == true`, which skips energy spend in
     // `BGConfusionPower.ConfusionUseCardPatch` (line 186: `!c.freeToPlay()`).
-    if card_type == crate::card_db::CardType::Skill
-        && has_modifier(PowerModifier::SkillsCostZero, powers)
-    {
+    // Madness (`AllCardsFree`) does the same for every card.
+    if is_free_to_play(card_type, powers) {
         return 0;
     }
 
@@ -864,17 +1060,28 @@ pub fn collect_all_triggered_effects(
     monsters: &[crate::types::Monster],
     turn_order: &[usize],
 ) -> TriggeredEffects {
+    collect_all_triggered_effects_with_hand(trigger, player_powers, monsters, turn_order, None)
+}
+
+/// `collect_all_triggered_effects` for a trigger with `TriggerCondition::HandEmpty` effects.
+pub fn collect_all_triggered_effects_with_hand(
+    trigger: Trigger,
+    player_powers: &[crate::types::Power],
+    monsters: &[crate::types::Monster],
+    turn_order: &[usize],
+    hand_empty: Option<bool>,
+) -> TriggeredEffects {
     use crate::effects::ResolvedTarget;
     let mut result = TriggeredEffects { back: Vec::new(), front: Vec::new() };
 
     // Player powers
-    collect_from_powers(trigger, player_powers, ResolvedTarget::Player, 0, &mut result);
+    collect_from_powers(trigger, player_powers, ResolvedTarget::Player, 0, hand_empty, &mut result);
 
     // Monster powers in turn order
     for i in crate::screen::monster_turn_order(monsters, turn_order) {
         let monster = &monsters[i];
         if monster.state == crate::types::MonsterState::Alive {
-            collect_from_powers(trigger, &monster.powers, ResolvedTarget::Monster(i as u8), 0, &mut result);
+            collect_from_powers(trigger, &monster.powers, ResolvedTarget::Monster(i as u8), 0, hand_empty, &mut result);
         }
     }
 
@@ -902,7 +1109,7 @@ pub fn collect_triggered_effects_with_value(
     event_value: i32,
 ) -> TriggeredEffects {
     let mut result = TriggeredEffects { back: Vec::new(), front: Vec::new() };
-    collect_from_powers(trigger, powers, owner, event_value, &mut result);
+    collect_from_powers(trigger, powers, owner, event_value, None, &mut result);
     result
 }
 
@@ -911,11 +1118,21 @@ fn collect_from_powers(
     powers: &[crate::types::Power],
     owner: crate::effects::ResolvedTarget,
     event_value: i32,
+    hand_empty: Option<bool>,
     result: &mut TriggeredEffects,
 ) {
     for power in powers {
         if let Some(info) = lookup(&power.id) {
-            for te in info.triggers {
+            let conditional = info.conditional_triggers.iter().filter(|(condition, te)| {
+                te.trigger == trigger
+                    && match condition {
+                        TriggerCondition::HandEmpty => {
+                            hand_empty.expect("HandEmpty on a trigger collected without the hand")
+                        }
+                        TriggerCondition::AmountIs(amount) => power.amount == *amount,
+                    }
+            });
+            for te in info.triggers.iter().chain(conditional.map(|(_, te)| te)) {
                 if te.trigger == trigger {
                     for effect in te.effects {
                         result.back.push((substitute_amount(effect, power, event_value), owner));
@@ -939,6 +1156,10 @@ fn substitute_amount(effect: &Effect, power: &crate::types::Power, event_value: 
         Effect::MonsterBlock(EVENT_VALUE_U16) => Effect::MonsterBlock(event_value.max(0) as u16),
         Effect::Draw(0) => Effect::Draw(amt as u8),
         Effect::DamageFixed(EVENT_VALUE) => Effect::DamageFixed(event_value as i16),
+        Effect::DamageFixed(AMOUNT_TIMES_EVENT) => Effect::DamageFixed((amt * event_value) as i16),
+        Effect::ReducePowerInstance { power_id, amount: 0 } => {
+            Effect::ReducePowerInstance { power_id, amount: amt }
+        }
         Effect::DamageFixedAll(0) => Effect::DamageFixedAll(amt as i16),
         Effect::DamageFixedAll(EVENT_VALUE) => Effect::DamageFixedAll(event_value as i16),
         Effect::ThornsToPlayer(0) => Effect::ThornsToPlayer(amt as i16),

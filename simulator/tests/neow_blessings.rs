@@ -42,8 +42,7 @@ fn new_ironclad_game_starts_with_starter_card_reward_then_neow_then_map() {
     assert_eq!(options.len(), 3);
     assert!(options.iter().all(|o| !o.disabled && o.reward_type.is_some() && o.drawback.is_some()));
 
-    // Across many seeds, every drawn Neow option is from the non-colorless Board Game cards
-    // and can be played through cleanly to Screen::Map.
+    // Across many seeds, every drawn Neow option can be played through cleanly to Screen::Map.
     for seed in 0..40u64 {
         let mut g = GameState::new_ironclad_game(seed);
         g.apply(&Action::SkipCardReward);
