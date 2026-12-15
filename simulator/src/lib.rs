@@ -29,5 +29,5 @@ pub use screen::{
     EventCombatRewards, EventOption, HandCard, MapChoice, Reward, Screen, ShopCard, ShopPotion, ShopRelic,
     TargetReason, MAX_ENCODED_MONSTERS,
 };
-pub use state::{scale_hp, GameState, RewardPools};
+pub use state::{scale_hp, GameState, RewardPools, WaitingEffects};
 pub use types::{Card, Monster, MonsterState, Power, Potion, Relic};

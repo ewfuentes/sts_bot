@@ -101,7 +101,7 @@ fn pick_grid(state: &mut GameState, purpose: &str, card_id: &str) {
 
 fn assert_on_map(state: &GameState) {
     assert!(matches!(state.current_screen(), Screen::Map { .. }), "{:?}", state.current_screen());
-    assert!(state.effect_queue.is_empty());
+    assert!(state.effect_queue.is_empty() && state.waiting_effects.is_empty());
 }
 
 fn count(state: &GameState, id: &str) -> usize {
@@ -134,6 +134,7 @@ fn round_trip(state: &GameState) -> GameState {
     let restored = GameState::from_json(&state.to_json_with_stack().unwrap()).unwrap();
     assert_eq!(restored.available_actions(), state.available_actions());
     assert_eq!(restored.effect_queue, state.effect_queue);
+    assert_eq!(restored.waiting_effects, state.waiting_effects);
     restored
 }
 
@@ -1014,7 +1015,10 @@ fn joust_survives_json_between_the_wager_and_the_roll() {
     let mut state = joust(&[5], |s| s.relics.extend(["BGAnchor", "BGVajra"].map(relic)));
     pick(&mut round_trip(&state), "Bet a Relic");
     pick(&mut state, "Bet a Relic");
-    assert!(matches!(state.effect_queue.front(), Some((Effect::EventDieRoll { .. }, ResolvedTarget::NoTarget))));
+    assert!(matches!(
+        state.waiting_effects[0].effects.front(),
+        Some((Effect::EventDieRoll { .. }, ResolvedTarget::NoTarget))
+    ));
     let mut restored = round_trip(&state);
     for s in [&mut state, &mut restored] {
         pick(s, "Pay usable relic: BGVajra");
@@ -1031,7 +1035,7 @@ fn every_paused_event_survives_json() {
             return;
         }
         let restored = round_trip(state);
-        *paused += usize::from(!state.effect_queue.is_empty());
+        *paused += usize::from(!state.waiting_effects.is_empty());
         if state.active_combat().is_some() || depth == 0 {
             return;
         }

@@ -39,6 +39,15 @@ where
     screen.serialize(serializer)
 }
 
+/// The rest of an effect queue that a sub-decision paused.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WaitingEffects {
+    /// Height of the screen stack when the queue paused, so the effects wait for the
+    /// screen at this height (1 is the bottom one).
+    pub screen_height: usize,
+    pub effects: std::collections::VecDeque<(Effect, ResolvedTarget)>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameState {
     pub hp: u16,
@@ -63,11 +72,18 @@ pub struct GameState {
     #[serde(skip)]
     pub reward_pools: Option<RewardPools>,
     /// Queue of effects waiting to execute. Lives on GameState so effects can be used
-    /// both inside and outside combat. Not empty while a sub-decision has paused it.
+    /// both inside and outside combat. Empty between actions: effects that can't run until
+    /// a sub-decision is answered are in `waiting_effects`.
     /// Written only by `to_json_with_stack`: the rest of a paused transition is meaningless
     /// without the screens it returns to.
     #[serde(default, skip_serializing)]
     pub effect_queue: std::collections::VecDeque<(Effect, ResolvedTarget)>,
+    /// Effects held back until an open screen closes, outermost screen first. Keeping them
+    /// out of `effect_queue` lets an action that doesn't answer the open question (such as
+    /// discarding a potion) run its own effects without resuming them. Serialized like
+    /// `effect_queue`.
+    #[serde(default, skip_serializing)]
+    pub waiting_effects: Vec<WaitingEffects>,
     /// `fight_progress()` of the fight the player died in, recorded at death
     /// (the GameOver screen replaces the combat screen). 0 if the run ended
     /// outside combat or hasn't ended.
@@ -444,6 +460,7 @@ impl GameState {
             actions: vec![],
             reward_pools: None,
             effect_queue: std::collections::VecDeque::new(),
+            waiting_effects: Vec::new(),
             death_fight_progress: 0.0,
             boss_hp_scale: 1.0,
             misc_rng: crate::rng::Rng::from_seed(seed.wrapping_add(0x5EED_CAFE)),
@@ -904,7 +921,7 @@ impl GameState {
             if let Some(idx) = out.screen.iter().rposition(|s| matches!(s, Screen::Combat { .. })) {
                 if idx + 1 < out.screen.len() {
                     out.screen.truncate(idx + 1);
-                    out.effect_queue.clear();
+                    out.clear_effects();
                 }
             }
         }
@@ -921,6 +938,9 @@ impl GameState {
         if !self.effect_queue.is_empty() {
             value["effect_queue"] = serde_json::to_value(&self.effect_queue)?;
         }
+        if !self.waiting_effects.is_empty() {
+            value["waiting_effects"] = serde_json::to_value(&self.waiting_effects)?;
+        }
         serde_json::to_string(&value)
     }
 
@@ -935,7 +955,7 @@ impl GameState {
         let idx = self.screen.iter().rposition(|s| matches!(s, Screen::Combat { .. }))?;
         let mut out = self.clone();
         out.screen.truncate(idx);
-        out.effect_queue.clear();
+        out.clear_effects();
         out.hp = hp.min(out.max_hp);
         match out.screen.last() {
             None | Some(Screen::Complete) => {
@@ -1044,7 +1064,10 @@ impl GameState {
         }
     }
 
+    /// Close the top screen. The effects that waited for it go to the back of the queue, for
+    /// the next `drain_effect_queue`.
     pub fn pop_screen(&mut self) {
+        self.resume_effects_waiting_for_top_screen();
         if self.screen.len() > 1 {
             self.screen.pop();
         } else {
@@ -1639,11 +1662,7 @@ impl GameState {
                                 self.remove_reward(idx);
                             }
                         }
-                        if !matches!(self.current_screen(), Screen::CombatRewards { .. })
-                            && !self.effect_queue.is_empty()
-                        {
-                            self.drain_effect_queue();
-                        }
+                        self.drain_effect_queue();
                     }
                     _ => {}
                 }
@@ -1666,11 +1685,7 @@ impl GameState {
                     }
                     _ => {
                         self.pop_screen();
-                        if !matches!(self.current_screen(), Screen::CombatRewards { .. })
-                            && !self.effect_queue.is_empty()
-                        {
-                            self.drain_effect_queue();
-                        }
+                        self.drain_effect_queue();
                     }
                 }
             }
@@ -2169,6 +2184,11 @@ impl GameState {
                 if let Screen::AutoPlaySelect { cards } = self.current_screen() {
                     if idx < cards.len() {
                         let card = cards[idx].clone();
+                        // The mod asks for the whole order at once and then finishes its
+                        // action queue before it plays the first card
+                        // (`BGDistilledChaosChoice.onChoseThisOption`), so the first pick
+                        // already answers the question.
+                        self.resume_effects_waiting_for_top_screen();
                         // Remove the card from the screen
                         if let Screen::AutoPlaySelect { cards } = self.current_screen_mut() {
                             cards.remove(idx);
@@ -2180,10 +2200,12 @@ impl GameState {
                             }
                         }
 
-                        if !self.schedule_queued_card(
+                        if self.schedule_queued_card(
                             card,
                             crate::effects::QueuedCardMode::AutoPlay { force_exhaust: false },
                         ) {
+                            self.wait_for_top_screen();
+                        } else {
                             self.drain_effect_queue();
                         }
                     }
@@ -2291,18 +2313,8 @@ impl GameState {
                 }
             }
             Action::DiscardPotion { slot } => {
-                // Discarding a potion doesn't answer an event's question, so effects waiting
-                // for the answer keep waiting. On every other screen they resume too early,
-                // which is wrong as well but changes existing games (see `replay_trace`).
-                let mut paused = std::collections::VecDeque::new();
-                if matches!(self.current_screen(), Screen::ChoiceSelect { .. } | Screen::CardReward { .. })
-                    && self.active_combat().is_none()
-                {
-                    paused = std::mem::take(&mut self.effect_queue);
-                }
                 self.effect_queue.push_front((Effect::ConsumePotionSlot(*slot), ResolvedTarget::NoTarget));
                 self.drain_effect_queue();
-                self.effect_queue.extend(paused);
             }
             Action::UseRelic { relic_index, relic_id, .. } => {
                 let idx = *relic_index as usize;
@@ -2403,10 +2415,7 @@ impl GameState {
             pools.rare_deck.remove(&card.id);
             pools.colorless_deck.remove(&card.id);
         }
-        // The reward screen is still open: effects waiting for it to close stay queued.
-        let paused = std::mem::take(&mut self.effect_queue);
         self.add_card_to_deck(card.clone());
-        self.effect_queue.extend(paused);
     }
 
     /// Add `card` to the deck through `Effect::AddCardToDeck`, from an action handler.
@@ -2581,15 +2590,42 @@ impl GameState {
         }
     }
 
+    /// Hold back the queued effects until the top screen closes (`pop_screen`).
+    fn wait_for_top_screen(&mut self) {
+        if !self.effect_queue.is_empty() {
+            self.waiting_effects.push(WaitingEffects {
+                screen_height: self.screen.len(),
+                effects: std::mem::take(&mut self.effect_queue),
+            });
+        }
+    }
+
+    /// Put the effects waiting for the top screen back in the queue, behind any already there.
+    fn resume_effects_waiting_for_top_screen(&mut self) {
+        while let Some(waiting) = self.waiting_effects.pop_if(|w| w.screen_height >= self.screen.len()) {
+            self.effect_queue.extend(waiting.effects);
+        }
+    }
+
+    /// Drop every effect, queued or waiting for a screen.
+    fn clear_effects(&mut self) {
+        self.effect_queue.clear();
+        self.waiting_effects.clear();
+    }
+
     /// Drain the effect queue.
-    /// Executes effects until the queue is empty or one needs a sub-decision.
+    /// Executes effects until the queue is empty or one needs a sub-decision, which leaves
+    /// the rest waiting for the decision's screen to close.
     fn drain_effect_queue(&mut self) {
         loop {
             let Some((effect, target)) = self.effect_queue.pop_front() else { break };
 
             match self.execute_effect(&effect, target) {
                 EffectResult::Continue => {}
-                EffectResult::Paused => return,
+                EffectResult::Paused => {
+                    self.wait_for_top_screen();
+                    return;
+                }
                 EffectResult::CombatOver => break,
             }
         }
@@ -2597,6 +2633,7 @@ impl GameState {
         // Finalize: execute_effect already handles BGFairyPotion revives inline
         // without clearing the queue, so hp == 0 here means true defeat.
         if self.hp == 0 {
+            self.clear_effects();
             self.death_fight_progress = self.fight_progress();
             self.set_screen(Screen::GameOver { victory: false });
         }
@@ -5001,9 +5038,9 @@ impl GameState {
                         .collect();
                     if !cards.is_empty() {
                         self.push_screen(Screen::AutoPlaySelect { cards });
+                        return EffectResult::Paused;
                     }
                 }
-                return EffectResult::Paused;
             }
             Effect::TriggerPlayerOnPlayAny => {
                 if let Some(Screen::Combat { player_powers, .. }) = find_combat_in(&mut self.screen) {
@@ -5422,7 +5459,7 @@ impl GameState {
         // Check for combat end after each effect
         if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
             if !monsters.is_empty() && monsters.iter().all(|m| m.state == MonsterState::Dead) {
-                self.effect_queue.clear();
+                self.clear_effects();
                 self.effect_queue.push_back((Effect::CombatOver, ResolvedTarget::NoTarget));
             }
         }
@@ -5436,9 +5473,6 @@ impl GameState {
             }) {
                 self.effect_queue.push_front((Effect::FairyRevive(slot as u8), ResolvedTarget::NoTarget));
                 return EffectResult::Continue;
-            }
-            if let Some(Screen::Combat { .. }) = find_combat_in(&mut self.screen) {
-                self.effect_queue.clear();
             }
             return EffectResult::CombatOver;
         }
@@ -6289,7 +6323,10 @@ impl GameState {
             }
             Screen::BossRelic { relics, cards } => boss_relic_actions(relics, cards),
             Screen::Combat { hand, monsters, turn_order, player_energy, draw_pile, player_powers, .. } => {
-                assert!(self.effect_queue.is_empty(), "Effect queue should be empty when generating actions");
+                assert!(
+                    self.effect_queue.is_empty() && self.waiting_effects.is_empty(),
+                    "Effect queue should be empty when generating actions"
+                );
                 combat_actions(hand, monsters, turn_order, *player_energy, draw_pile, player_powers)
             }
             Screen::HandSelect { cards, picked_indices, min_cards, max_cards, .. } => {
