@@ -57,20 +57,23 @@ pub enum MovePattern {
     /// (`GameState.move_order_decks`, matching `BGExordium.getSummon*` and later-act
     /// `getSummon*` decks). Only appears in `monster_db`; instances hold the dealt `DieRoll3`.
     DieRoll3Pool(#[serde(deserialize_with = "static_data::slice")] &'static [[u8; 3]]),
+    /// `DieRoll3Pool` for two-way orders; instances hold the dealt `DieRoll2`.
+    DieRoll2Pool(#[serde(deserialize_with = "static_data::slice")] &'static [[u8; 2]]),
+    /// Die roll mapping with one move per face: n → indices[n - 1].
+    DieRoll6([u8; 6]),
+    /// `first` on the first turn whatever the roll, then `DieRoll2(rest)`.
+    FirstThenDieRoll2 { first: u8, rest: [u8; 2] },
 }
 
 const MOVE_ORDER_DECK_SALT: u64 = 0x4D4F_5645_4445_434B;
 
-fn encode_order_3(order: &[u8; 3]) -> String {
-    format!("{},{},{}", order[0], order[1], order[2])
+fn encode_order<const N: usize>(order: &[u8; N]) -> String {
+    order.map(|i| i.to_string()).join(",")
 }
 
-fn decode_order_3(s: &str) -> [u8; 3] {
+fn decode_order<const N: usize>(s: &str) -> [u8; N] {
     let mut parts = s.split(',');
-    let a = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    let b = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    let c = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    [a, b, c]
+    std::array::from_fn(|_| parts.next().and_then(|p| p.parse().ok()).unwrap_or(0))
 }
 
 /// Per-run draw-without-replacement move-order decks for every monster whose
@@ -107,18 +110,26 @@ impl MoveOrderDecks {
         let mut rngs = std::collections::BTreeMap::new();
         let mut decks = std::collections::BTreeMap::new();
         for info in MONSTERS {
-            if let MovePattern::DieRoll3Pool(orders) = info.pattern {
+            if let Some(items) = Self::full_deck(info.pattern) {
                 let rng = rngs
                     .entry(info.act)
                     .or_insert_with(|| crate::rng::Rng::from_seed(Self::act_rng_seed(seed, info.act)));
-                decks.insert((info.act, info.deck_order, info.id), Self::build_full_pool_3(orders, rng));
+                decks.insert((info.act, info.deck_order, info.id), Self::build_full_pool(items, rng));
             }
         }
         Self { decks, rngs }
     }
 
-    fn build_full_pool_3(orders: &[[u8; 3]], rng: &mut crate::rng::Rng) -> crate::pool::Pool {
-        let mut items: Vec<String> = orders.iter().map(encode_order_3).collect();
+    /// Every order in a pool pattern's deck, or `None` for other patterns.
+    fn full_deck(pattern: MovePattern) -> Option<Vec<String>> {
+        match pattern {
+            MovePattern::DieRoll3Pool(orders) => Some(orders.iter().map(encode_order).collect()),
+            MovePattern::DieRoll2Pool(orders) => Some(orders.iter().map(encode_order).collect()),
+            _ => None,
+        }
+    }
+
+    fn build_full_pool(mut items: Vec<String>, rng: &mut crate::rng::Rng) -> crate::pool::Pool {
         rng.shuffle(&mut items);
         crate::pool::Pool::ordered(items)
     }
@@ -144,38 +155,48 @@ impl MoveOrderDecks {
     /// Pool patterns deal without replacement from `info.id`'s deck, refilling and
     /// reshuffling only when empty. Other patterns are returned unchanged.
     pub fn draw(&mut self, info: &MonsterInfo) -> MovePattern {
-        match info.pattern {
-            MovePattern::DieRoll3Pool(orders) => {
-                if orders.is_empty() {
-                    return MovePattern::Fixed(0);
-                }
-                let rng = self
-                    .rngs
-                    .entry(info.act)
-                    .or_insert_with(|| crate::rng::Rng::from_seed(Self::act_rng_seed(0, info.act)));
-                let deck = self
-                    .decks
-                    .entry((info.act, info.deck_order, info.id))
-                    .or_insert_with(|| Self::build_full_pool_3(orders, rng));
-                let card = match deck.draw_without_replacement() {
-                    Some(c) => c,
-                    None => {
-                        *deck = Self::build_full_pool_3(orders, rng);
-                        deck.draw_without_replacement().expect("non-empty refilled deck")
-                    }
-                };
-                MovePattern::DieRoll3(decode_order_3(&card))
+        let Some(orders) = Self::full_deck(info.pattern) else {
+            return info.pattern;
+        };
+        if orders.is_empty() {
+            return MovePattern::Fixed(0);
+        }
+        let rng = self
+            .rngs
+            .entry(info.act)
+            .or_insert_with(|| crate::rng::Rng::from_seed(Self::act_rng_seed(0, info.act)));
+        let deck = self
+            .decks
+            .entry((info.act, info.deck_order, info.id))
+            .or_insert_with(|| Self::build_full_pool(orders.clone(), rng));
+        let card = match deck.draw_without_replacement() {
+            Some(c) => c,
+            None => {
+                *deck = Self::build_full_pool(orders, rng);
+                deck.draw_without_replacement().expect("non-empty refilled deck")
             }
-            other => other,
+        };
+        match info.pattern {
+            MovePattern::DieRoll2Pool(_) => MovePattern::DieRoll2(decode_order(&card)),
+            _ => MovePattern::DieRoll3(decode_order(&card)),
         }
     }
 
     /// Remaining move orders in `monster_id`'s deck (in current draw order), if it uses a pool.
     pub fn remaining_orders(&self, monster_id: &str) -> Option<Vec<[u8; 3]>> {
+        self.remaining(monster_id)
+    }
+
+    /// `remaining_orders` for a monster with two-way orders (`DieRoll2Pool`).
+    pub fn remaining_orders_2(&self, monster_id: &str) -> Option<Vec<[u8; 2]>> {
+        self.remaining(monster_id)
+    }
+
+    fn remaining<const N: usize>(&self, monster_id: &str) -> Option<Vec<[u8; N]>> {
         self.decks
             .iter()
             .find(|&(&(_, _, id), _)| id == monster_id)
-            .map(|(_, pool)| pool.contents().into_iter().map(decode_order_3).collect())
+            .map(|(_, pool)| pool.contents().into_iter().map(decode_order).collect())
     }
 }
 
@@ -186,6 +207,18 @@ impl Default for MoveOrderDecks {
 }
 
 impl MovePattern {
+    /// Whether a monster with this pattern takes its move from the die roll (the mod's
+    /// `DieControlledMoves`).
+    pub fn is_die_controlled(&self) -> bool {
+        matches!(
+            self,
+            MovePattern::DieRoll2(_)
+                | MovePattern::DieRoll3(_)
+                | MovePattern::DieRoll6(_)
+                | MovePattern::FirstThenDieRoll2 { .. }
+        )
+    }
+
     /// Notify the state machine that block was broken. Returns the new state
     /// if a trigger fired, or None if no transition occurred.
     pub fn on_block_broken(&self, current_state: u8) -> Option<u8> {
@@ -269,6 +302,12 @@ pub struct MonsterInfo {
     /// Effects queued (targeting this living monster) when another monster with the
     /// given `ally_id` dies (`BGHealer.die` -> `BGCenturion.furyBuff`). Pairs of `(ally_id, effects)`.
     pub on_ally_death: &'static [(&'static str, &'static [Effect])],
+    /// Effects queued (targeting this monster) at the end of each round it spends `HalfDead`,
+    /// after the powers' `EndOfRound` effects (`BGDarkling.regrowthCheck`).
+    pub half_dead_end_of_round: &'static [Effect],
+    /// Pairs of `(move_index, hits)` for moves whose intent shows a different number of hits
+    /// than they deal. Anything that counts the intent's hits (Flame Barrier) uses these.
+    pub intent_hits: &'static [(u8, u8)],
 }
 
 impl MonsterInfo {
@@ -282,6 +321,8 @@ impl MonsterInfo {
         lethal_response: None,
         die_select_effects: &[],
         on_ally_death: &[],
+        half_dead_end_of_round: &[],
+        intent_hits: &[],
     };
 }
 
@@ -354,6 +395,14 @@ static MONSTERS: &[MonsterInfo] = &[
                 effects: &[
                     Effect::Damage(3),
                     Effect::MonsterBlock(1),
+                ],
+            },
+            // Move 5: the Act 3 Jaw Worms' Bellow (they share moves 3-4 with the Medium one)
+            MonsterMove {
+                name: "Bellow",
+                effects: &[
+                    Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 },
+                    Effect::MonsterBlock(3),
                 ],
             },
         ],
@@ -1504,6 +1553,224 @@ static MONSTERS: &[MonsterInfo] = &[
         pattern: MovePattern::Fixed(0),
         ..MonsterInfo::DEFAULT
     },
+    // ── Act 3 (The Beyond) hallway monsters ──
+    MonsterInfo {
+        // BGSpireGrowth.java:77-120; the runtime ID in super() is "BGSerpent".
+        id: "BGSerpent",
+        act: 3,
+        moves: &[
+            // Move 0 (case 0): Stunned; takeTurn clears firstMove.
+            MonsterMove { name: "Stunned", effects: &[] },
+            // Move 1 (case 1): 2 then 3 damage.
+            MonsterMove { name: "Quick Tackle", effects: &[Effect::Damage(2), Effect::Damage(3)] },
+            // Move 2 (case 2): 4 then 2 damage.
+            MonsterMove { name: "Smash", effects: &[Effect::Damage(4), Effect::Damage(2)] },
+        ],
+        pattern: MovePattern::FirstThenDieRoll2 { first: 0, rest: [1, 2] },
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGOrbWalker.java:79-122. The encounters give its order ("23" or "32").
+        id: "BGOrb Walker",
+        act: 3,
+        moves: &[
+            // Move 0 (case 1, '2')
+            MonsterMove {
+                name: "Laser",
+                effects: &[
+                    Effect::Damage(2),
+                    Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 },
+                ],
+            },
+            // Move 1 (case 2, '3')
+            MonsterMove {
+                name: "Claw",
+                effects: &[
+                    Effect::Damage(3),
+                    Effect::AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 1 },
+                ],
+            },
+        ],
+        pattern: MovePattern::DieRoll2([0, 1]),
+        starting_effects: &[
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGOrbWalkerPower", amount: 1 },
+        ],
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGTransient.java:59-90: Fading kills it after the fourth attack.
+        id: "BGTransient",
+        act: 3,
+        moves: &[
+            MonsterMove { name: "Attack", effects: &[Effect::Damage(6)] },
+            MonsterMove { name: "Attack", effects: &[Effect::Damage(9)] },
+            MonsterMove { name: "Attack", effects: &[Effect::Damage(12)] },
+            MonsterMove { name: "Attack", effects: &[Effect::Damage(15)] },
+        ],
+        pattern: MovePattern::Sequence(&[0, 1, 2, 3]),
+        starting_effects: &[
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Fading", amount: 4 },
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGShiftingPower", amount: 1 },
+        ],
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGMaw.java:69-145 (below A7).
+        id: "BGMaw",
+        act: 3,
+        moves: &[
+            // Move 0 (case 1)
+            MonsterMove {
+                name: "Roar",
+                effects: &[Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGVulnerable", amount: 1 }],
+            },
+            // Move 1 (case 2)
+            MonsterMove { name: "Nom", effects: &[Effect::Damage(2), Effect::Damage(2)] },
+            // Move 2 (case 3)
+            MonsterMove {
+                name: "Drool",
+                effects: &[Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 2 }],
+            },
+            // Move 3 (case 4)
+            MonsterMove { name: "Slam", effects: &[Effect::Damage(6)] },
+            // Move 4: Nom after a Slam, see `intent_hits`.
+            MonsterMove { name: "Nom", effects: &[Effect::Damage(2), Effect::Damage(2)] },
+        ],
+        pattern: MovePattern::StateMachine {
+            states: &[
+                SmState { move_index: 0, next_state: 1, triggers: &[] },
+                SmState { move_index: 1, next_state: 2, triggers: &[] },
+                SmState { move_index: 2, next_state: 3, triggers: &[] },
+                SmState { move_index: 3, next_state: 4, triggers: &[] },
+                SmState { move_index: 4, next_state: 2, triggers: &[] },
+            ],
+        },
+        // Case 4 sets the next Nom's intent to 3 hits, but it deals multiCount = 2. Flame
+        // Barrier counts the intent's (`BGFlameBarrierAction` reads `EnemyMoveInfo.multiplier`).
+        intent_hits: &[(4, 3)],
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGWrithingMass.java:75-180; move indices are takeTurn's cases.
+        id: "BGWrithingMass",
+        act: 3,
+        moves: &[
+            MonsterMove { name: "Flail", effects: &[Effect::Damage(5), Effect::MonsterBlock(5)] },
+            MonsterMove {
+                name: "Implant",
+                effects: &[Effect::AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 2 }],
+            },
+            MonsterMove { name: "Multi-Strike", effects: &[Effect::Damage(3), Effect::Damage(3)] },
+            MonsterMove {
+                name: "Debuff",
+                effects: &[Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGVulnerable", amount: 1 }],
+            },
+            MonsterMove { name: "Strong Strike", effects: &[Effect::Damage(7)] },
+            MonsterMove {
+                name: "Wither",
+                effects: &[
+                    Effect::Damage(4),
+                    Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGWeakened", amount: 1 },
+                ],
+            },
+        ],
+        pattern: MovePattern::DieRoll6([3, 1, 2, 0, 4, 5]),
+        starting_effects: &[
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGReactivePower", amount: 1 },
+        ],
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGExploder.java:71-121.
+        id: "BGExploder",
+        act: 3,
+        moves: &[
+            MonsterMove { name: "Slam", effects: &[Effect::Damage(3)] },
+            MonsterMove { name: "Stunned", effects: &[] },
+            MonsterMove { name: "Explode", effects: &[Effect::Damage(10), Effect::MonsterSuicide] },
+        ],
+        pattern: MovePattern::Sequence(&[0, 1, 2]),
+        starting_effects: &[
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Explosive", amount: 3 },
+        ],
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGRepulsor.java:66-108. The encounters give its order ("3D" or "D3").
+        id: "BGRepulsor",
+        act: 3,
+        moves: &[
+            // Move 0 (case 1, 'D')
+            MonsterMove {
+                name: "Repulse",
+                effects: &[
+                    Effect::Damage(1),
+                    Effect::AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 2 },
+                ],
+            },
+            // Move 1 (case 2, '3')
+            MonsterMove { name: "Bash", effects: &[Effect::Damage(3)] },
+        ],
+        pattern: MovePattern::DieRoll2([1, 0]),
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGSpiker.java:83-139.
+        id: "BGSpiker",
+        act: 3,
+        moves: &[
+            // Move 0 (case 1, '2')
+            MonsterMove { name: "Cut", effects: &[Effect::Damage(2)] },
+            // Move 1 (case 2, 'T')
+            MonsterMove {
+                name: "Spike",
+                effects: &[Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGSpiker", amount: 1 }],
+            },
+        ],
+        pattern: MovePattern::DieRoll2Pool(SPIKER_ORDERS),
+        starting_effects: &[
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGSpiker", amount: 1 },
+        ],
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGDarkling.java:80-267. The encounter gives each one its order.
+        id: "BGDarkling",
+        act: 3,
+        moves: &[
+            // Move 0 (case 3, 'S')
+            MonsterMove {
+                name: "Harden",
+                effects: &[
+                    Effect::MonsterBlock(3),
+                    Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 },
+                ],
+            },
+            // Move 1 (case 4, '2')
+            MonsterMove { name: "Chomp", effects: &[Effect::Damage(2), Effect::Damage(2)] },
+            // Move 2 (case 5, '3')
+            MonsterMove { name: "Nip", effects: &[Effect::Damage(3), Effect::MonsterHeal(2)] },
+            // Move 3 (case 6): Reincarnate, does nothing. The revival is regrowthCheck's.
+            MonsterMove { name: "Reincarnate", effects: &[] },
+        ],
+        pattern: MovePattern::DieRoll3([1, 0, 2]),
+        starting_effects: &[
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGRegrowPower", amount: 1 },
+        ],
+        lethal_response: Some(LethalResponse {
+            condition: LethalCondition::WhileOtherAliveSameId,
+            once: false,
+            mode: LethalMode::HalfDead,
+            clears_powers: true,
+            counts_as_kill: true,
+            effects: &[Effect::SetMonsterMove(3)],
+        }),
+        half_dead_end_of_round: &[
+            Effect::ReviveMonster(4),
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGRegrowPower", amount: 1 },
+        ],
+        ..MonsterInfo::DEFAULT
+    },
 ];
 
 #[cfg(test)]
@@ -1663,6 +1930,8 @@ pub const HEALER_ORDERS: &[[u8; 3]] = &[[1, 0, 2], [0, 2, 1]];
 pub const BYRD_ORDERS: &[[u8; 3]] = &[[2, 0, 1], [2, 1, 0], [1, 0, 2]];
 /// Bronze Orb (`BGTheCity.getSummonBronzeOrb`, BGTheCity.java:119-130): "3DB", "3BD", "DB3", "B3D" (3=Beam 0, D=Daze 1, B=Block 2).
 pub const BRONZE_ORB_ORDERS: &[[u8; 3]] = &[[0, 1, 2], [0, 2, 1], [1, 2, 0], [2, 0, 1]];
+/// Spiker (`BGTheBeyond.getSummonSpiker`): "2T", "T2" (2=Cut 0, T=Spike 1).
+pub const SPIKER_ORDERS: &[[u8; 2]] = &[[0, 1], [1, 0]];
 
 pub fn lookup(id: &str) -> Option<&'static MonsterInfo> {
     if let Some(info) = MONSTERS.iter().find(|m| m.id == id) {
@@ -1719,7 +1988,14 @@ pub fn next_move(pattern: MovePattern, die_roll: u8, turn: u16, current_state: u
                 0
             }
         }
-        MovePattern::DieRoll3Pool(&[]) => 0,
+        MovePattern::DieRoll2Pool(&[indices, ..]) => {
+            next_move(MovePattern::DieRoll2(indices), die_roll, turn, current_state)
+        }
+        MovePattern::DieRoll6(indices) => indices[die_roll.clamp(1, 6) as usize - 1],
+        MovePattern::FirstThenDieRoll2 { first, rest } => {
+            if turn <= 1 { first } else { next_move(MovePattern::DieRoll2(rest), die_roll, turn, current_state) }
+        }
+        MovePattern::DieRoll3Pool(&[]) | MovePattern::DieRoll2Pool(&[]) => 0,
     }
 }
 

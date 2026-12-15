@@ -457,9 +457,9 @@ fn print_act2_event_coverage(results: &[TraceResult]) {
 
 enum Job {
     Full { seed: u64 },
-    /// A run through Act 2. A random player rarely survives Act 1 with the normal HP, so
-    /// `hp` can replace it.
-    FullAct2 { seed: u64, hp: Option<u16> },
+    /// A run through several acts. A random player rarely survives Act 1 with the normal HP,
+    /// so `hp` can replace it.
+    FullActs { final_act: u8, seed: u64, hp: Option<u16> },
     Encounter { enc_id: &'static str, seed: u64 },
     RandomDeck { enc_id: &'static str, seed: u64 },
     /// `RandomDeck` with colorless cards mixed into the deck.
@@ -567,13 +567,32 @@ fn main() {
     }
     for hp in [None, Some(500)] {
         for seed in 0..games_per_kind {
-            jobs.push(Job::FullAct2 { seed, hp });
+            jobs.push(Job::FullActs { final_act: 2, seed, hp });
         }
     }
     for &enc_id in encounters.iter().chain(&act2_encounters).chain(&act2_elites_and_bosses) {
         for seed in 0..games_per_kind {
             jobs.push(Job::ColorlessDeck { enc_id, seed });
         }
+    }
+    let act3_encounters = encounter_db::encounter_pool(3, EncounterPool::Strong);
+    for &enc_id in &act3_encounters {
+        for seed in 0..games_per_kind {
+            jobs.push(Job::Encounter { enc_id, seed });
+        }
+    }
+    for &enc_id in &act3_encounters {
+        for seed in 0..games_per_kind {
+            jobs.push(Job::RandomDeck { enc_id, seed });
+        }
+    }
+    for &enc_id in &act3_encounters {
+        for seed in 0..games_per_kind {
+            jobs.push(Job::ColorlessDeck { enc_id, seed });
+        }
+    }
+    for seed in 0..games_per_kind {
+        jobs.push(Job::FullActs { final_act: 3, seed, hp: Some(500) });
     }
 
     // Parallel execution with deterministic output order (Rayon preserves input order on collect).
@@ -585,15 +604,16 @@ fn main() {
                     .expect("validated final_act");
                 run_trace("full".to_string(), seed, state, step_limit)
             }
-            Job::FullAct2 { seed, hp } => {
-                let mut state = GameState::new_ironclad_game_with_final_act(seed, 2)
+            Job::FullActs { final_act, seed, hp } => {
+                let mut state = GameState::new_ironclad_game_with_final_act(seed, final_act)
                     .expect("valid final_act");
+                let kind = format!("full_act{final_act}");
                 match hp {
-                    None => run_trace("full_act2".to_string(), seed, state, step_limit),
+                    None => run_trace(kind, seed, state, step_limit),
                     Some(hp) => {
                         state.hp = hp;
                         state.max_hp = hp;
-                        run_trace(format!("full_act2:{hp}hp"), seed, state, step_limit.max(10_000))
+                        run_trace(format!("{kind}:{hp}hp"), seed, state, step_limit.max(10_000))
                     }
                 }
             }

@@ -647,8 +647,23 @@ pub enum Effect {
     /// Heal every alive monster by up to `amount`, capped at each monster's `max_hp`
     /// (`BGHealer.takeTurn` case 2).
     MonsterHealAll(u16),
-    /// Revive a `HalfDead` monster back to `Alive` at `hp` (capped at `max_hp`).
+    /// Revive a `HalfDead` monster back to `Alive`, healing it by the given HP (capped at
+    /// `max_hp`).
     ReviveMonster(u16),
+    /// The monster kills itself (`SuicideAction`): straight to 0 HP and `Dead`, past Block and
+    /// any lethal response, with its on-death effects.
+    MonsterSuicide,
+    /// Roll the die again for the monsters only (`SpaghettiRerollDieAction`): changes
+    /// `die_roll` and every die-controlled move. Die relics don't fire again and the lock-in
+    /// phase doesn't reopen.
+    RerollMonsterDie,
+    /// An attack card hit zero times (X = 0): `DamageType` `WEAKVULN_ZEROHITS`. No damage, but
+    /// `MonsterOnHit` fires on the target, or on every living enemy without a target.
+    ZeroHitAttack,
+    /// NORMAL-type damage to every enemy without an owner (`BGExplosivePotion`): fixed like
+    /// `DamageFixedAll`, and powers that react to any NORMAL hit see it (`MonsterOnHit`), but
+    /// not the ones that need an attacker.
+    DamageFixedAllOwnerless(i16),
     /// End a monster's "still up" lethal-response window (`cannot_lose = false`, matching
     /// `CanLoseAction`).
     ClearMonsterCannotLose,

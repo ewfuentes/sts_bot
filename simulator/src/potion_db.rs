@@ -16,7 +16,7 @@ static POTIONS: &[PotionInfo] = &[
     },
     PotionInfo {
         id: "BoardGame:BGExplosive Potion",
-        effects: &[Effect::DamageFixedAll(2)],
+        effects: &[Effect::DamageFixedAllOwnerless(2)],
     },
     PotionInfo {
         id: "BoardGame:BGSwift Potion",
