@@ -1,4 +1,7 @@
+use serde::{Deserialize, Serialize};
+
 use crate::effects::{Effect, EffectTarget, Pile};
+use crate::static_data::{self, StaticBytes};
 
 /// A single monster move (one entry in the move table).
 #[derive(Debug, Clone)]
@@ -14,23 +17,24 @@ pub struct MonsterMove {
 }
 
 /// Triggers that can override a state machine transition.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum SmTrigger {
     /// When this monster's block reaches 0 from damage, transition to next_state.
     OnBlockBreak { next_state: u8 },
 }
 
 /// A single state in a monster state machine.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SmState {
     pub move_index: u8,
     pub next_state: u8,
     /// Triggers that can override next_state while in this state.
+    #[serde(deserialize_with = "static_data::slice")]
     pub triggers: &'static [SmTrigger],
 }
 
 /// How a monster selects its next move.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum MovePattern {
     /// Die roll mapping: 1-3 → indices[0], 4-6 → indices[1]
     DieRoll2([u8; 2]),
@@ -41,16 +45,17 @@ pub enum MovePattern {
     /// Always the same move.
     Fixed(u8),
     /// Cycle through a fixed sequence of move indices, repeating from the start.
-    Sequence(&'static [u8]),
+    Sequence(#[serde(deserialize_with = "static_data::slice")] StaticBytes),
     /// State machine: each state maps to a move index and a default next state.
     /// The monster's `move_index` field tracks the current state.
     StateMachine {
+        #[serde(deserialize_with = "static_data::slice")]
         states: &'static [SmState],
     },
     /// Like DieRoll3, with the move order dealt without replacement from a per-run deck
     /// (`GameState.move_order_decks`, matching `BGExordium.getSummon*` and later-act
     /// `getSummon*` decks). Only appears in `monster_db`; instances hold the dealt `DieRoll3`.
-    DieRoll3Pool(&'static [[u8; 3]]),
+    DieRoll3Pool(#[serde(deserialize_with = "static_data::slice")] &'static [[u8; 3]]),
 }
 
 const MOVE_ORDER_DECK_SALT: u64 = 0x4D4F_5645_4445_434B;

@@ -18,14 +18,15 @@ mod py;
 pub mod reward_deck;
 mod screen;
 mod state;
+mod static_data;
 mod types;
 
 pub use action::Action;
-pub use map::{ActMap, MapNode, MapNodeKind};
+pub use map::{ActMap, MapNode, MapNodeKind, SpareEncounters};
 pub use rng::Rng;
 pub use screen::{
     encoded_monster_order, is_encoded_monster, monster_target_ptrs, monster_turn_order,
-    EventOption, HandCard, MapChoice, Reward, Screen, ShopCard, ShopPotion, ShopRelic,
+    EventCombatRewards, EventOption, HandCard, MapChoice, Reward, Screen, ShopCard, ShopPotion, ShopRelic,
     TargetReason, MAX_ENCODED_MONSTERS,
 };
 pub use state::{scale_hp, GameState, RewardPools};

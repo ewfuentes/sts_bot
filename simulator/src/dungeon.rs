@@ -1,5 +1,5 @@
 use crate::encounter_db::{self, EncounterPool};
-use crate::map::{ActMap, MapNode, MapNodeKind};
+use crate::map::{ActMap, MapNode, MapNodeKind, SpareEncounters};
 use crate::rng::Rng;
 
 pub const COLS: usize = 7;
@@ -261,8 +261,8 @@ static ACT3_LAYOUTS: &[MapLayout] = &[
 
 // ── Per-act encounter/event pool providers ──
 //
-// STAND-IN TABLE (Batch 2): Acts 2 and 3 temporarily borrow Act 1's strong, elite, boss,
-// and event pools until Batches 3-9 implement Act 2 and Act 3 monsters and events.
+// STAND-IN TABLE (Batch 2): Act 3 temporarily borrows Act 1's strong, elite, boss,
+// and event pools until Batches 7-9 implement its monsters and events.
 // Weak pools are intentionally empty for Acts 2 and 3 (`generateWeakEnemies(0)`).
 
 fn no_weak_pool() -> Vec<&'static str> { Vec::new() }
@@ -276,9 +276,9 @@ fn act2_strong_pool() -> Vec<&'static str> { encounter_db::encounter_pool(2, Enc
 fn act2_elite_pool() -> Vec<&'static str> { encounter_db::encounter_pool(2, EncounterPool::Elite) }
 fn act2_boss_pool() -> Vec<&'static str> { encounter_db::encounter_pool(2, EncounterPool::Boss) }
 
-// Stand-in pool functions for remaining Act 2 event and Act 3 pools (replaced in Batches 5 and 7-9).
-fn act2_standin_event_pool() -> Vec<&'static str> { act1_event_pool() }
+fn act2_event_pool() -> Vec<&'static str> { crate::event_db::act2_event_ids() }
 
+// Stand-in pool functions for the Act 3 pools (replaced in Batches 7-9).
 fn act3_standin_strong_pool() -> Vec<&'static str> { act1_strong_pool() }
 fn act3_standin_elite_pool() -> Vec<&'static str> { act1_elite_pool() }
 fn act3_standin_boss_pool() -> Vec<&'static str> { act1_boss_pool() }
@@ -299,7 +299,7 @@ static ACT_SPECS: [(u8, ActMapSpec); 3] = [
         strong_pool: act2_strong_pool,
         elite_pool: act2_elite_pool,
         boss_pool: act2_boss_pool,
-        event_pool: act2_standin_event_pool,
+        event_pool: act2_event_pool,
     }),
     (3, ActMapSpec {
         layouts: ACT3_LAYOUTS,
@@ -445,8 +445,15 @@ pub fn generate_act_map(act: u8, rng: &mut Rng) -> (ActMap, usize) {
         };
     }
 
+    // The pools repeat once they run out, so the spare elite can be one that is also on the
+    // map (Act 2 has 3 elites for 4 elite nodes). No RNG is used here: maps must not change.
+    let spares = SpareEncounters {
+        hallway: strong_iter.next().map(str::to_string),
+        elite: elite_iter.next().map(str::to_string),
+    };
+
     let start_node = node_index(0, 3); // Row 0, col 3 — the first monster
-    (ActMap::new(nodes), start_node)
+    (ActMap::with_spares(nodes, spares), start_node)
 }
 
 /// Generate the Act 1 board game map.

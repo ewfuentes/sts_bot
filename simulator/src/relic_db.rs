@@ -675,6 +675,46 @@ pub fn is_energy_boss_relic(id: &str) -> bool {
     )
 }
 
+/// When a relic can be given away (`AbstractBGRelic.usableAsPayment`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tradeable {
+    Always,
+    /// BOSS, STARTER and SPECIAL tier relics (`AbstractBGRelic.java:35-37`), and `BGOld Coin`.
+    Never,
+    /// Only while the counter is above this: relics with charges or a single use.
+    CounterAbove(i32),
+}
+
+/// `BGNinjaScroll` is in the normal relic deck but has tier BOSS in the mod. Relics the mod
+/// doesn't define are tradeable (`getAllPayableRelics`: `!(r instanceof AbstractBGRelic)`).
+pub fn tradeable(id: &str) -> Tradeable {
+    match id {
+        "BGMolten Egg 2" | "BGToxic Egg 2" | "BGWingedGreaves" => Tradeable::CounterAbove(0),
+        "BGWar Paint" | "BGWhetstone" => Tradeable::CounterAbove(-2),
+        "BGNinjaScroll" | "BGOld Coin" => Tradeable::Never,
+        _ if STARTER_RELICS.contains(&id)
+            || SPECIAL_RELICS.contains(&id)
+            || crate::pools::BOSS_RELICS.contains(&id) =>
+        {
+            Tradeable::Never
+        }
+        // Relics the simulator doesn't have, which live-game states can hold.
+        "BGCrackedCore" | "BoardGame:BGMiracles" | "BoardGame:BGShivs" | "BGRing of the Snake"
+        | "BGDiscardedHallwayEvent" | "BGDiscardedMerchantEvent" | "BGEternal Feather"
+        | "BGPrismaticShard" | "BGUpgrade1Card" => Tradeable::Never,
+        _ => Tradeable::Always,
+    }
+}
+
+/// True if the player can give this relic away (`AbstractBGRelic.getAllPayableRelics`).
+pub fn is_tradeable(relic: &crate::types::Relic) -> bool {
+    match tradeable(&relic.id) {
+        Tradeable::Always => true,
+        Tradeable::Never => false,
+        Tradeable::CounterAbove(min) => relic.counter > min,
+    }
+}
+
 /// Starter relics that every Ironclad run starts with (not in `pools::RELICS`).
 pub const STARTER_RELICS: &[&str] = &[
     "BoardGame:BurningBlood",

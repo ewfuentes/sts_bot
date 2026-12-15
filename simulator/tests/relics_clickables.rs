@@ -306,7 +306,7 @@ fn runic_pyramid_retains_chosen_cards_filters_noops_canonicalizes_order_and_roun
     let open_actions = s.available_actions();
     assert!(!open_actions.iter().any(|a| matches!(a, Action::PickHandCard { card, .. } if card.id == "Dazed" || card.id == "BGRegret")));
 
-    // JSON round-trip preserves the HandSelect screen and its legal actions (effect_queue is #[serde(skip)]).
+    // JSON round-trip preserves the HandSelect screen and its legal actions.
     let json = s.to_json_with_stack().unwrap();
     let restored = GameState::from_json(&json).unwrap();
     assert_eq!(restored.available_actions(), open_actions);

@@ -234,8 +234,6 @@ fn charons_ashes_optional_power_priority_with_dollys_mirror_noop_empty_hand_and_
     assert!(matches!(s.current_screen(), Screen::HandSelect { min_cards: 1, max_cards: 1, .. }));
 
     // Verify Screen::HandSelect (picked_indices & action) survives JSON round-trip with stack.
-    // Note: GameState::effect_queue is #[serde(skip)], so follow-up queued effects after the pause
-    // (such as Charon's 2-damage step) are not persisted across JSON deserialization.
     let json = s.to_json_with_stack().unwrap();
     let mut restored = GameState::from_json(&json).unwrap();
     assert_eq!(s.available_actions(), restored.available_actions());

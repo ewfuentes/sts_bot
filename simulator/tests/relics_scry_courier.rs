@@ -641,11 +641,9 @@ fn event_die_modifiers_auto_apply_for_lab_blacksmith_and_support_gamblers_brew()
         if has_mask {
             st.relics.push(make_relic("BGRedMask"));
         }
-        tomb.options.iter().filter(|o| match o.condition {
-            None => true,
-            Some(event_db::EventCondition::MinGold(g)) => st.gold >= g,
-            Some(event_db::EventCondition::HasRelic(id)) => st.has_relic(id),
-        }).map(|o| o.label.to_string()).collect()
+        tomb.options.iter()
+            .filter(|o| o.condition.is_none_or(|c| st.meets_event_condition(&c)))
+            .map(|o| o.label.to_string()).collect()
     };
     assert_eq!(build_tomb(false).len(), 2);
     assert_eq!(build_tomb(true).len(), 3);

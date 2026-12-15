@@ -44,7 +44,7 @@ pub struct EncounterInfo {
 }
 
 /// Which pool an encounter belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EncounterPool {
     Weak,
     Strong,

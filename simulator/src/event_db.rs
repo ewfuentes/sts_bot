@@ -1,4 +1,9 @@
+use serde::{Deserialize, Serialize};
+
+use crate::card_db::CardRarity;
 use crate::effects::{DieOutcome, Effect};
+use crate::encounter_db::EncounterPool;
+use crate::static_data::{self, StaticStr};
 
 pub struct EventInfo {
     pub id: &'static str,
@@ -6,14 +11,32 @@ pub struct EventInfo {
     pub options: &'static [EventOptionInfo],
 }
 
-#[derive(Debug, Clone, Copy)]
+/// What an option needs to be offered (checked by `GameState::meets_event_condition`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum EventCondition {
     MinGold(u16),
-    HasRelic(&'static str),
+    HasRelic(#[serde(deserialize_with = "static_data::str")] StaticStr),
+    /// `CardGroup.hasUpgradableCards`.
+    HasUpgradableCard,
+    /// `CardGroup.getPurgeableCards` is not empty.
+    HasPurgeableCard,
+    /// A purgeable card of one of these rarities.
+    HasPurgeableCardOfRarity(
+        #[serde(deserialize_with = "static_data::slice")] &'static [CardRarity],
+    ),
+    /// `AbstractPlayer.hasAnyPotions`.
+    HasPotion,
+    /// `AbstractBGRelic.getAllPayableRelics` is not empty.
+    HasTradeableRelic,
+    /// Every one of these.
+    All(#[serde(deserialize_with = "static_data::slice")] &'static [EventCondition]),
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventOptionInfo {
-    pub label: &'static str,
+    #[serde(deserialize_with = "static_data::str")]
+    pub label: StaticStr,
+    #[serde(deserialize_with = "static_data::slice")]
     pub effects: &'static [Effect],
     pub condition: Option<EventCondition>,
 }
@@ -155,6 +178,203 @@ static ACT1_EVENTS: &[EventInfo] = &[
     },
 ];
 
+/// Events the mod registers for `BGTheCity` at A0-A2, apart from `BGWheel of Change`
+/// (`BGGremlinWheelGame`, shared with Act 1). `BoardGame.java` also registers these for Act 2
+/// at A3 and above: `BGTheMausoleum`, `BGForgottenAltar`, `BGHallwayEncounter` (twice) and
+/// `BGMerchantEncounter`.
+///
+/// Introductory and closing screens with a single button are left out. Options that the mod
+/// shows locked are not offered.
+static ACT2_EVENTS: &[EventInfo] = &[
+    // BGGoldShrine.java:65-88. There is no leave option (line 45 is commented out).
+    EventInfo {
+        id: "BGGolden Shrine",
+        name: "Golden Shrine",
+        options: &[
+            EventOptionInfo { label: "Pray (Gain 2 Gold)", effects: &[Effect::GainGold(2)], condition: None },
+            EventOptionInfo { label: "Desecrate (Gain 7 Gold + Curse)", effects: &[Effect::GainGold(7), Effect::GainRandomCurse], condition: None },
+        ],
+    },
+    // BGCursedTome.java:102-139.
+    EventInfo {
+        id: "BGCursed Tome",
+        name: "Cursed Tome",
+        options: &[
+            EventOptionInfo { label: "Curse (Choose a Rare Card)", effects: &[Effect::GainRandomCurse, Effect::ChooseRareCardReward], condition: None },
+            EventOptionInfo { label: "Lose 2 HP (Random Rare Card)", effects: &[Effect::LoseHP(2), Effect::GainRandomRareCard], condition: None },
+            EventOptionInfo { label: "Lose 1 HP (Choose a Card)", effects: &[Effect::LoseHP(1), Effect::ChooseCardReward], condition: None },
+        ],
+    },
+    // BGBackToBasics.java:71-118.
+    EventInfo {
+        id: "BGBack to Basics",
+        name: "Ancient Writing",
+        options: &[
+            EventOptionInfo { label: "Elegance (Remove a Card)", effects: &[Effect::PurgeFromDeck], condition: None },
+            EventOptionInfo { label: "Simplicity (Upgrade a Strike and a Defend)", effects: &[Effect::UpgradeStrike, Effect::UpgradeStarterDefend], condition: None },
+        ],
+    },
+    // BGDrugDealer.java:50-80. No option is ever locked; with nothing to upgrade, or fewer
+    // than 2 cards to transform, the mod gets stuck (its own TODO, line 42).
+    EventInfo {
+        id: "BGDrug Dealer",
+        name: "Augmenter",
+        options: &[
+            EventOptionInfo { label: "Lose 1 HP (Upgrade a Card)", effects: &[Effect::LoseHP(1), Effect::UpgradeFromDeck], condition: None },
+            EventOptionInfo { label: "Lose 2 HP (Transform 2 Cards)", effects: &[Effect::LoseHP(2), Effect::TransformFromDeckCount(2)], condition: None },
+            EventOptionInfo { label: "Leave", effects: &[], condition: None },
+        ],
+    },
+    // BGDesigner.java:161-230. The removal checks the whole deck, not its purgeable cards
+    // (line 171); the two only differ above A0.
+    EventInfo {
+        id: "BGDesigner",
+        name: "Designer In-Spire",
+        options: &[
+            EventOptionInfo {
+                label: "Adjustments (2 Gold: Upgrade)",
+                effects: &[Effect::LoseGold(2), Effect::UpgradeFromDeck],
+                condition: Some(EventCondition::All(&[EventCondition::MinGold(2), EventCondition::HasUpgradableCard])),
+            },
+            EventOptionInfo {
+                label: "Clean Up (3 Gold: Remove)",
+                effects: &[Effect::LoseGold(3), Effect::PurgeFromDeck],
+                condition: Some(EventCondition::All(&[EventCondition::MinGold(3), EventCondition::HasPurgeableCard])),
+            },
+            EventOptionInfo {
+                label: "Full Service (5 Gold: Remove and Upgrade)",
+                effects: &[Effect::LoseGold(5), Effect::PurgeFromDeck, Effect::UpgradeFromDeck],
+                condition: Some(EventCondition::All(&[EventCondition::MinGold(5), EventCondition::HasUpgradableCard])),
+            },
+            EventOptionInfo { label: "Punch (Lose 1 HP)", effects: &[Effect::LoseHP(1)], condition: None },
+        ],
+    },
+    // BGWomanInBlue.java:38-86.
+    EventInfo {
+        id: "BGThe Woman in Blue",
+        name: "The Woman in Blue",
+        options: &[
+            EventOptionInfo { label: "Buy 1 Potion (2 Gold)", effects: &[Effect::LoseGold(2), Effect::OpenPotionRewards { count: 1 }], condition: Some(EventCondition::MinGold(2)) },
+            EventOptionInfo { label: "Buy 2 Potions (3 Gold)", effects: &[Effect::LoseGold(3), Effect::OpenPotionRewards { count: 2 }], condition: Some(EventCondition::MinGold(3)) },
+            EventOptionInfo { label: "Leave (Lose 1 HP)", effects: &[Effect::LoseHP(1)], condition: None },
+        ],
+    },
+    // BGBeggar.java:33-110.
+    EventInfo {
+        id: "BGBeggar",
+        name: "Old Beggar",
+        options: &[
+            EventOptionInfo { label: "Offer Gold (2 Gold: Remove a Card)", effects: &[Effect::LoseGold(2), Effect::PurgeFromDeck], condition: Some(EventCondition::MinGold(2)) },
+            EventOptionInfo { label: "Leave", effects: &[], condition: None },
+        ],
+    },
+    // BGKnowingSkull.java:107-223: one or two of the three rewards, 1 HP each.
+    EventInfo {
+        id: "BGKnowing Skull",
+        name: "Knowing Skull",
+        options: &[
+            EventOptionInfo {
+                label: SKULL_POTION.label,
+                effects: &[Effect::LoseHP(1), Effect::DrawAndGainPotion, Effect::OfferEventOptions { seed: 0, options: &[SKULL_GOLD, SKULL_CARD, LEAVE] }],
+                condition: None,
+            },
+            EventOptionInfo {
+                label: SKULL_GOLD.label,
+                effects: &[Effect::LoseHP(1), Effect::GainGold(3), Effect::OfferEventOptions { seed: 0, options: &[SKULL_POTION, SKULL_CARD, LEAVE] }],
+                condition: None,
+            },
+            EventOptionInfo {
+                label: SKULL_CARD.label,
+                effects: &[Effect::LoseHP(1), Effect::ChooseCardReward, Effect::OfferEventOptions { seed: 0, options: &[SKULL_POTION, SKULL_GOLD, LEAVE] }],
+                condition: None,
+            },
+        ],
+    },
+    // BGANoteForYourself.java:57-100. The mod offers one 3-card reward from another
+    // character's reward deck (Silent, Defect or Watcher), and the Defect's also gives a
+    // `BGPrismaticShard`. None of those cards exist here, so the only option is to take nothing.
+    EventInfo {
+        id: "BGANoteForYourself",
+        name: "A Note for Yourself",
+        options: &[
+            EventOptionInfo { label: "Take Nothing", effects: &[], condition: None },
+        ],
+    },
+    // BGColosseum.java:48-74. There is no way to avoid the fight.
+    EventInfo {
+        id: "BGColosseum",
+        name: "The Colosseum",
+        options: &[
+            EventOptionInfo {
+                label: "Fight an Encounter",
+                effects: &[Effect::StartEventCombat { pool: EncounterPool::Strong, relic: false, upgraded_cards: false }],
+                condition: None,
+            },
+            EventOptionInfo {
+                label: "Fight an Elite",
+                effects: &[Effect::StartEventCombat { pool: EncounterPool::Elite, relic: true, upgraded_cards: true }],
+                condition: None,
+            },
+        ],
+    },
+    // BGNloth.java:52-151. The relic is picked in the constructor and not shown to the player.
+    EventInfo {
+        id: "BGNloth",
+        name: "N'loth",
+        options: &[
+            EventOptionInfo {
+                label: "Give a Random Relic (Choose a Rare Card)",
+                effects: &[Effect::LoseRandomTradeableRelic, Effect::ChooseRareCardReward],
+                condition: Some(EventCondition::HasTradeableRelic),
+            },
+            EventOptionInfo {
+                label: "Give a Potion (Random Rare Card)",
+                effects: &[Effect::ChoosePotionToLose { then: &[Effect::GainRandomRareCard] }],
+                condition: Some(EventCondition::HasPotion),
+            },
+            EventOptionInfo { label: "Leave", effects: &[], condition: None },
+        ],
+    },
+    // BGWeMeetAgain.java:55-170. Attacking has no effect on the player.
+    EventInfo {
+        id: "BGWeMeetAgain",
+        name: "We Meet Again!",
+        options: &[
+            EventOptionInfo { label: "Give 4 Gold (Relic)", effects: &[Effect::LoseGold(4), Effect::GainRandomRelic], condition: Some(EventCondition::MinGold(4)) },
+            EventOptionInfo { label: "Give a Relic (Relic)", effects: &[Effect::ChooseRelicToLose, Effect::GainRandomRelic], condition: Some(EventCondition::HasTradeableRelic) },
+            EventOptionInfo {
+                label: "Give a Card (Relic)",
+                effects: &[Effect::PurgeFromDeckOfRarity(UNCOMMON_OR_RARE), Effect::GainRandomRelic],
+                condition: Some(EventCondition::HasPurgeableCardOfRarity(UNCOMMON_OR_RARE)),
+            },
+            EventOptionInfo { label: "Attack", effects: &[], condition: None },
+        ],
+    },
+    // BGTheJoust.java:108-283. Any wager wins 6 Gold on a 4 or more. A wagered die relic or
+    // brew is gone before the roll.
+    EventInfo {
+        id: "BGTheJoust",
+        name: "The Joust",
+        options: &[
+            EventOptionInfo { label: "Bet 2 Gold (Win 6)", effects: &[Effect::LoseGold(2), JOUST_ROLL], condition: Some(EventCondition::MinGold(2)) },
+            EventOptionInfo { label: "Bet a Relic (Win 6 Gold)", effects: &[Effect::ChooseRelicToLose, JOUST_ROLL], condition: Some(EventCondition::HasTradeableRelic) },
+            EventOptionInfo { label: "Bet a Potion (Win 6 Gold)", effects: &[Effect::ChoosePotionToLose { then: &[] }, JOUST_ROLL], condition: Some(EventCondition::HasPotion) },
+            EventOptionInfo { label: "Leave", effects: &[], condition: None },
+        ],
+    },
+];
+
+const UNCOMMON_OR_RARE: &[CardRarity] = &[CardRarity::Uncommon, CardRarity::Rare];
+const LEAVE: EventOptionInfo = EventOptionInfo { label: "Leave", effects: &[], condition: None };
+// The second question still charges 1 HP each: only the cost of the reward already taken went up.
+const SKULL_POTION: EventOptionInfo = EventOptionInfo { label: "A Pick Me Up? (Lose 1 HP, Potion)", effects: &[Effect::LoseHP(1), Effect::DrawAndGainPotion], condition: None };
+const SKULL_GOLD: EventOptionInfo = EventOptionInfo { label: "Riches? (Lose 1 HP, 3 Gold)", effects: &[Effect::LoseHP(1), Effect::GainGold(3)], condition: None };
+const SKULL_CARD: EventOptionInfo = EventOptionInfo { label: "Success? (Lose 1 HP, Choose a Card)", effects: &[Effect::LoseHP(1), Effect::ChooseCardReward], condition: None };
+const JOUST_ROLL: Effect = Effect::EventDieRoll { seed: 0, auto_apply_relics: true, outcomes: &[
+    DieOutcome { min: 1, max: 3, effects: &[] },
+    DieOutcome { min: 4, max: 6, effects: &[Effect::GainGold(6)] },
+] };
+
 static OTHER_EVENTS: &[EventInfo] = &[
     // BGTombRedMask.java (Act 3 event): wearing BGRedMask grants 6 Gold; paying all gold grants a random relic.
     EventInfo {
@@ -177,10 +397,15 @@ static OTHER_EVENTS: &[EventInfo] = &[
 ];
 
 pub fn lookup(id: &str) -> Option<&'static EventInfo> {
-    ACT1_EVENTS.iter().chain(OTHER_EVENTS.iter()).find(|e| e.id == id)
+    ACT1_EVENTS.iter().chain(ACT2_EVENTS).chain(OTHER_EVENTS).find(|e| e.id == id)
 }
 
 /// Get all Act 1 event IDs.
 pub fn act1_event_ids() -> Vec<&'static str> {
     ACT1_EVENTS.iter().map(|e| e.id).collect()
+}
+
+/// Get all Act 2 event IDs (`BoardGame.java`: events registered for `BGTheCity`).
+pub fn act2_event_ids() -> Vec<&'static str> {
+    std::iter::once("BGWheel of Change").chain(ACT2_EVENTS.iter().map(|e| e.id)).collect()
 }
