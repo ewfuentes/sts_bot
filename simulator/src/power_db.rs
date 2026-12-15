@@ -14,15 +14,33 @@ pub enum Trigger {
     /// Fires at end of player turn AFTER in-hand end-of-turn cards (Combust, wildcard fallbacks, etc.).
     PlayerEndOfTurn,
     PlayerStartOfTurn,
+    /// Fires at the start of a monster's turn, before its move (`BGBeatOfDeathPower.atStartOfTurn`).
+    MonsterStartOfTurn,
     MonsterEndOfTurn,
+    /// Fires after all monsters act and before the player's next turn (`atEndOfRound`,
+    /// e.g. `BGZeroDamagePower`, `BGOrbWalkerPower`). Player and monster powers.
+    EndOfRound,
     OnGainBlock,
-    /// Monster took HP damage from any source (CurlUp).
+    /// Monster took HP damage from any source (CurlUp, Shifting). Carries unblocked damage as event value.
     MonsterOnDamaged,
-    /// Monster was hit by a player Attack card (Angry).
+    /// Monster was hit by a player Attack (NORMAL damage), even if fully blocked (`BGSpikerPower.onAttacked`).
+    MonsterOnHit,
+    /// Monster was hit by a player Attack card and lost HP (Angry).
     MonsterOnAttacked,
+    /// Monster took unblocked attack damage and still has > 0 HP (`BGReactivePower.onAttacked`).
+    MonsterOnAttackedSurvived,
+    /// Monster dealt unblocked non-thorns damage to the player (`BGPainfulStabsPower.onInflictDamage`).
+    MonsterDealtDamage,
     MonsterOnDeath,
     /// Player played a card of the given type (e.g. Skill triggers BGAnger, Attack triggers SharpHide).
     PlayerOnPlay { card_type: crate::card_db::CardType },
+    /// Player played any card (`AbstractPower.onAfterCardPlayed`, called from
+    /// `CardGroup.triggerOnOtherCardPlayed` inside `AbstractPlayer.useCard`).
+    /// Runs before the card's own queued effects. Player powers only.
+    PlayerOnPlayAny,
+    /// Fires after a played card's effects resolve (`AbstractPower.onAfterUseCard` in
+    /// `UseCardAction.update`). Player and monster powers.
+    PlayerAfterPlay,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +106,13 @@ pub const MAX_STRENGTH: i32 = 8;
 /// In a triggered `ApplyPower`, an amount replaced by minus the triggering
 /// power's amount (as 0 is replaced by its amount; `i16::MIN` removes the power).
 const NEGATED_AMOUNT: i16 = i16::MIN + 1;
+
+/// In a triggered effect, an amount replaced by the trigger's event value (e.g.
+/// damage dealt, for `BGShiftingPower` granting Block equal to damage taken).
+pub const EVENT_VALUE: i16 = i16::MIN + 2;
+
+/// Same as `EVENT_VALUE` for `u16`-parameterized effects (`MonsterBlock`).
+pub const EVENT_VALUE_U16: u16 = u16::MAX;
 
 static POWERS: &[PowerInfo] = &[
     PowerInfo {
@@ -386,16 +411,7 @@ static POWERS: &[PowerInfo] = &[
     },
     PowerInfo {
         id: "BGSplit",
-        triggers: &[TriggeredEffect {
-            trigger: Trigger::MonsterOnDeath,
-            effects: &[
-                Effect::SpawnMonster { id: "BGAcidSlime_L_Split", hp: 12, max_alive: 0 },
-                Effect::SpawnMonster { id: "BGAcidSlime_M", hp: 5, max_alive: 0 },
-                Effect::SpawnMonster { id: "BGSpikeSlime_M", hp: 5, max_alive: 0 },
-                Effect::MonsterEscape,
-            ],
-            front_effects: &[],
-        }],
+        triggers: &[],
         modifiers: &[],
         ..PowerInfo::DEFAULT
     },
@@ -444,6 +460,184 @@ static TEST_POWERS: &[PowerInfo] = &[
         modifiers: &[PowerModifier::PlayLimitFromAmount],
         stacking: StackingRule::Replace,
         keep_non_positive: true,
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_confusion",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::PlayerOnPlayAny,
+            effects: &[Effect::ApplyPower {
+                target: crate::effects::EffectTarget::_Self,
+                power_id: "__test_confusion",
+                amount: -1,
+            }],
+            front_effects: &[],
+        }],
+        modifiers: &[PowerModifier::CostOverrideFromAmount],
+        stacking: StackingRule::Replace,
+        keep_non_positive: true,
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_on_play_any_block",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::PlayerOnPlayAny,
+            effects: &[Effect::Block(0)],
+            front_effects: &[],
+        }],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_after_play_block",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::PlayerAfterPlay,
+            effects: &[Effect::Block(0)],
+            front_effects: &[],
+        }],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_after_play_countdown",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::PlayerAfterPlay,
+            effects: &[Effect::ApplyPower {
+                target: crate::effects::EffectTarget::_Self,
+                power_id: "__test_after_play_countdown",
+                amount: -1,
+            }],
+            front_effects: &[],
+        }],
+        modifiers: &[PowerModifier::PlayLimitFromAmount],
+        stacking: StackingRule::Add,
+        keep_non_positive: true,
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_after_play_monster_str",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::PlayerAfterPlay,
+            effects: &[Effect::ApplyPower {
+                target: crate::effects::EffectTarget::_Self,
+                power_id: "Strength",
+                amount: 0,
+            }],
+            front_effects: &[],
+        }],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_spiker",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::MonsterOnHit,
+            effects: &[],
+            front_effects: &[Effect::ApplyPower {
+                target: crate::effects::EffectTarget::Player,
+                power_id: "__test_spiker_procced",
+                amount: 0,
+            }],
+        }],
+        stacking: StackingRule::AddCapped(5),
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_spiker_procced",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::PlayerAfterPlay,
+            effects: &[
+                Effect::ThornsToPlayer(0),
+                Effect::ApplyPower {
+                    target: crate::effects::EffectTarget::_Self,
+                    power_id: "__test_spiker_procced",
+                    amount: i16::MIN,
+                },
+            ],
+            front_effects: &[],
+        }],
+        stacking: StackingRule::Replace,
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_reactive",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::MonsterOnAttackedSurvived,
+            effects: &[Effect::ApplyPower {
+                target: crate::effects::EffectTarget::_Self,
+                power_id: "Strength",
+                amount: 1,
+            }],
+            front_effects: &[],
+        }],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_shifting",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::MonsterOnDamaged,
+            effects: &[],
+            front_effects: &[Effect::Block(EVENT_VALUE)],
+        }],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_painful_stabs",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::MonsterDealtDamage,
+            effects: &[Effect::AddCardToPile {
+                card_id: "Dazed",
+                pile: crate::effects::Pile::Draw,
+                count: 1,
+            }],
+            front_effects: &[],
+        }],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_beat_of_death",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::MonsterStartOfTurn,
+            effects: &[Effect::ThornsToPlayer(0)],
+            front_effects: &[],
+        }],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_monster_sot_str",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::MonsterStartOfTurn,
+            effects: &[Effect::ApplyPower {
+                target: crate::effects::EffectTarget::_Self,
+                power_id: "Strength",
+                amount: 0,
+            }],
+            front_effects: &[],
+        }],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_zero_damage_eor",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::EndOfRound,
+            effects: &[Effect::ApplyPower {
+                target: crate::effects::EffectTarget::_Self,
+                power_id: "__test_zero_damage_eor",
+                amount: i16::MIN,
+            }],
+            front_effects: &[],
+        }],
+        keep_non_positive: true,
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_orb_walker_eor",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::EndOfRound,
+            effects: &[Effect::ApplyPower {
+                target: crate::effects::EffectTarget::_Self,
+                power_id: "Strength",
+                amount: 0,
+            }],
+            front_effects: &[],
+        }],
         ..PowerInfo::DEFAULT
     },
 ];
@@ -609,12 +803,12 @@ pub fn collect_all_triggered_effects(
     let mut result = TriggeredEffects { back: Vec::new(), front: Vec::new() };
 
     // Player powers
-    collect_from_powers(trigger, player_powers, ResolvedTarget::Player, &mut result);
+    collect_from_powers(trigger, player_powers, ResolvedTarget::Player, 0, &mut result);
 
     // Monster powers
     for (i, monster) in monsters.iter().enumerate() {
         if monster.state == crate::types::MonsterState::Alive {
-            collect_from_powers(trigger, &monster.powers, ResolvedTarget::Monster(i as u8), &mut result);
+            collect_from_powers(trigger, &monster.powers, ResolvedTarget::Monster(i as u8), 0, &mut result);
         }
     }
 
@@ -630,8 +824,19 @@ pub fn collect_triggered_effects(
     powers: &[crate::types::Power],
     owner: crate::effects::ResolvedTarget,
 ) -> TriggeredEffects {
+    collect_triggered_effects_with_value(trigger, powers, owner, 0)
+}
+
+/// Collect triggered effects from a single power source, passing a numeric
+/// `event_value` (e.g. damage dealt) that replaces `EVENT_VALUE` / `EVENT_VALUE_U16`.
+pub fn collect_triggered_effects_with_value(
+    trigger: Trigger,
+    powers: &[crate::types::Power],
+    owner: crate::effects::ResolvedTarget,
+    event_value: i32,
+) -> TriggeredEffects {
     let mut result = TriggeredEffects { back: Vec::new(), front: Vec::new() };
-    collect_from_powers(trigger, powers, owner, &mut result);
+    collect_from_powers(trigger, powers, owner, event_value, &mut result);
     result
 }
 
@@ -639,6 +844,7 @@ fn collect_from_powers(
     trigger: Trigger,
     powers: &[crate::types::Power],
     owner: crate::effects::ResolvedTarget,
+    event_value: i32,
     result: &mut TriggeredEffects,
 ) {
     for power in powers {
@@ -646,10 +852,10 @@ fn collect_from_powers(
             for te in info.triggers {
                 if te.trigger == trigger {
                     for effect in te.effects {
-                        result.back.push((substitute_amount(effect, power), owner));
+                        result.back.push((substitute_amount(effect, power, event_value), owner));
                     }
                     for effect in te.front_effects {
-                        result.front.push((substitute_amount(effect, power), owner));
+                        result.front.push((substitute_amount(effect, power, event_value), owner));
                     }
                 }
             }
@@ -658,14 +864,19 @@ fn collect_from_powers(
 }
 
 
-fn substitute_amount(effect: &Effect, power: &crate::types::Power) -> Effect {
+fn substitute_amount(effect: &Effect, power: &crate::types::Power, event_value: i32) -> Effect {
     let amt = power.amount;
     match effect {
         Effect::Block(0) => Effect::Block(amt as i16),
+        Effect::Block(EVENT_VALUE) => Effect::Block(event_value as i16),
         Effect::MonsterBlock(0) => Effect::MonsterBlock(amt as u16),
+        Effect::MonsterBlock(EVENT_VALUE_U16) => Effect::MonsterBlock(event_value.max(0) as u16),
         Effect::Draw(0) => Effect::Draw(amt as u8),
+        Effect::DamageFixed(EVENT_VALUE) => Effect::DamageFixed(event_value as i16),
         Effect::DamageFixedAll(0) => Effect::DamageFixedAll(amt as i16),
+        Effect::DamageFixedAll(EVENT_VALUE) => Effect::DamageFixedAll(event_value as i16),
         Effect::ThornsToPlayer(0) => Effect::ThornsToPlayer(amt as i16),
+        Effect::ThornsToPlayer(EVENT_VALUE) => Effect::ThornsToPlayer(event_value as i16),
         Effect::DamageFixedTargetSelect { amount: 0, reason: crate::screen::TargetReason::Pending } => {
             Effect::DamageFixedTargetSelect {
                 amount: amt as i16,
@@ -678,22 +889,21 @@ fn substitute_amount(effect: &Effect, power: &crate::types::Power) -> Effect {
         Effect::ApplyPower { target, power_id, amount: NEGATED_AMOUNT } => Effect::ApplyPower {
             target: *target, power_id, amount: -(amt as i16),
         },
+        Effect::ApplyPower { target, power_id, amount: EVENT_VALUE } => Effect::ApplyPower {
+            target: *target, power_id, amount: event_value as i16,
+        },
         other => other.clone(),
     }
 }
 
 /// Return a sorted list of all known power IDs.
-/// Preserves the exact list and order used by the network's embedding table:
-/// `Strength` is in `POWERS` for its stacking cap, but excluded here so the
-/// embedding table does not shift.
 pub fn all_power_ids() -> Vec<&'static str> {
     let mut ids: Vec<&str> = POWERS
         .iter()
         .map(|p| p.id)
-        .filter(|&id| id != "Strength")
         .collect();
     // Powers used in code but not in the POWERS table
-    for extra in &["BGWeakened", "LoseStrength"] {
+    for extra in &["BGVulnerable", "BGWeakened", "LoseStrength"] {
         if !ids.contains(extra) {
             ids.push(extra);
         }

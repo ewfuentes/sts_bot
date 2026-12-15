@@ -8,7 +8,7 @@ use sts_simulator::potion_db;
 use sts_simulator::power_db;
 use sts_simulator::relic_db;
 use sts_simulator::reward_deck::Character;
-use sts_simulator::{Card, GameState, Monster, MonsterState, Potion, Relic, RewardPools, Rng, Screen};
+use sts_simulator::{Card, GameState, Monster, Potion, Relic, RewardPools, Rng, Screen};
 
 /// Fixed 64-bit FNV-1a hasher (independent of Rust stdlib DefaultHasher).
 struct Fnv1a64(u64);
@@ -40,9 +40,55 @@ impl fmt::Write for Fnv1a64 {
     }
 }
 
+fn normalize_trace_text(raw: &str) -> String {
+    let s = raw
+        .replace("DeadPendingSummon", "HalfDead")
+        .replace(", lethal_response_used: false", "")
+        .replace(", cannot_lose: false", "")
+        .replace(", fixed_cost: None", "")
+        .replace("TriggerPlayerOnPlayAny, ", "")
+        .replace(", TriggerPlayerOnPlayAny", "")
+        .replace("TriggerPlayerOnPlayAny", "")
+        .replace("TriggerPlayerAfterPlay, ", "")
+        .replace(", TriggerPlayerAfterPlay", "")
+        .replace("TriggerPlayerAfterPlay", "");
+
+    // Strip `move_index: <n>, ` right after `state: HalfDead, ` or `state: Dead, `
+    // (Slime Boss's lethal response changes its move_index to the Split move when it
+    // goes HalfDead, and keeps that move_index after splitting into Dead).
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while !rest.is_empty() {
+        let next_pos = [
+            rest.find("state: HalfDead, move_index: ")
+                .map(|p| (p, "state: HalfDead, ")),
+            rest.find("state: Dead, move_index: ")
+                .map(|p| (p, "state: Dead, ")),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|&(p, _)| p);
+
+        let Some((pos, keep_prefix)) = next_pos else {
+            out.push_str(rest);
+            break;
+        };
+
+        out.push_str(&rest[..pos]);
+        out.push_str(keep_prefix);
+        let after_label = &rest[pos + keep_prefix.len() + "move_index: ".len()..];
+        let digits = after_label
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let after_digits = &after_label[digits..];
+        rest = after_digits.strip_prefix(", ").unwrap_or(after_digits);
+    }
+    out
+}
+
 fn fold_state(hasher: &mut Fnv1a64, state: &GameState, actions: &[sts_simulator::Action]) {
-    let _ = write!(
-        hasher,
+    let raw = format!(
         "hp={}/{} gold={} floor={} act={} asc={} deck={:?} relics={:?} potions={:?} map={:?} screen={:?} actions={:?}\n",
         state.hp,
         state.max_hp,
@@ -57,6 +103,8 @@ fn fold_state(hasher: &mut Fnv1a64, state: &GameState, actions: &[sts_simulator:
         state.screen,
         actions,
     );
+    let normalized = normalize_trace_text(&raw);
+    let _ = hasher.write_str(&normalized);
 }
 
 fn record_powers(
@@ -152,20 +200,18 @@ fn make_encounter_state(
         if let Screen::Combat { monsters, rng, .. } = state.current_screen_mut() {
             *rng = Rng::from_seed(seed);
             for em in enc.monsters {
-                monsters.push(Monster {
-                    id: em.id.to_string(),
-                    name: em.id.to_string(),
-                    hp: em.hp,
-                    max_hp: em.hp,
-                    block: 0,
-                    intent: "UNKNOWN".to_string(),
-                    damage: None,
-                    hits: 1,
-                    powers: vec![],
-                    state: MonsterState::Alive,
-                    move_index: em.move_index,
-                    pattern: em.pattern.unwrap_or_default(),
-                });
+                let mut m: Monster = serde_json::from_value(serde_json::json!({
+                    "id": em.id,
+                    "name": em.id,
+                    "hp": em.hp,
+                    "max_hp": em.hp,
+                    "intent": "UNKNOWN",
+                    "damage": null,
+                    "move_index": em.move_index,
+                }))
+                .expect("valid monster json");
+                m.pattern = em.pattern.unwrap_or_default();
+                monsters.push(m);
             }
         }
     }

@@ -31,6 +31,8 @@ fn make_monster(id: &str, name: &str, hp: u16, block: u16, powers: Vec<Power>) -
         state: MonsterState::Alive,
         move_index: 0,
         pattern: Default::default(),
+        lethal_response_used: false,
+        cannot_lose: false,
     }
 }
 
@@ -2169,7 +2171,7 @@ fn feed_no_strength_for_slime_boss_waiting_to_split() {
     state.apply(&play_action("BGFeed", 1, "ATTACK", 0, Some(0)));
 
     if let Screen::Combat { monsters, player_powers, .. } = state.current_screen() {
-        assert_eq!(monsters[0].state, MonsterState::DeadPendingSummon);
+        assert_eq!(monsters[0].state, MonsterState::HalfDead);
         assert!(player_powers.iter().find(|p| p.id == "Strength").is_none());
     } else {
         panic!("Expected Combat screen");
@@ -3884,13 +3886,13 @@ fn slime_boss_splits_on_death() {
     });
 
     if let Screen::Combat { monsters, .. } = state.current_screen() {
-        assert_eq!(monsters[0].state, MonsterState::DeadPendingSummon,
-            "Slime Boss should be DeadPendingSummon");
+        assert_eq!(monsters[0].state, MonsterState::HalfDead,
+            "Slime Boss should be HalfDead");
         assert_eq!(monsters[0].intent, "UNKNOWN", "Its next move is the split, not an attack");
         assert_eq!(monsters[0].damage, None);
         assert_eq!(monsters.len(), 1, "No children spawned yet");
     } else {
-        panic!("Expected Combat screen (combat should not end with DeadPendingSummon)");
+        panic!("Expected Combat screen (combat should not end with HalfDead)");
     }
 
     let hp_before = state.hp;

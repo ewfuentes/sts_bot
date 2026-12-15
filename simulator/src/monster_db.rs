@@ -94,6 +94,46 @@ impl Default for MovePattern {
     }
 }
 
+/// Condition for a monster's lethal response to trigger when reaching 0 HP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LethalCondition {
+    /// Always triggers (subject to `once`).
+    Always,
+    /// Triggers only while another monster with the same `id` is `Alive` (neither `Dead`
+    /// nor `HalfDead`). When this fails, this monster and all `HalfDead` monsters of the
+    /// same `id` die for real (`BGDarkling.damage`).
+    WhileOtherAliveSameId,
+}
+
+/// State behavior when a monster's lethal response triggers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LethalMode {
+    /// Transitions to `MonsterState::HalfDead` (not targetable; combat doesn't end;
+    /// takes its turn using whatever move is set). Used by Slime Boss, Awakened One, Darkling.
+    HalfDead,
+    /// Stays `MonsterState::Alive` (targetable) at 0 HP with `cannot_lose = true` until
+    /// `Effect::ClearMonsterCannotLose` resolves. Further hits while at 0 HP do nothing
+    /// and must not kill it (`cannotLose` until `CanLoseAction`). Used by Champ, Time Eater.
+    StillUp,
+}
+
+/// What happens when a monster reaches 0 HP instead of dying immediately.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LethalResponse {
+    pub condition: LethalCondition,
+    /// If true, fires at most once per monster instance; a second lethal hit kills normally.
+    pub once: bool,
+    pub mode: LethalMode,
+    /// Whether all powers on the monster are cleared when the response triggers
+    /// (`BGAwakenedOne.damage`, `BGDarkling.damage`).
+    pub clears_powers: bool,
+    /// Whether reaching 0 HP via this response counts as a kill for Feed (`BGFeedAction`:
+    /// true for Darkling, Awakened One, Champ, Time Eater; false for Slime Boss).
+    pub counts_as_kill: bool,
+    /// Effects queued (targeting this monster) when the response triggers.
+    pub effects: &'static [Effect],
+}
+
 /// Static definition of a monster type.
 pub struct MonsterInfo {
     pub id: &'static str,
@@ -101,6 +141,22 @@ pub struct MonsterInfo {
     pub pattern: MovePattern,
     /// Effects applied at the start of combat (pre-battle).
     pub starting_effects: &'static [Effect],
+    /// Optional response when this monster reaches 0 HP instead of dying normally.
+    pub lethal_response: Option<LethalResponse>,
+    /// Effects queued to the front (`addToTop`) when the die selects a given move index
+    /// (`BGSnecko.dieMove`). Pairs of `(move_index, effects)`.
+    pub die_select_effects: &'static [(u8, &'static [Effect])],
+}
+
+impl MonsterInfo {
+    pub const DEFAULT: Self = Self {
+        id: "",
+        moves: &[],
+        pattern: MovePattern::Fixed(0),
+        starting_effects: &[],
+        lethal_response: None,
+        die_select_effects: &[],
+    };
 }
 
 // ── Monster definitions ──
@@ -116,6 +172,7 @@ static MONSTERS: &[MonsterInfo] = &[
         ],
         pattern: MovePattern::Fixed(0),
         starting_effects: &[],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGCultist",
@@ -135,6 +192,7 @@ static MONSTERS: &[MonsterInfo] = &[
         starting_effects: &[
             Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Ritual", amount: 1 },
         ],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGJawWorm",
@@ -177,6 +235,7 @@ static MONSTERS: &[MonsterInfo] = &[
         // Encounters set each Jaw Worm's own order (encounter_db).
         pattern: MovePattern::DieRoll3([2, 1, 0]),
         starting_effects: &[],
+        ..MonsterInfo::DEFAULT
     },
     // ── Phase 1: Die-controlled monsters ──
     MonsterInfo {
@@ -200,6 +259,7 @@ static MONSTERS: &[MonsterInfo] = &[
         ],
         pattern: MovePattern::DieRoll3Pool(ACID_SLIME_M_ORDERS),
         starting_effects: &[],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGSpikeSlime_M",
@@ -225,6 +285,7 @@ static MONSTERS: &[MonsterInfo] = &[
         ],
         pattern: MovePattern::DieRoll3Pool(SPIKE_SLIME_M_ORDERS),
         starting_effects: &[],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGRedLouse",
@@ -245,6 +306,7 @@ static MONSTERS: &[MonsterInfo] = &[
         // Behavior "S21" (Strengthen, Chomp, Bite); encounters set each Red Louse's order.
         pattern: MovePattern::DieRoll3([1, 2, 0]),
         starting_effects: &[Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGCurlUp", amount: 2 }],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGGreenLouse",
@@ -264,6 +326,7 @@ static MONSTERS: &[MonsterInfo] = &[
         ],
         pattern: MovePattern::DieRoll3Pool(GREEN_LOUSE_ORDERS),
         starting_effects: &[Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGCurlUp", amount: 2 }],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGFungiBeast",
@@ -287,6 +350,7 @@ static MONSTERS: &[MonsterInfo] = &[
         // Behavior "21S" (Bite, Grow, Strengthen); encounters set each Fungi Beast's order.
         pattern: MovePattern::DieRoll3([0, 1, 2]),
         starting_effects: &[Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGSporeCloud", amount: 1 }],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGBlueSlaver",
@@ -314,6 +378,7 @@ static MONSTERS: &[MonsterInfo] = &[
         // behavior "W2d" (Stab 2, Sweep 2) isn't simulated.
         pattern: MovePattern::DieRoll3([0, 1, 2]),
         starting_effects: &[],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGRedSlaver",
@@ -340,6 +405,7 @@ static MONSTERS: &[MonsterInfo] = &[
         // Behavior "DV3": Entangle, Scrape, Stab
         pattern: MovePattern::DieRoll3([0, 1, 2]),
         starting_effects: &[],
+        ..MonsterInfo::DEFAULT
     },
     // ── Phase 2: Sequence/StateMachine/Escape monsters ──
     MonsterInfo {
@@ -356,6 +422,7 @@ static MONSTERS: &[MonsterInfo] = &[
         ],
         pattern: MovePattern::FirstThenRepeat { first: 0, repeat: 1 },
         starting_effects: &[],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGLooter",
@@ -378,6 +445,7 @@ static MONSTERS: &[MonsterInfo] = &[
         ],
         pattern: MovePattern::Sequence(&[0, 1, 2]),
         starting_effects: &[],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGGremlinSneaky",
@@ -389,6 +457,7 @@ static MONSTERS: &[MonsterInfo] = &[
         ],
         pattern: MovePattern::Fixed(0),
         starting_effects: &[],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGGremlinAngry",
@@ -400,6 +469,7 @@ static MONSTERS: &[MonsterInfo] = &[
         ],
         pattern: MovePattern::Fixed(0),
         starting_effects: &[Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Angry", amount: 1 }],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGGremlinFat",
@@ -411,6 +481,7 @@ static MONSTERS: &[MonsterInfo] = &[
         ],
         pattern: MovePattern::Fixed(0),
         starting_effects: &[],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGGremlinWizard",
@@ -426,6 +497,7 @@ static MONSTERS: &[MonsterInfo] = &[
         ],
         pattern: MovePattern::FirstThenRepeat { first: 0, repeat: 1 },
         starting_effects: &[],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGSentry",
@@ -446,6 +518,7 @@ static MONSTERS: &[MonsterInfo] = &[
         // Each Sentry's order comes from its encounter (behaviors "3D", "D3", "2D").
         pattern: MovePattern::DieRoll2([2, 0]),
         starting_effects: &[],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGLagavulin",
@@ -479,6 +552,7 @@ static MONSTERS: &[MonsterInfo] = &[
             ],
         },
         starting_effects: &[],
+        ..MonsterInfo::DEFAULT
     },
     // ── Phase 3: Bosses ──
     MonsterInfo {
@@ -537,6 +611,7 @@ static MONSTERS: &[MonsterInfo] = &[
         ],
         pattern: MovePattern::Sequence(&[0, 1, 2, 3, 4, 5]),
         starting_effects: &[],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGTheGuardian",
@@ -586,6 +661,7 @@ static MONSTERS: &[MonsterInfo] = &[
             ],
         },
         starting_effects: &[],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGSlimeBoss",
@@ -607,9 +683,28 @@ static MONSTERS: &[MonsterInfo] = &[
                 name: "Slam",
                 effects: &[Effect::Damage(6)],
             },
+            // Move 3: Split (chosen by lethal_response when Slime Boss reaches 0 HP; BGSlimeBoss.takeTurn case 4)
+            MonsterMove {
+                name: "Split",
+                effects: &[
+                    Effect::SpawnMonster { id: "BGAcidSlime_L_Split", hp: 12, max_alive: 0 },
+                    Effect::SpawnMonster { id: "BGAcidSlime_M", hp: 5, max_alive: 0 },
+                    Effect::SpawnMonster { id: "BGSpikeSlime_M", hp: 5, max_alive: 0 },
+                    Effect::MonsterEscape,
+                ],
+            },
         ],
         pattern: MovePattern::Sequence(&[0, 1, 2]),
         starting_effects: &[Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGSplit", amount: 1 }],
+        lethal_response: Some(LethalResponse {
+            condition: LethalCondition::Always,
+            once: false,
+            mode: LethalMode::HalfDead,
+            clears_powers: false,
+            counts_as_kill: false,
+            effects: &[Effect::SetMonsterMove(3)],
+        }),
+        ..MonsterInfo::DEFAULT
     },
     // The mod's BGAcidSlime_L has two versions, selected by its `hard` constructor flag.
     // Here they are separate monsters: BGAcidSlime_L (the Large Slime encounter) and
@@ -637,6 +732,7 @@ static MONSTERS: &[MonsterInfo] = &[
         ],
         pattern: MovePattern::Sequence(&[0, 1, 2]),
         starting_effects: &[],
+        ..MonsterInfo::DEFAULT
     },
     MonsterInfo {
         id: "BGAcidSlime_L_Split",
@@ -663,6 +759,146 @@ static MONSTERS: &[MonsterInfo] = &[
         ],
         pattern: MovePattern::DieRoll3Pool(ACID_SLIME_L_SPLIT_ORDERS),
         starting_effects: &[],
+        ..MonsterInfo::DEFAULT
+    },
+];
+
+#[cfg(test)]
+static TEST_MONSTERS: &[MonsterInfo] = &[
+    // Models BGChamp / BGTimeEater: once-only "still up" lethal response that heals,
+    // buffs, clears cannot_lose, and switches move.
+    MonsterInfo {
+        id: "__test_still_up_once",
+        moves: &[
+            MonsterMove {
+                name: "Phase 1 Hit",
+                effects: &[Effect::Damage(2)],
+            },
+            MonsterMove {
+                name: "Phase 2 Hit",
+                effects: &[Effect::Damage(5)],
+            },
+        ],
+        pattern: MovePattern::StateMachine {
+            states: &[
+                SmState { move_index: 0, next_state: 0, triggers: &[] },
+                SmState { move_index: 1, next_state: 1, triggers: &[] },
+            ],
+        },
+        lethal_response: Some(LethalResponse {
+            condition: LethalCondition::Always,
+            once: true,
+            mode: LethalMode::StillUp,
+            clears_powers: false,
+            counts_as_kill: true,
+            effects: &[
+                Effect::MonsterHeal(10),
+                Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 },
+                Effect::ClearMonsterCannotLose,
+                Effect::SetMonsterMove(1),
+            ],
+        }),
+        ..MonsterInfo::DEFAULT
+    },
+    // Models BGAwakenedOne: once-only HalfDead lethal response that clears powers and
+    // transitions to a Rebirth move which revives and enters Form 2.
+    MonsterInfo {
+        id: "__test_half_dead_once",
+        moves: &[
+            MonsterMove {
+                name: "Form 1",
+                effects: &[Effect::Damage(3)],
+            },
+            MonsterMove {
+                name: "Rebirth",
+                effects: &[
+                    Effect::ReviveMonster(10),
+                    Effect::SetMonsterMove(2),
+                ],
+            },
+            MonsterMove {
+                name: "Form 2",
+                effects: &[Effect::Damage(7)],
+            },
+        ],
+        pattern: MovePattern::StateMachine {
+            states: &[
+                SmState { move_index: 0, next_state: 0, triggers: &[] },
+                SmState { move_index: 1, next_state: 2, triggers: &[] },
+                SmState { move_index: 2, next_state: 2, triggers: &[] },
+            ],
+        },
+        lethal_response: Some(LethalResponse {
+            condition: LethalCondition::Always,
+            once: true,
+            mode: LethalMode::HalfDead,
+            clears_powers: true,
+            counts_as_kill: true,
+            effects: &[Effect::SetMonsterMove(1)],
+        }),
+        ..MonsterInfo::DEFAULT
+    },
+    // Models BGDarkling: repeatable HalfDead response while another same-ID monster is Alive.
+    MonsterInfo {
+        id: "__test_darkling",
+        moves: &[
+            MonsterMove {
+                name: "Attack",
+                effects: &[Effect::Damage(2)],
+            },
+            MonsterMove {
+                name: "Regrow",
+                effects: &[
+                    Effect::ReviveMonster(4),
+                    Effect::SetMonsterMove(0),
+                ],
+            },
+        ],
+        pattern: MovePattern::Fixed(0),
+        lethal_response: Some(LethalResponse {
+            condition: LethalCondition::WhileOtherAliveSameId,
+            once: false,
+            mode: LethalMode::HalfDead,
+            clears_powers: true,
+            counts_as_kill: true,
+            effects: &[Effect::SetMonsterMove(1)],
+        }),
+        ..MonsterInfo::DEFAULT
+    },
+    // Models BGSnecko: die-select effects queued via addToTop whenever die sets/changes move.
+    MonsterInfo {
+        id: "__test_snecko",
+        moves: &[
+            MonsterMove { name: "Bite 3", effects: &[Effect::Damage(3)] },
+            MonsterMove { name: "Bite 5", effects: &[Effect::Damage(5)] },
+            MonsterMove { name: "Bite 2", effects: &[Effect::Damage(2)] },
+        ],
+        pattern: MovePattern::DieRoll3([0, 1, 2]),
+        die_select_effects: &[
+            (0, &[Effect::ApplyPower { target: EffectTarget::Player, power_id: "__test_confusion", amount: 2 }]),
+            (1, &[Effect::ApplyPower { target: EffectTarget::Player, power_id: "__test_confusion", amount: 1 }]),
+            (2, &[Effect::ApplyPower { target: EffectTarget::Player, power_id: "__test_confusion", amount: 3 }]),
+        ],
+        ..MonsterInfo::DEFAULT
+    },
+    // Models BGSphericGuardian + generic move effect routing (MonsterHeal in a move, Barricade).
+    MonsterInfo {
+        id: "__test_barricade_healer",
+        moves: &[
+            MonsterMove {
+                name: "Defend And Heal",
+                effects: &[
+                    Effect::MonsterBlock(3),
+                    Effect::MonsterHeal(2),
+                ],
+            },
+        ],
+        pattern: MovePattern::Fixed(0),
+        starting_effects: &[
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Barricade", amount: 1 },
+            Effect::MonsterBlock(5),
+        ],
+        ..MonsterInfo::DEFAULT
     },
 ];
 
@@ -681,7 +917,14 @@ pub const SPIKE_SLIME_M_ORDERS: &[[u8; 3]] = &[[2, 1, 0], [0, 2, 1], [1, 0, 2], 
 pub const GREEN_LOUSE_ORDERS: &[[u8; 3]] = &[[0, 1, 2], [2, 0, 1]];
 
 pub fn lookup(id: &str) -> Option<&'static MonsterInfo> {
-    MONSTERS.iter().find(|m| m.id == id)
+    if let Some(info) = MONSTERS.iter().find(|m| m.id == id) {
+        return Some(info);
+    }
+    #[cfg(test)]
+    if let Some(info) = TEST_MONSTERS.iter().find(|m| m.id == id) {
+        return Some(info);
+    }
+    None
 }
 
 /// Return a sorted list of all known monster IDs.

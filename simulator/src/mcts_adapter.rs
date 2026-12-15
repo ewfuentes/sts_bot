@@ -50,6 +50,8 @@ pub fn make_combat_state(seed: u64, encounter_id: &str) -> StsGameState {
                     // The encounter's own move order; the default is filled in from
                     // monster_db when the combat starts.
                     pattern: em.pattern.unwrap_or_default(),
+                    lethal_response_used: false,
+                    cannot_lose: false,
                 });
             }
         }

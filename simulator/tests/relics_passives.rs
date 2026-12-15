@@ -41,6 +41,8 @@ fn make_monster(id: &str, hp: u16) -> Monster {
         state: MonsterState::Alive,
         move_index: 0,
         pattern: Default::default(),
+        lethal_response_used: false,
+        cannot_lose: false,
     }
 }
 

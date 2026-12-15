@@ -46,9 +46,10 @@ fn default_hits() -> u8 {
 #[serde(rename_all = "snake_case")]
 pub enum MonsterState {
     Alive,
-    /// At 0 HP but has pending death triggers (e.g. BGSplit summons).
-    /// Not targetable, doesn't act, but combat doesn't end.
-    DeadPendingSummon,
+    /// At 0 HP but still in combat until its next turn/revive (e.g. Slime Boss split,
+    /// Awakened One rebirth, Darkling regrow). Not targetable; combat doesn't end.
+    #[serde(alias = "dead_pending_summon")]
+    HalfDead,
     /// Fully removed from combat (dead or escaped).
     Dead,
 }
@@ -91,6 +92,13 @@ pub struct Monster {
         with = "move_order"
     )]
     pub pattern: crate::monster_db::MovePattern,
+    /// True once a `once: true` lethal response (Champ, Time Eater, Awakened One) has fired.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lethal_response_used: bool,
+    /// True while a "still up" lethal response is pending resolution (Champ, Time Eater:
+    /// stays Alive/targetable at 0 HP until `ClearMonsterCannotLose` / `CanLoseAction`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cannot_lose: bool,
 }
 
 /// Serde for `Monster.pattern`: DieRoll2/DieRoll3 as their index array, nothing otherwise.
