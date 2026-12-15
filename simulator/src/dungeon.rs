@@ -278,10 +278,10 @@ fn act2_boss_pool() -> Vec<&'static str> { encounter_db::encounter_pool(2, Encou
 
 fn act2_event_pool() -> Vec<&'static str> { crate::event_db::act2_event_ids() }
 
-// Act 3: stand-ins except the hallway pool (replaced in Batches 8-9).
 fn act3_strong_pool() -> Vec<&'static str> { encounter_db::encounter_pool(3, EncounterPool::Strong) }
-fn act3_standin_elite_pool() -> Vec<&'static str> { act1_elite_pool() }
-fn act3_standin_boss_pool() -> Vec<&'static str> { act1_boss_pool() }
+fn act3_elite_pool() -> Vec<&'static str> { encounter_db::encounter_pool(3, EncounterPool::Elite) }
+fn act3_boss_pool() -> Vec<&'static str> { encounter_db::encounter_pool(3, EncounterPool::Boss) }
+// Act 3's events are stand-ins (replaced in Batch 9).
 fn act3_standin_event_pool() -> Vec<&'static str> { act1_event_pool() }
 
 static ACT_SPECS: [(u8, ActMapSpec); 3] = [
@@ -305,8 +305,8 @@ static ACT_SPECS: [(u8, ActMapSpec); 3] = [
         layouts: ACT3_LAYOUTS,
         weak_pool: no_weak_pool,
         strong_pool: act3_strong_pool,
-        elite_pool: act3_standin_elite_pool,
-        boss_pool: act3_standin_boss_pool,
+        elite_pool: act3_elite_pool,
+        boss_pool: act3_boss_pool,
         event_pool: act3_standin_event_pool,
     }),
 ];

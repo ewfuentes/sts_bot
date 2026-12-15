@@ -80,6 +80,12 @@ pub struct CardInfo {
     pub starter: bool,
     /// One of the colorless deck's cards (`BGColorless`), not a class card.
     pub colorless: bool,
+    /// Plays itself when drawn, if the player has the energy (`triggerWhenDrawn` queueing
+    /// `AttemptAutoplayCardAction`): Void.
+    pub autoplays_when_drawn: bool,
+    /// Vanishes instead of going to the exhaust pile (`CardDisappearsOnExhaust`). The exhaust
+    /// still counts for everything that reacts to one.
+    pub disappears_on_exhaust: bool,
     /// Effects when this card is removed from the deck by
     /// Effect::RemoveCardFromDeck (purge, transform, Bonfire): Parasite.
     pub on_remove_from_deck: Option<&'static [Effect]>,
@@ -118,6 +124,8 @@ impl CardInfo {
             retain: false,
             starter: false,
             colorless: false,
+            autoplays_when_drawn: false,
+            disappears_on_exhaust: false,
             on_remove_from_deck: None,
             upgraded_cost: None,
             upgraded_effects: None,
@@ -176,6 +184,16 @@ impl CardInfo {
     const fn colorless(mut self, rarity: CardRarity) -> Self {
         self.colorless = true;
         self.rarity = rarity;
+        self
+    }
+
+    const fn autoplays_when_drawn(mut self) -> Self {
+        self.autoplays_when_drawn = true;
+        self
+    }
+
+    const fn disappears_on_exhaust(mut self) -> Self {
+        self.disappears_on_exhaust = true;
         self
     }
 
@@ -702,6 +720,11 @@ static CARD_DB: LazyLock<HashMap<&'static str, CardInfo>> = LazyLock::new(|| {
             .on_end_of_turn_in_hand(&[DamageFixed(1)]),
         CardInfo::new("BGSlimed", 1, CardType::Status, CardTarget::None, &[])
             .exhaust(),
+        // Void: not Ethereal, unlike the base game's.
+        CardInfo::new("BGVoidCard", 1, CardType::Status, CardTarget::None, &[])
+            .exhaust()
+            .autoplays_when_drawn()
+            .disappears_on_exhaust(),
         CardInfo::new("AscendersBane", -2, CardType::Curse, CardTarget::None, &[])
             .ethereal(),
         // Board game curses (BGCurse/*.java). Cost -2 = unplayable.

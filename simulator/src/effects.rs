@@ -124,8 +124,9 @@ pub enum Effect {
         power_id: StaticStr,
     },
     /// Reduce by 1 the player's first instance of `power_id` whose amount is `amount`, and remove
-    /// it at 0 (`ReducePowerAction` on one `BGTheBombPower`). For powers that keep several
-    /// instances (`StackingRule::Separate`). In a trigger, `amount: 0` becomes the power's amount.
+    /// it at 0 (`ReducePowerAction` on one `BGTheBombPower`), unless it is `keep_non_positive`
+    /// (`BGTimeWarpPower`). Finds the right one of several instances (`StackingRule::Separate`).
+    /// In a trigger, `amount: 0` becomes the power's amount.
     ReducePowerInstance {
         #[serde(deserialize_with = "static_data::str")]
         power_id: StaticStr,
@@ -462,6 +463,10 @@ pub enum Effect {
     /// `ExhaustCard` for an Ethereal card while the hand is discarded at the end of the turn
     /// (`TriggerCondition::DiscardingHand`).
     ExhaustEtherealCard { card: crate::types::Card },
+    /// A drawn card plays itself if it is still in hand and the player has the energy for its
+    /// printed cost (`AttemptAutoplayCardAction`, `CardInfo::autoplays_when_drawn`). The energy
+    /// is lost even if the card is already queued by something else (Havoc).
+    AttemptAutoplay { card: crate::types::Card },
     /// Draw exactly one card from the draw pile into hand.
     /// If the draw pile is empty, queues ShuffleDiscardIntoDraw + re-queues self.
     /// After drawing, checks for on-draw power triggers (Evolve, FireBreathing).
@@ -639,7 +644,8 @@ pub enum Effect {
     /// Replace a monster's move pattern, update its move for the current die roll/turn,
     /// and refresh its displayed intent (`BGCenturion.furyBuff` -> `DieMoveAction`).
     SetMonsterPattern(crate::monster_db::MovePattern),
-    /// Heal an alive monster by up to `amount`, capped at `max_hp`.
+    /// Heal an alive monster by up to `amount`, capped at `max_hp`. In a boss fight the amount
+    /// is scaled by `boss_hp_scale`, like the monsters' HP.
     MonsterHeal(u16),
     /// Heal an alive monster to full `max_hp` (respects `boss_hp_scale`;
     /// `BGChamp.die` -> `HealAction(this, this, this.maxHealth)`).
@@ -650,6 +656,22 @@ pub enum Effect {
     /// Revive a `HalfDead` monster back to `Alive`, healing it by the given HP (capped at
     /// `max_hp`).
     ReviveMonster(u16),
+    /// Queue `then` in front if a monster with this ID is `Alive`, else `otherwise`
+    /// (`BGReptomancer.takeTurn` case 1).
+    IfMonsterAlive {
+        #[serde(deserialize_with = "static_data::str")]
+        monster_id: StaticStr,
+        #[serde(deserialize_with = "static_data::slice")]
+        then: &'static [Effect],
+        #[serde(deserialize_with = "static_data::slice")]
+        otherwise: &'static [Effect],
+    },
+    /// Take every card out of the card queue without playing it (`ClearCardQueueAction`,
+    /// `BGAwakenedOne.damage`). Cards still in hand stay there; the others are gone. A copy
+    /// that is only scheduled (`ScheduleFollowUp`) isn't in the queue yet.
+    ClearCardQueue,
+    /// Fire `Trigger::PlayerLostPowerCard` (`BGTheBombPower.atEndOfTurnPreEndTurnCards`).
+    TriggerPlayerLostPowerCard,
     /// The monster kills itself (`SuicideAction`): straight to 0 HP and `Dead`, past Block and
     /// any lethal response, with its on-death effects.
     MonsterSuicide,

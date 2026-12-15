@@ -437,6 +437,53 @@ static ACT3_STRONG: &[EncounterInfo] = &[
     },
 ];
 
+/// `BGTheBeyond.generateElites`, `BoardGame.java:704-712`.
+static ACT3_ELITE: &[EncounterInfo] = &[
+    EncounterInfo {
+        id: "BoardGame:Giant Head",
+        monsters: &[EncounterMonster { id: "BGGiantHead", hp: 80, move_index: 0, pattern: None, x: None }],
+        pool_spawn: None,
+    },
+    EncounterInfo {
+        id: "BoardGame:Nemesis",
+        monsters: &[EncounterMonster { id: "BGNemesis", hp: 30, move_index: 0, pattern: None, x: None }],
+        pool_spawn: None,
+    },
+    EncounterInfo {
+        id: "BoardGame:Reptomancer",
+        // Summons BGSnakeDagger at 210 and -220.
+        monsters: &[EncounterMonster { id: "BGReptomancer", hp: 35, move_index: 0, pattern: None, x: Some(-20) }],
+        pool_spawn: None,
+    },
+];
+
+/// `BGTheBeyond.initializeBoss`, `BoardGame.java:713-723`. The boss list and the rewards list
+/// use the base game's keys, without "BoardGame:".
+static ACT3_BOSS: &[EncounterInfo] = &[
+    EncounterInfo {
+        id: "Awakened One",
+        monsters: &[
+            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGAwakenedOne", hp: 50, move_index: 0, pattern: None, x: None },
+        ],
+        pool_spawn: None,
+    },
+    EncounterInfo {
+        id: "Time Eater",
+        monsters: &[EncounterMonster { id: "BGTimeEater", hp: 60, move_index: 0, pattern: None, x: None }],
+        pool_spawn: None,
+    },
+    EncounterInfo {
+        id: "Donu and Deca",
+        monsters: &[
+            EncounterMonster { id: "BGDeca", hp: 50, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGDonu", hp: 50, move_index: 0, pattern: None, x: None },
+        ],
+        pool_spawn: None,
+    },
+];
+
 /// Exact per-encounter rewards from `BoardGame/monsters/MonsterGroupRewardsList.java`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncounterRewards {
@@ -499,29 +546,19 @@ pub fn rewards_for(id: &str) -> Option<EncounterRewards> {
 }
 
 pub fn is_elite(id: &str) -> bool {
-    ACT1_ELITE.iter().chain(ACT2_ELITE.iter()).any(|e| e.id == id)
-        || matches!(
-            id,
-            "UNKNOWN_ELITE"
-                | "BoardGame:Giant Head"
-                | "BoardGame:Nemesis"
-                | "BoardGame:Reptomancer"
-                | "BoardGame:Shield and Spear"
-        )
+    ACT1_ELITE.iter().chain(ACT2_ELITE.iter()).chain(ACT3_ELITE.iter()).any(|e| e.id == id)
+        || matches!(id, "UNKNOWN_ELITE" | "BoardGame:Shield and Spear")
         || id.contains("Elite")
 }
 
 pub fn is_boss(id: &str) -> bool {
-    ACT1_BOSS.iter().chain(ACT2_BOSS.iter()).any(|e| e.id == id)
+    ACT1_BOSS.iter().chain(ACT2_BOSS.iter()).chain(ACT3_BOSS.iter()).any(|e| e.id == id)
         || matches!(
             id,
             "UNKNOWN_BOSS"
                 | "The Guardian"
                 | "Hexaghost"
                 | "Slime Boss"
-                | "Time Eater"
-                | "Awakened One"
-                | "Donu and Deca"
                 | "The Heart"
         )
         || id.contains("BOSS")
@@ -536,6 +573,8 @@ pub fn lookup(id: &str) -> Option<&'static EncounterInfo> {
         .chain(ACT2_ELITE.iter())
         .chain(ACT2_BOSS.iter())
         .chain(ACT3_STRONG.iter())
+        .chain(ACT3_ELITE.iter())
+        .chain(ACT3_BOSS.iter())
         .find(|e| e.id == id)
 }
 
@@ -550,6 +589,8 @@ pub fn encounter_pool(act: u8, pool: EncounterPool) -> Vec<&'static str> {
         (2, EncounterPool::Elite) => ACT2_ELITE,
         (2, EncounterPool::Boss) => ACT2_BOSS,
         (3, EncounterPool::Strong) => ACT3_STRONG,
+        (3, EncounterPool::Elite) => ACT3_ELITE,
+        (3, EncounterPool::Boss) => ACT3_BOSS,
         _ => return vec![],
     };
     encounters.iter().map(|e| e.id).collect()

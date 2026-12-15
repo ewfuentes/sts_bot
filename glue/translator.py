@@ -209,6 +209,15 @@ def _translate_player_power(power):
     return {"id": pid, "amount": amount}
 
 
+def _translate_monster_power(power):
+    """A power as the simulator names it."""
+    if power["id"] == "BGIntangible":
+        # Nemesis's BGIntangiblePower shares this ID with the player's power. The simulator keeps
+        # the number of ends of round left, which justApplied tells.
+        return {"id": "BGIntangiblePower", "amount": 2 if power.get("just_applied") else 1}
+    return {"id": power["id"], "amount": power.get("amount", 0)}
+
+
 def _clickable_relic_usable(relic, game):
     """Mirror the simulator's clickable-relic usability / no-op gates on live CommunicationMod JSON."""
     rid = relic.get("id", "")
@@ -830,7 +839,7 @@ def _translate_combat(game):
             "intent": m.get("intent", "UNKNOWN"),
             "damage": m.get("move_adjusted_damage", m.get("move_base_damage")),
             "hits": m.get("move_hits", 1),
-            "powers": [{"id": p["id"], "amount": p.get("amount", 0)} for p in m.get("powers", [])],
+            "powers": [_translate_monster_power(p) for p in m.get("powers", [])],
             "is_gone": m.get("is_gone", False),
         }
         for m in combat.get("monsters", [])

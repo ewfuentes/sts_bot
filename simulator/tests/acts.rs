@@ -600,23 +600,29 @@ fn act3_boss_rewards_without_and_with_white_beast_statue() {
     assert_eq!(s_no_wb.act, 3);
 
     s_no_wb.relics.push(make_relic("BGGolden Idol", -1));
-    // Give a 1-card Attack deck so turn 1 always draws an Attack to kill the 1-HP boss
+    // Give a 1-card Attack deck so turn 1 always draws an Attack to kill both 1-HP bosses
     // via normal Effect::CombatOver (exercising both Act 3 boss rewards and Golden Idol).
+    // Donu and Deca, because the other two bosses have a second life.
+    let mut nodes = s_no_wb.map.as_ref().unwrap().nodes.to_vec();
+    for node in nodes.iter_mut().filter(|n| n.kind == MapNodeKind::Boss) {
+        node.encounter = Some("Donu and Deca".to_string());
+    }
+    s_no_wb.map = Some(ActMap::new(nodes));
     s_no_wb.deck = vec![Card {
-        id: "BGStrike_R".to_string(),
-        name: "Strike".to_string(),
-        cost: 1,
+        id: "BGImmolate".to_string(),
+        name: "Immolate".to_string(),
+        cost: 2,
         card_type: "ATTACK".to_string(),
         upgraded: false,
     }];
     let gold_before = s_no_wb.gold;
     enter_boss_fight(&mut s_no_wb);
-    let strike_action = s_no_wb
+    let attack_action = s_no_wb
         .available_actions()
         .into_iter()
         .find(|a| matches!(a, Action::PlayCard { card, .. } if card.card_type == "ATTACK"))
-        .expect("1-card Attack deck must draw Strike on turn 1");
-    s_no_wb.apply(&strike_action);
+        .expect("1-card Attack deck must draw Immolate on turn 1");
+    s_no_wb.apply(&attack_action);
     assert!(
         matches!(s_no_wb.current_screen(), Screen::GameOver { victory: true }),
         "Act 3 boss without White Beast Statue must go straight to victory, got {:?}",

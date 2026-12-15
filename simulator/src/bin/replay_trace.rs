@@ -520,10 +520,13 @@ fn main() {
     let encounters = act1_encounters();
     // The "random_deck" groups keep to the class cards, so their hashes stay comparable with
     // those from before the colorless cards. "colorless_deck" decks mix in colorless cards,
-    // about half of each deck.
+    // about half of each deck. Void is left out of both for the same reason: only the Awakened
+    // One gives it.
     let colorless_cards = card_db::colorless_card_ids();
-    let class_cards: Vec<&str> =
-        card_db::all_card_ids().into_iter().filter(|id| !colorless_cards.contains(id)).collect();
+    let class_cards: Vec<&str> = card_db::all_card_ids()
+        .into_iter()
+        .filter(|id| !colorless_cards.contains(id) && *id != "BGVoidCard")
+        .collect();
     let mixed_cards = [&class_cards[..], &colorless_cards.repeat(class_cards.len() / colorless_cards.len())].concat();
     let all_relics = relic_db::implemented_relic_ids();
     let all_potions = potion_db::all_potion_ids();
@@ -593,6 +596,23 @@ fn main() {
     }
     for seed in 0..games_per_kind {
         jobs.push(Job::FullActs { final_act: 3, seed, hp: Some(500) });
+    }
+    let mut act3_elites_and_bosses = encounter_db::encounter_pool(3, EncounterPool::Elite);
+    act3_elites_and_bosses.extend(encounter_db::encounter_pool(3, EncounterPool::Boss));
+    for &enc_id in &act3_elites_and_bosses {
+        for seed in 0..games_per_kind {
+            jobs.push(Job::Encounter { enc_id, seed });
+        }
+    }
+    for &enc_id in &act3_elites_and_bosses {
+        for seed in 0..games_per_kind {
+            jobs.push(Job::RandomDeck { enc_id, seed });
+        }
+    }
+    for &enc_id in &act3_elites_and_bosses {
+        for seed in 0..games_per_kind {
+            jobs.push(Job::ColorlessDeck { enc_id, seed });
+        }
     }
 
     // Parallel execution with deterministic output order (Rayon preserves input order on collect).
