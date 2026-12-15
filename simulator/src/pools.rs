@@ -264,14 +264,9 @@ pub const WATCHER_RARES: &[&str] = &[
     "BGWish",
 ];
 
-pub const COLORLESS_COMMONS: &[&str] = &[
-    "BGBurn",
-    "BGDazed",
-    "BGDistilledChaosChoice",
-    "BGSlimed",
-    "BGVoidCard",
-    "BGXCostChoice",
-];
+// The colorless deck (AbstractBGDungeon.initializeCardPools): the registered Uncommon and Rare
+// BGColorless cards that aren't statuses. BGGoldenTicket is Rare and colorless too, but
+// BGGoldenTicket.java stops the mod registering it (the AutoAdd patch at lines 89-110).
 pub const COLORLESS_UNCOMMONS: &[&str] = &[
     "BGBlind",
     "BGDarkShackles",
@@ -293,7 +288,6 @@ pub const COLORLESS_UNCOMMONS: &[&str] = &[
 ];
 pub const COLORLESS_RARES: &[&str] = &[
     "BGApotheosis",
-    "BGGoldenTicket",
     "BGHandOfGreed",
     "BGMaster of Strategy",
     "BGMayhem",

@@ -131,6 +131,12 @@ pub enum Action {
         #[serde(default)]
         clickable_index: u8,
     },
+    /// Right-click a clickable power (`AbstractBGPower.onRightClick`, e.g. Mayhem).
+    /// `power_index` is its position among the player's powers.
+    UsePower {
+        power_index: u8,
+        power_id: String,
+    },
     /// Explicitly lock in the tentative combat die roll to `roll` (1..=6),
     /// consuming The Abacus, Toolbox, or Gambler's Brew if `roll != initial_die_roll`.
     LockInDie {
@@ -180,6 +186,8 @@ impl Action {
             Action::UsePotion { slot, .. } => format!("potion use {}", slot),
             Action::DiscardPotion { slot } => format!("potion discard {}", slot),
             Action::UseRelic { clickable_index, .. } => format!("relic {}", clickable_index),
+            // CommunicationMod needs a "power" command for this, like "relic" and "lock_die".
+            Action::UsePower { power_index, .. } => format!("power {}", power_index),
             Action::LockInDie { roll } => format!("lock_die {}", roll),
             Action::Proceed => "proceed".to_string(),
             Action::Skip => "skip".to_string(),

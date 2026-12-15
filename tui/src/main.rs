@@ -889,6 +889,7 @@ fn format_action(action: &Action, state: &GameState) -> String {
         }
         Action::UsePotion { label, .. } => format!("Use {}", label),
         Action::UseRelic { relic_id, .. } => format!("Use relic: {}", relic_id),
+        Action::UsePower { power_id, .. } => format!("Use power: {}", power_id),
         Action::LockInDie { roll } => format!("Lock in die: {}", roll),
         Action::Proceed => "Proceed".into(),
         Action::Skip => "Skip".into(),

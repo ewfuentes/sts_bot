@@ -141,9 +141,6 @@ pub fn build_curse_deck(seed: u64) -> RewardDeck {
 /// Build the colorless card deck.
 pub fn build_colorless_deck(seed: u64) -> RewardDeck {
     let mut cards = Vec::new();
-    for &id in pools::COLORLESS_COMMONS {
-        cards.push(id.to_string());
-    }
     for &id in pools::COLORLESS_UNCOMMONS {
         cards.push(id.to_string());
     }

@@ -76,6 +76,10 @@ pub struct CardInfo {
     pub end_of_turn_max_hand: Option<u8>,
     /// Stays in hand at end of turn instead of being discarded (Regret).
     pub retain: bool,
+    /// Tagged STARTER_STRIKE or STARTER_DEFEND (`BGApotheosisPower`).
+    pub starter: bool,
+    /// One of the colorless deck's cards (`BGColorless`), not a class card.
+    pub colorless: bool,
     /// Effects when this card is removed from the deck by
     /// Effect::RemoveCardFromDeck (purge, transform, Bonfire): Parasite.
     pub on_remove_from_deck: Option<&'static [Effect]>,
@@ -84,6 +88,7 @@ pub struct CardInfo {
     pub upgraded_effects: Option<&'static [Effect]>,
     pub upgraded_exhaust: Option<bool>,
     pub upgraded_ethereal: Option<bool>,
+    pub upgraded_retain: Option<bool>,
     pub upgraded_on_exhaust: Option<&'static [Effect]>,
 }
 
@@ -111,11 +116,14 @@ impl CardInfo {
             on_end_of_turn_in_hand: None,
             end_of_turn_max_hand: None,
             retain: false,
+            starter: false,
+            colorless: false,
             on_remove_from_deck: None,
             upgraded_cost: None,
             upgraded_effects: None,
             upgraded_exhaust: None,
             upgraded_ethereal: None,
+            upgraded_retain: None,
             upgraded_on_exhaust: None,
         }
     }
@@ -160,6 +168,17 @@ impl CardInfo {
         self
     }
 
+    const fn starter(mut self) -> Self {
+        self.starter = true;
+        self
+    }
+
+    const fn colorless(mut self, rarity: CardRarity) -> Self {
+        self.colorless = true;
+        self.rarity = rarity;
+        self
+    }
+
     const fn on_remove_from_deck(mut self, effects: &'static [Effect]) -> Self {
         self.on_remove_from_deck = Some(effects);
         self
@@ -191,9 +210,13 @@ impl CardInfo {
         self
     }
 
-    #[allow(dead_code)]
     const fn upgraded_ethereal(mut self, val: bool) -> Self {
         self.upgraded_ethereal = Some(val);
+        self
+    }
+
+    const fn upgraded_retain(mut self, val: bool) -> Self {
+        self.upgraded_retain = Some(val);
         self
     }
 
@@ -224,6 +247,15 @@ impl CardInfo {
         }
     }
 
+    /// Does this card stay in hand at end of turn (base or upgraded)?
+    pub fn is_retained(&self, upgraded: bool) -> bool {
+        if upgraded {
+            self.upgraded_retain.unwrap_or(self.retain)
+        } else {
+            self.retain
+        }
+    }
+
     /// Does this card exhaust (base or upgraded)?
     pub fn does_exhaust(&self, upgraded: bool) -> bool {
         if upgraded {
@@ -248,9 +280,35 @@ pub fn lookup(id: &str) -> Option<&'static CardInfo> {
     CARD_DB.get(id)
 }
 
+/// A fresh copy of a card, for effects that create one.
+pub fn new_card(id: &str, upgraded: bool) -> crate::types::Card {
+    let info = lookup(id);
+    crate::types::Card {
+        id: id.to_string(),
+        name: id.to_string(),
+        cost: info.map_or(0, |i| i.effective_cost(upgraded)),
+        card_type: match info.map(|i| i.card_type) {
+            Some(CardType::Attack) => "ATTACK",
+            Some(CardType::Skill) => "SKILL",
+            Some(CardType::Power) => "POWER",
+            Some(CardType::Status) | None => "STATUS",
+            Some(CardType::Curse) => "CURSE",
+        }
+        .to_string(),
+        upgraded,
+    }
+}
+
 /// Return a sorted list of all known card IDs.
 pub fn all_card_ids() -> Vec<&'static str> {
     let mut ids: Vec<&str> = CARD_DB.keys().copied().collect();
+    ids.sort();
+    ids
+}
+
+/// Return a sorted list of the colorless deck's card IDs.
+pub fn colorless_card_ids() -> Vec<&'static str> {
+    let mut ids: Vec<&str> = CARD_DB.values().filter(|c| c.colorless).map(|c| c.id).collect();
     ids.sort();
     ids
 }
@@ -268,9 +326,11 @@ static CARD_DB: LazyLock<HashMap<&'static str, CardInfo>> = LazyLock::new(|| {
         // ── Starters ──
         CardInfo::new("BGStrike_R", 1, CardType::Attack, CardTarget::Enemy, &[Damage(1)])
             .rarity(CardRarity::Basic)
+            .starter()
             .upgraded_effects(&[Damage(2)]),
         CardInfo::new("BGDefend_R", 1, CardType::Skill, CardTarget::_Self, &[Block(1)])
             .rarity(CardRarity::Basic)
+            .starter()
             .upgraded_effects(&[Block(2)]),
         CardInfo::new("BGBash", 2, CardType::Attack, CardTarget::Enemy,
             &[Damage(2), ApplyPower { target: TargetEnemy, power_id: "BGVulnerable", amount: 1 }])
@@ -517,6 +577,112 @@ static CARD_DB: LazyLock<HashMap<&'static str, CardInfo>> = LazyLock::new(|| {
             &[ApplyPower { target: _Self, power_id: "FireBreathing", amount: 2 }])
             .rarity(CardRarity::Uncommon)
             .upgraded_effects(&[ApplyPower { target: _Self, power_id: "FireBreathing", amount: 3 }]),
+        // ── Colorless (cards/BGColorless/*.java, the 22 in the colorless deck) ──
+        // Apotheosis sets `exhaust`, but a Power leaves play before that is checked.
+        CardInfo::new("BGApotheosis", 2, CardType::Power, CardTarget::None,
+            &[ApplyPower { target: _Self, power_id: "BGApotheosisPower", amount: 1 }])
+            .colorless(CardRarity::Rare)
+            .upgraded_cost(1),
+        // Apparition.
+        CardInfo::new("BGGhostly", 1, CardType::Skill, CardTarget::_Self,
+            &[ApplyPower { target: _Self, power_id: "BGIntangible", amount: 1 }])
+            .colorless(CardRarity::Uncommon)
+            .exhaust()
+            .ethereal()
+            .upgraded_ethereal(false),
+        CardInfo::new("BGBlind", 0, CardType::Skill, CardTarget::Enemy,
+            &[ApplyPower { target: TargetEnemy, power_id: "BGWeakened", amount: 1 }])
+            .colorless(CardRarity::Uncommon)
+            .exhaust()
+            .upgraded_effects(&[ApplyPower { target: TargetEnemy, power_id: "BGWeakened", amount: 2 }]),
+        CardInfo::new("BGDarkShackles", 0, CardType::Skill, CardTarget::_Self, &[BlockPerAttacker(2)])
+            .colorless(CardRarity::Uncommon)
+            .exhaust()
+            .upgraded_effects(&[BlockPerAttacker(3)]),
+        CardInfo::new("BGDramatic Entrance", 0, CardType::Attack, CardTarget::AllEnemy,
+            &[DamageAllBasedOn { source: DamageSource::FirstTurn { base: 2, bonus: 1 }, bonus: 0 }])
+            .colorless(CardRarity::Uncommon)
+            .exhaust()
+            .upgraded_effects(&[DamageAllBasedOn { source: DamageSource::FirstTurn { base: 2, bonus: 3 }, bonus: 0 }]),
+        CardInfo::new("BGFinesse", 0, CardType::Skill, CardTarget::_Self, &[Block(1), Draw(1)])
+            .colorless(CardRarity::Uncommon)
+            .exhaust()
+            .upgraded_exhaust(false),
+        CardInfo::new("BGFlash of Steel", 0, CardType::Attack, CardTarget::Enemy, &[Damage(1), Draw(1)])
+            .colorless(CardRarity::Uncommon)
+            .exhaust()
+            .upgraded_exhaust(false),
+        CardInfo::new("BGGood Instincts", 0, CardType::Skill, CardTarget::_Self, &[Block(1)])
+            .colorless(CardRarity::Uncommon)
+            .upgraded_effects(&[Block(2)]),
+        CardInfo::new("BGHandOfGreed", 2, CardType::Attack, CardTarget::Enemy,
+            &[DamageBasedOn(DamageSource::MinGold { base: 4, bonus: 3, min_gold: 10 })])
+            .colorless(CardRarity::Rare)
+            .upgraded_effects(&[DamageBasedOn(DamageSource::MinGold { base: 4, bonus: 5, min_gold: 10 })]),
+        CardInfo::new("BGImpatience", 0, CardType::Skill, CardTarget::None,
+            &[IfNoneInHand { card_type: CardType::Attack, effects: &[Draw(2)] }])
+            .colorless(CardRarity::Uncommon)
+            .upgraded_effects(&[IfNoneInHand { card_type: CardType::Attack, effects: &[Draw(3)] }]),
+        CardInfo::new("BGMadness", 0, CardType::Skill, CardTarget::_Self,
+            &[ApplyPower { target: _Self, power_id: "BGFreeCardPower", amount: 1 }])
+            .colorless(CardRarity::Uncommon)
+            .exhaust()
+            .upgraded_retain(true),
+        CardInfo::new("BGMaster of Strategy", 0, CardType::Skill, CardTarget::None, &[Draw(3)])
+            .colorless(CardRarity::Rare)
+            .exhaust()
+            .upgraded_effects(&[Draw(4)]),
+        CardInfo::new("BGMayhem", 2, CardType::Power, CardTarget::_Self,
+            &[ApplyPower { target: _Self, power_id: "BGMayhemPower", amount: 1 }])
+            .colorless(CardRarity::Rare)
+            .upgraded_cost(1),
+        CardInfo::new("BGMind Blast", 2, CardType::Attack, CardTarget::Enemy,
+            &[DamageBasedOn(DamageSource::HandSize { bonus: 0 })])
+            .colorless(CardRarity::Uncommon)
+            .upgraded_effects(&[DamageBasedOn(DamageSource::HandSize { bonus: 1 })]),
+        // Panacea's upgrade only changes its text; both versions retain.
+        CardInfo::new("BGPanacea", 0, CardType::Skill, CardTarget::_Self, &[
+                RemovePower { target: _Self, power_id: "BGWeakened" },
+                RemovePower { target: _Self, power_id: "BGVulnerable" },
+            ])
+            .colorless(CardRarity::Uncommon)
+            .exhaust()
+            .retain(),
+        CardInfo::new("BGPanache", 0, CardType::Power, CardTarget::_Self,
+            &[ApplyPower { target: _Self, power_id: "BGPanachePower", amount: 3 }])
+            .colorless(CardRarity::Uncommon)
+            .upgraded_effects(&[ApplyPower { target: _Self, power_id: "BGPanachePower", amount: 5 }]),
+        CardInfo::new("BGPurity", 0, CardType::Skill, CardTarget::None,
+            &[SelectFromHand { min: 0, max: 3, action: HandSelectAction::Exhaust }])
+            .colorless(CardRarity::Uncommon)
+            .exhaust()
+            .upgraded_effects(&[SelectFromHand { min: 0, max: 5, action: HandSelectAction::Exhaust }]),
+        CardInfo::new("BGSadistic Nature", 0, CardType::Power, CardTarget::_Self,
+            &[ApplyPower { target: _Self, power_id: "BGSadisticPower", amount: 1 }])
+            .colorless(CardRarity::Uncommon)
+            .upgraded_effects(&[ApplyPower { target: _Self, power_id: "BGSadisticPower", amount: 2 }]),
+        CardInfo::new("BGSwift Strike", 0, CardType::Attack, CardTarget::Enemy, &[Damage(1)])
+            .colorless(CardRarity::Uncommon)
+            .upgraded_effects(&[Damage(2)]),
+        CardInfo::new("BGThe Bomb", 2, CardType::Power, CardTarget::_Self,
+            &[ApplyPower { target: _Self, power_id: "BGTheBomb", amount: 3 }])
+            .colorless(CardRarity::Rare)
+            .upgraded_effects(&[ApplyPower { target: _Self, power_id: "BGTheBomb+", amount: 3 }]),
+        CardInfo::new("BGThinking Ahead", 0, CardType::Skill, CardTarget::None, &[
+                Draw(2),
+                IfHandNotEmptyInUse(&[SelectFromHand { min: 1, max: 1, action: HandSelectAction::PutOnTopOfDraw }]),
+            ])
+            .colorless(CardRarity::Uncommon)
+            .exhaust()
+            .upgraded_effects(&[
+                Draw(3),
+                IfHandNotEmptyInUse(&[SelectFromHand { min: 1, max: 1, action: HandSelectAction::PutOnTopOfDraw }]),
+            ]),
+        CardInfo::new("BGTrip", 2, CardType::Skill, CardTarget::Enemy,
+            &[ApplyPower { target: TargetEnemy, power_id: "BGVulnerable", amount: 2 }])
+            .colorless(CardRarity::Uncommon)
+            .exhaust()
+            .upgraded_effects(&[ApplyPower { target: TargetEnemy, power_id: "BGVulnerable", amount: 3 }]),
         // ── Status / Curse ──
         CardInfo::new("Dazed", -2, CardType::Status, CardTarget::None, &[])
             .ethereal(),

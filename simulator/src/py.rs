@@ -1258,7 +1258,7 @@ pub enum ActionObject {
 
 /// Number of hash buckets for option labels (events, Neow, choices, rewards).
 const NUM_LABEL_BUCKETS: u32 = 256;
-const NUM_ACTION_KINDS: u32 = 33;
+const NUM_ACTION_KINDS: u32 = 34;
 
 fn action_kind_index(action: &Action) -> u32 {
     match action {
@@ -1295,6 +1295,7 @@ fn action_kind_index(action: &Action) -> u32 {
         Action::Skip => 30,
         Action::UseRelic { .. } => 31,
         Action::LockInDie { .. } => 32,
+        Action::UsePower { .. } => 33,
     }
 }
 
@@ -1394,6 +1395,7 @@ fn extract_action_features(
             Action::UsePotion { slot, .. } | Action::DiscardPotion { slot } => pot = potion_ptr(*slot),
             Action::UseRelic { relic_id, .. } => obj = relic(relic_id),
             Action::LockInDie { roll } => obj = label(&format!("lock_die_{}", roll)),
+            Action::UsePower { power_id, .. } => obj = label(&format!("use_power_{}", power_id)),
             _ => {}
         }
         [action_kind_index(a), obj.0 as u32, obj.1, hand, pot, target]

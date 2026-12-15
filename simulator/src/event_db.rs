@@ -400,6 +400,16 @@ pub fn lookup(id: &str) -> Option<&'static EventInfo> {
     ACT1_EVENTS.iter().chain(ACT2_EVENTS).chain(OTHER_EVENTS).find(|e| e.id == id)
 }
 
+/// Events whose room keeps the potion popup closed, so potions can't be used or discarded
+/// (`AbstractBGPotion.java:21-33` checks `getCurrRoom().event`). That lasts until the player
+/// enters the next room, not just until the event is over.
+static POTION_LOCKING_EVENTS: &[&str] = &["BGNloth", "BGTheJoust"];
+
+/// Whether potions are locked in this event's room.
+pub fn locks_potions(id: &str) -> bool {
+    POTION_LOCKING_EVENTS.contains(&id)
+}
+
 /// Get all Act 1 event IDs.
 pub fn act1_event_ids() -> Vec<&'static str> {
     ACT1_EVENTS.iter().map(|e| e.id).collect()
