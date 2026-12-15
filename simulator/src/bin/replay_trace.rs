@@ -118,6 +118,8 @@ fn strip_spare_encounters(s: &str) -> String {
 fn normalize_trace_text(raw: &str) -> String {
     let s = strip_spare_encounters(raw)
         .replace(", event_rewards: None", "")
+        .replace(", act: None, encounter_rewards: true", "")
+        .replace(", encounter_rewards: true", "")
         .replace(", used_powers: []", "")
         .replace("DeadPendingSummon", "HalfDead")
         .replace(", lethal_response_used: false", "")
@@ -358,18 +360,19 @@ struct TraceResult {
     hash: u64,
     player_powers: BTreeSet<String>,
     monster_powers: BTreeSet<String>,
-    act2_events: Vec<EventVisit>,
+    events: Vec<EventVisit>,
 }
 
-/// An Act 2 event that was entered: its ID and the choices made in it.
+/// An Act 2 or 3 event that was entered: its ID and the choices made in it.
 struct EventVisit {
+    act: u8,
     event_id: String,
     choices: Vec<String>,
 }
 
-/// The event in the current map node, if the player is in Act 2 on an event node.
-fn current_act2_event(state: &GameState) -> Option<&str> {
-    if state.act != 2 || matches!(state.current_screen(), Screen::Map { .. }) {
+/// The event in the current map node, if the player is on an event node of Act 2 or later.
+fn current_late_event(state: &GameState) -> Option<&str> {
+    if state.act < 2 || matches!(state.current_screen(), Screen::Map { .. }) {
         return None;
     }
     let node = state.screen.iter().rev().find_map(|s| match s {
@@ -386,7 +389,7 @@ fn run_trace(kind: String, seed: u64, mut state: GameState, step_limit: u32) -> 
     let mut player_powers = BTreeSet::new();
     let mut monster_powers = BTreeSet::new();
     let mut steps: u32 = 0;
-    let mut act2_events: Vec<EventVisit> = Vec::new();
+    let mut events: Vec<EventVisit> = Vec::new();
 
     record_powers(&state, &mut player_powers, &mut monster_powers);
     let mut actions = state.available_actions();
@@ -403,17 +406,17 @@ fn run_trace(kind: String, seed: u64, mut state: GameState, step_limit: u32) -> 
 
         let idx = rng.gen_range(actions.len() as u64) as usize;
         if let (Action::PickChoice { label, .. }, None, Some(visit)) =
-            (&actions[idx], state.active_combat(), act2_events.last_mut())
+            (&actions[idx], state.active_combat(), events.last_mut())
         {
-            if current_act2_event(&state).is_some() {
+            if current_late_event(&state).is_some() {
                 visit.choices.push(label.clone());
             }
         }
         state.apply(&actions[idx]);
         steps += 1;
         if matches!(actions[idx], Action::TravelTo { .. }) {
-            if let Some(event_id) = current_act2_event(&state) {
-                act2_events.push(EventVisit { event_id: event_id.to_string(), choices: vec![] });
+            if let Some(event_id) = current_late_event(&state) {
+                events.push(EventVisit { act: state.act, event_id: event_id.to_string(), choices: vec![] });
             }
         }
 
@@ -429,15 +432,15 @@ fn run_trace(kind: String, seed: u64, mut state: GameState, step_limit: u32) -> 
         hash: hasher.finish(),
         player_powers,
         monster_powers,
-        act2_events,
+        events,
     }
 }
 
-/// How often each Act 2 event was entered and each of its choices taken.
-fn print_act2_event_coverage(results: &[TraceResult]) {
+/// How often each of an act's events was entered and each of its choices taken.
+fn print_event_coverage(results: &[TraceResult], act: u8, event_ids: Vec<&str>) {
     let mut events: BTreeMap<&str, (u32, BTreeMap<&str, u32>)> =
-        event_db::act2_event_ids().into_iter().map(|id| (id, Default::default())).collect();
-    for visit in results.iter().flat_map(|r| &r.act2_events) {
+        event_ids.into_iter().map(|id| (id, Default::default())).collect();
+    for visit in results.iter().flat_map(|r| &r.events).filter(|v| v.act == act) {
         let (entered, choices) = events.entry(&visit.event_id).or_default();
         *entered += 1;
         for label in &visit.choices {
@@ -449,7 +452,7 @@ fn print_act2_event_coverage(results: &[TraceResult]) {
             *choices.entry(label).or_insert(0) += 1;
         }
     }
-    eprintln!("=== Act 2 event coverage ===");
+    eprintln!("=== Act {act} event coverage ===");
     for (id, (entered, choices)) in events {
         eprintln!("{id}: entered {entered}, chosen {choices:?}");
     }
@@ -528,7 +531,12 @@ fn main() {
         .filter(|id| !colorless_cards.contains(id) && *id != "BGVoidCard")
         .collect();
     let mixed_cards = [&class_cards[..], &colorless_cards.repeat(class_cards.len() / colorless_cards.len())].concat();
-    let all_relics = relic_db::implemented_relic_ids();
+    // Without the Secret Portal's relic: it does nothing in combat, and the random decks' hashes
+    // stay comparable with earlier versions.
+    let all_relics: Vec<&str> = relic_db::implemented_relic_ids()
+        .into_iter()
+        .filter(|&id| id != "BGSecretPortalRelic")
+        .collect();
     let all_potions = potion_db::all_potion_ids();
 
     let mut jobs = Vec::new();
@@ -613,6 +621,9 @@ fn main() {
         for seed in 0..games_per_kind {
             jobs.push(Job::ColorlessDeck { enc_id, seed });
         }
+    }
+    for seed in 0..games_per_kind {
+        jobs.push(Job::FullActs { final_act: 3, seed, hp: None });
     }
 
     // Parallel execution with deterministic output order (Rayon preserves input order on collect).
@@ -717,5 +728,6 @@ fn main() {
         all_monster_powers
     );
     eprintln!("Known powers never seen ({}): {:?}", unseen.len(), unseen);
-    print_act2_event_coverage(&results);
+    print_event_coverage(&results, 2, event_db::act2_event_ids());
+    print_event_coverage(&results, 3, event_db::act3_event_ids());
 }

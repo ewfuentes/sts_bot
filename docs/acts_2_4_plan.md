@@ -117,7 +117,7 @@ Each is one branch stacked on the previous one, as with Relics 1–4.
 | 6b | **Act 1 fixes**: Siphon Soul, the cap on Weak and Vulnerable, card types, clickable Combust, Havoc and Distilled Chaos, Uppercut and Shockwave, the order at the end of the turn. Changes Act 1. | Per-fix tests; every changed trace first differs where one of the fixes applies |
 | 7 | **Act 3 hallways** (brief: `docs/briefs/batch7.md`): Jaw Worms, Spire Growth, Orb Walker, Transient, Maw, Writhing Mass, Darklings, Exploder/Repulsor/Spiker | Per-monster tests |
 | 8 | **Act 3 elites and bosses** (brief: `docs/briefs/batch8.md`): Giant Head, Nemesis, Reptomancer; Time Eater, Awakened One, Donu and Deca | Per-monster tests |
-| 9 | **Act 3 events** (8 new) | Per-option tests |
+| 9 | **Act 3 events** (brief: `docs/briefs/batch9.md`) (8 new) | Per-option tests |
 | 10 | **Act 4**: keys, Shield and Spear, Heart | Per-monster tests; full run completes |
 
 Batch 1 carries the design risk and gets the closest review. 3 onward should

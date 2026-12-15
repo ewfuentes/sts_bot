@@ -692,6 +692,7 @@ fn fifty_seeds_complete_all_three_acts_to_victory() {
         checked_acts[1] = true;
 
         let mut steps = 0usize;
+        let mut skipped_rows = 0;
         while steps < 50_000 {
             if matches!(s.current_screen(), Screen::GameOver { .. }) {
                 break;
@@ -743,8 +744,14 @@ fn fifty_seeds_complete_all_three_acts_to_victory() {
                 safe[rng.gen_range(safe.len() as u64) as usize].clone()
             };
 
+            // BGSecretPortalRelic lets one move skip rows, whose floors are then never counted.
+            let row_before = (matches!(chosen, Action::TravelTo { .. }) && s.has_relic("BGSecretPortalRelic"))
+                .then(|| current_row(&s));
             s.apply(&chosen);
             steps += 1;
+            if let Some(row) = row_before {
+                skipped_rows += current_row(&s) - row - 1;
+            }
 
             if s.act != prev_act {
                 assert_eq!(s.act, prev_act + 1, "seed {seed}: act jumped from {prev_act} to {}", s.act);
@@ -769,6 +776,15 @@ fn fifty_seeds_complete_all_three_acts_to_victory() {
         assert_eq!(acts_seen, vec![1, 2, 3], "seed {seed}: must visit acts 1, 2, 3 in order");
         assert!(checked_acts[1] && checked_acts[2] && checked_acts[3]);
         // Floor at victory: 13 (Act 1) + 1 (boss chest) + 10 (Act 2) + 1 (boss chest) + 9 (Act 3) = 34.
-        assert_eq!(s.floor, 34, "seed {seed}: Act 3 boss victory should be floor 34");
+        assert_eq!(s.floor, 34 - skipped_rows, "seed {seed}: Act 3 boss victory should be floor 34");
     }
+}
+
+/// Row of the map node the player is on.
+fn current_row(s: &GameState) -> u8 {
+    let node = s.screen.iter().find_map(|screen| match screen {
+        Screen::Map { current_node, .. } => Some(*current_node),
+        _ => None,
+    });
+    s.map.as_ref().unwrap().nodes[node.unwrap()].y as u8
 }

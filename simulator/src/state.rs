@@ -8,6 +8,7 @@ use crate::power_db;
 use crate::effects::{DamageSource, Effect, EffectTarget, HandFilter, HandSelectAction, Pile, ResolvedTarget};
 use crate::map::{ActMap, MapNodeKind};
 use crate::pool::Pool;
+use crate::relic_db::MapReach;
 use crate::reward_deck::{self, Character, RewardDeck};
 use crate::event_db::{EventCondition, EventOptionInfo};
 use crate::screen::{EventCombatRewards, EventOption, HandCard, Screen, ShopCard, ShopPotion, ShopRelic, TargetReason};
@@ -591,19 +592,19 @@ impl GameState {
     }
 
     /// The next encounter of the current act's shuffled list, after those the map's nodes
-    /// took (`getMonsterForRoomCreation` / `getEliteMonsterForRoomCreation`). Bosses
-    /// (`BGMindBloom`), and states without the hidden spares (read from JSON), get a random
-    /// one from `pool` instead.
-    fn next_event_encounter(&mut self, pool: encounter_db::EncounterPool) -> String {
-        let spare = self.map.as_ref().and_then(|m| match pool {
+    /// took (`getMonsterForRoomCreation` / `getEliteMonsterForRoomCreation`). Bosses and other
+    /// acts' encounters (`BGMindBloom`), and states without the hidden spares (read from JSON),
+    /// get a random one from `act`'s `pool` instead.
+    fn next_event_encounter(&mut self, act: u8, pool: encounter_db::EncounterPool) -> String {
+        let spare = self.map.as_ref().filter(|_| act == self.act).and_then(|m| match pool {
             encounter_db::EncounterPool::Strong => m.spares.hallway.clone(),
             encounter_db::EncounterPool::Elite => m.spares.elite.clone(),
             _ => None,
         });
         spare.unwrap_or_else(|| {
-            let mut ids = encounter_db::encounter_pool(self.act, pool);
+            let mut ids = encounter_db::encounter_pool(act, pool);
             self.misc_rng.shuffle(&mut ids);
-            ids.first().unwrap_or_else(|| panic!("no {pool:?} encounters in act {}", self.act)).to_string()
+            ids.first().unwrap_or_else(|| panic!("no {pool:?} encounters in act {act}")).to_string()
         })
     }
 
@@ -1277,10 +1278,21 @@ impl GameState {
         map.nodes.get(first.node_index).is_some_and(|n| n.y > 0)
     }
 
-    /// Compute the reachable map nodes from the Map screen, expanding to every node on the
-    /// next row when BGWingedGreaves has charges > 0 (BGWingBoots.wingedIsConnectedToPatch).
+    /// A relic that adds `reach` to the next move on the map.
+    fn relic_with_map_reach(&self, reach: MapReach) -> Option<&Relic> {
+        self.relics.iter().find(|r| crate::relic_db::map_reach(r) == Some(reach))
+    }
+
+    /// Compute the reachable map nodes from the Map screen, adding those a relic lets the
+    /// player jump to (BGWingBoots.wingedIsConnectedToPatch).
+    ///
+    /// Only nodes with a path onwards can be jumped to: `DungeonMapScreen.updateImage` leaves
+    /// the others out of `visibleMapNodes`. That rules out the boss, whose icon can only be
+    /// clicked from the last rest row (`BGTheBeyond.DungeonMapBossNodePatch`).
     fn effective_map_choices(&self, stored: &[crate::screen::MapChoice]) -> Vec<crate::screen::MapChoice> {
-        if !self.has_entered_current_map(stored) || !self.has_active_relic("BGWingedGreaves") {
+        let any_later_row = self.relic_with_map_reach(MapReach::AnyLaterRow).is_some();
+        let can_jump = any_later_row || self.relic_with_map_reach(MapReach::NextRow).is_some();
+        if !can_jump || !self.has_entered_current_map(stored) {
             return stored.to_vec();
         }
         let Some(map) = &self.map else {
@@ -1293,7 +1305,11 @@ impl GameState {
         map.nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.y == dst_y && n.kind != MapNodeKind::Unknown)
+            .filter(|(idx, n)| {
+                let in_reach = n.y == dst_y || (any_later_row && n.y > dst_y);
+                let on_path = stored.iter().any(|c| c.node_index == *idx);
+                n.kind != MapNodeKind::Unknown && (on_path || (in_reach && !n.edges.is_empty()))
+            })
             .map(|(idx, n)| crate::screen::MapChoice {
                 label: format!("{:?} ({},{})", n.kind, n.x, n.y),
                 kind: n.kind,
@@ -1859,35 +1875,40 @@ impl GameState {
                 let kind = *kind;
                 let choice_idx = *choice_index as usize;
 
-                // Look up the encounter ID, node seed, node index, and whether this is a
-                // normal map edge or a BGWingedGreaves jump.
-                let (encounter_id, node_seed, node_idx, used_winged_boots) =
+                // Look up the encounter ID, node seed, node index, and what the move costs
+                // (BGWingBoots.MapRoomNodeWingedBootsUpdatePatch).
+                let (encounter_id, node_seed, node_idx, relic_cost) =
                     if let Screen::Map { available_nodes, .. } = self.current_screen() {
                         let effective = self.effective_map_choices(available_nodes);
                         if choice_idx < effective.len() {
                             let ni = effective[choice_idx].node_index;
                             let is_normal_edge = !self.has_entered_current_map(available_nodes)
                                 || available_nodes.iter().any(|c| c.node_index == ni);
-                            let winged = !is_normal_edge && self.has_active_relic("BGWingedGreaves");
-                            if let Some(node) = self.map.as_ref().and_then(|m| m.nodes.get(ni)) {
-                                (node.encounter.clone(), node.seed, ni, winged)
+                            let relic_cost = if let Some(r) = self.relic_with_map_reach(MapReach::AnyLaterRow) {
+                                Some(Effect::LoseRelic(r.id.clone()))
+                            } else if is_normal_edge {
+                                None
                             } else {
-                                (None, 0, 0, winged)
+                                self.relic_with_map_reach(MapReach::NextRow)
+                                    .and_then(|r| crate::relic_db::lookup(&r.id))
+                                    .map(|info| Effect::DecrementRelicCounter(info.id))
+                            };
+                            if let Some(node) = self.map.as_ref().and_then(|m| m.nodes.get(ni)) {
+                                (node.encounter.clone(), node.seed, ni, relic_cost)
+                            } else {
+                                (None, 0, 0, relic_cost)
                             }
                         } else {
-                            (None, 0, 0, false)
+                            (None, 0, 0, None)
                         }
                     } else {
-                        (None, 0, 0, false)
+                        (None, 0, 0, None)
                     };
 
                 self.floor += 1;
 
-                if used_winged_boots {
-                    self.effect_queue.push_front((
-                        Effect::DecrementRelicCounter("BGWingedGreaves"),
-                        ResolvedTarget::NoTarget,
-                    ));
+                if let Some(cost) = relic_cost {
+                    self.effect_queue.push_front((cost, ResolvedTarget::NoTarget));
                     self.drain_effect_queue();
                 }
 
@@ -3286,6 +3307,29 @@ impl GameState {
                     return EffectResult::Paused;
                 }
             }
+            Effect::PurgeOneOfRandomCards(count) => {
+                let mut cards = self.deck.clone();
+                self.misc_rng.shuffle(&mut cards);
+                cards.truncate(*count as usize);
+                cards.retain(is_purgeable);
+                if !cards.is_empty() {
+                    self.push_screen(Screen::Grid {
+                        purpose: "purge".to_string(),
+                        cards,
+                        skippable: false,
+                        remaining: 1,
+                        picked: vec![],
+                    });
+                    return EffectResult::Paused;
+                }
+            }
+            Effect::PurgeAllOfType(card_type) => {
+                for card in self.purgeable_cards() {
+                    if card_type_of(&card) == Some(*card_type) {
+                        self.effect_queue.push_front((Effect::RemoveCardFromDeck(card), ResolvedTarget::NoTarget));
+                    }
+                }
+            }
             Effect::UpgradeFromDeck => {
                 let cards = self.upgradeable_cards();
                 if !cards.is_empty() {
@@ -3536,6 +3580,9 @@ impl GameState {
                     }
                 }
             }
+            Effect::GainRelicById(relic_id) => {
+                self.effect_queue.push_front((Effect::GainRelic(relic_id.to_string()), ResolvedTarget::NoTarget));
+            }
             Effect::LoseRelic(relic_id) => {
                 if let Some(idx) = self.relics.iter().rposition(|r| r.id == *relic_id) {
                     self.relics.remove(idx);
@@ -3553,13 +3600,17 @@ impl GameState {
                     self.effect_queue.push_front((Effect::LoseRelic(relic.id), ResolvedTarget::NoTarget));
                 }
             }
-            Effect::ChooseRelicToLose => {
+            Effect::ChooseRelicToLose | Effect::SellChosenRelic => {
                 // Copies of one relic are the same choice: `loseRelic` goes by ID.
                 let mut choices: Vec<(String, Vec<Effect>)> = Vec::new();
                 for relic in self.relics.iter().filter(|r| crate::relic_db::is_tradeable(r)) {
                     let label = lose_relic_label(&relic.id);
                     if !choices.iter().any(|(l, _)| *l == label) {
-                        choices.push((label, vec![Effect::LoseRelic(relic.id.clone())]));
+                        let mut effects = vec![Effect::LoseRelic(relic.id.clone())];
+                        if matches!(effect, Effect::SellChosenRelic) {
+                            effects.push(Effect::GainGold(crate::relic_db::price_of(&relic.id)));
+                        }
+                        choices.push((label, effects));
                     }
                 }
                 if !choices.is_empty() {
@@ -3611,12 +3662,14 @@ impl GameState {
                     }
                 }
             }
-            Effect::GainRandomCurse => {
+            Effect::GainRandomCurse | Effect::GainRandomCurseKeepInPool => {
                 if let Some(pools) = &mut self.reward_pools {
                     if let Some(id) = pools.curse_deck.draw() {
                         // AbstractBGDungeon.removeCardFromRewardDeck: drawn curse leaves the
                         // curse deck even if BGOmamori subsequently blocks adding it to deck.
-                        pools.curse_deck.remove(&id);
+                        if matches!(effect, Effect::GainRandomCurse) {
+                            pools.curse_deck.remove(&id);
+                        }
                         let curse = card_db::new_card(&id, false);
                         self.effect_queue.push_front((Effect::AddCardToDeck(curse), ResolvedTarget::NoTarget));
                     }
@@ -3731,8 +3784,8 @@ impl GameState {
                     return EffectResult::Paused;
                 }
             }
-            Effect::StartEventCombat { pool, relic, upgraded_cards } => {
-                let encounter = self.next_event_encounter(*pool);
+            Effect::StartEventCombat { pool, relic, upgraded_cards, act, encounter_rewards } => {
+                let encounter = self.next_event_encounter(act.unwrap_or(self.act), *pool);
                 let seed = self.current_node_seed();
                 let mut combat = self.build_combat_screen(&encounter, seed);
                 // Left for the end of the fight if the deck's order isn't known yet.
@@ -3744,6 +3797,7 @@ impl GameState {
                         has_relic: *relic,
                         relic: drawn,
                         upgraded_cards: *upgraded_cards,
+                        encounter_rewards: *encounter_rewards,
                     });
                 }
                 self.push_screen(combat);
@@ -6306,7 +6360,7 @@ impl GameState {
         event: EventCombatRewards,
     ) -> Vec<crate::screen::Reward> {
         use crate::screen::Reward;
-        let spec = encounter_db::rewards_for(encounter);
+        let spec = encounter_db::rewards_for(encounter).filter(|_| event.encounter_rewards);
         let mut rewards = Vec::new();
         if let Some(gold) = spec.as_ref().map(|s| s.gold).filter(|&g| g > 0) {
             rewards.push(Reward::gold(gold));
@@ -6564,11 +6618,7 @@ impl GameState {
     }
 
     fn purgeable_cards(&self) -> Vec<Card> {
-        self.deck
-            .iter()
-            .filter(|c| !matches!(c.id.as_str(), "AscendersBane" | "BGAscendersBane"))
-            .cloned()
-            .collect()
+        self.deck.iter().filter(|c| is_purgeable(c)).cloned().collect()
     }
 
     /// Purgeable cards of one of these rarities. Curse and Status cards have rarities of
@@ -7215,6 +7265,11 @@ fn grid_actions(cards: &[Card], skippable: bool, remaining: u8) -> Vec<Action> {
         actions.push(Action::Skip);
     }
     actions
+}
+
+/// `CardGroup.getPurgeableCards`, for the cards that exist here.
+fn is_purgeable(card: &Card) -> bool {
+    !matches!(card.id.as_str(), "AscendersBane" | "BGAscendersBane")
 }
 
 /// Label of the choice to give a relic away. The two wordings give every tradeable relic its

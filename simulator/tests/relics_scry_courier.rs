@@ -3,7 +3,7 @@
 //! Old Coin cycling, mid-combat relic state for Abacus/Toolbox/Gambling Chip/Lantern),
 //! mod shop layout & prices (3 colored cards by rarity, first relic -1, 0.95-1.05 jitter),
 //! event die modifiers (auto-applied Lab/Blacksmith + Gambler's Brew + Wheel of Change)
-//! + BGTombRedMask, and deep full-run fuzz test across all 81 Board Game relics.
+//! + BGTombRedMask, and deep full-run fuzz test across all 82 Board Game relics.
 
 use sts_simulator::effects::{DieOutcome, Effect};
 use sts_simulator::pool::Pool;
@@ -655,12 +655,12 @@ fn event_die_modifiers_auto_apply_for_lab_blacksmith_and_support_gamblers_brew()
 
 #[test]
 fn fuzz_500_full_runs_with_forced_relics_zero_panics_deadlocks_or_cycles() {
-    // 500 full-run fuzz games injecting all 81 relics via Effect::GainRelic (exercising every
+    // 500 full-run fuzz games injecting all 82 relics via Effect::GainRelic (exercising every
     // on_equip, die-controlled, clickable, passive, shop, event, and Neow path). Half the runs
     // use high HP + gold and avoid premature EndTurn so runs regularly reach shops, events,
     // elites, and the Act 1 boss.
     let all_relics: Vec<&str> = relic_db::implemented_relic_ids();
-    assert_eq!(all_relics.len(), 81);
+    assert_eq!(all_relics.len(), 82);
 
     let mut total_shops = 0usize;
     let mut max_floor = 0u8;
@@ -676,7 +676,7 @@ fn fuzz_500_full_runs_with_forced_relics_zero_panics_deadlocks_or_cycles() {
             s.gold = 12;
         }
 
-        // Inject 2 relics via Effect::GainRelic (cycling through all 81 relics, including
+        // Inject 2 relics via Effect::GainRelic (cycling through all 82 relics, including
         // all on_equip consumables!). Skip starter relics already present.
         let r1 = all_relics[(seed as usize) % all_relics.len()];
         let r2 = all_relics[((seed as usize) * 7 + 13) % all_relics.len()];

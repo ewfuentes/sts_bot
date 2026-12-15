@@ -573,6 +573,7 @@ fn tradeable_relics_match_the_java() {
         // RARE
         "BGBird Faced Urn", "BGCalipers", "BGCharonsAshes", "BGDead Branch", "BGDu-Vu Doll",
         "BGGambling Chip", "BGGoldenEye", "BGIce Cream", "BGIncense Burner", "BGPeace Pipe",
+        "BGSecretPortalRelic",
         // SHOP
         "BGDollysMirror", "BGTheAbacus", "BGToolbox",
     ];
@@ -1166,12 +1167,16 @@ fn options_on_one_screen_have_distinct_label_buckets() {
         }
     }
 
-    // Holding every tradeable relic, and every potion.
+    // Holding every tradeable relic, and every potion. BGSecretPortalRelic is always lost before
+    // the next room, so it is never on this screen.
     let mut state = at_event("BGTheJoust", |s| {
         s.relics.push(relic("BGAnchor"));
         s.potions[0] = potion(FIRE);
     });
-    state.relics = relic_db::all_relic_ids().into_iter().map(relic).collect();
+    state.relics = relic_db::all_relic_ids().into_iter()
+        .filter(|&id| id != "BGSecretPortalRelic")
+        .map(relic)
+        .collect();
     state.potions = pools::POTIONS.iter().map(|id| potion(id)).collect();
     let mut potions = state.clone();
     pick(&mut state, "Bet a Relic");

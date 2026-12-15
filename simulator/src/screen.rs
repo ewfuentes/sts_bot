@@ -4,7 +4,7 @@ use crate::effects::{Effect, HandSelectAction};
 use crate::map::MapNodeKind;
 use crate::types::{Card, Monster, Power};
 
-fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
 }
 
@@ -99,9 +99,9 @@ pub struct CombatRelicState {
     pub lantern_ready: bool,
 }
 
-/// Rewards of a fight started by an event (`Effect::StartEventCombat`), on top of the
-/// encounter's own. The room stays an event room, so these replace the elite and boss rules.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Rewards of a fight started by an event (`Effect::StartEventCombat`). The room stays an event
+/// room, so these replace the elite and boss rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventCombatRewards {
     /// The rewards include a relic.
     pub has_relic: bool,
@@ -111,6 +111,10 @@ pub struct EventCombatRewards {
     pub relic: Option<String>,
     /// The card reward is upgraded (`AbstractBGDungeon.java:344`).
     pub upgraded_cards: bool,
+    /// The encounter's own gold and potion are given too. `addGoldToRewardsPatch` and
+    /// `addPotionToRewardsPatch` only look the encounter up for the events they name.
+    #[serde(default = "default_true")]
+    pub encounter_rewards: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

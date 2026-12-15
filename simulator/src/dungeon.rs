@@ -261,8 +261,6 @@ static ACT3_LAYOUTS: &[MapLayout] = &[
 
 // ── Per-act encounter/event pool providers ──
 //
-// STAND-IN TABLE (Batch 2): Act 3 temporarily borrows Act 1's elite, boss and event pools
-// until Batches 8-9 implement its own.
 // Weak pools are intentionally empty for Acts 2 and 3 (`generateWeakEnemies(0)`).
 
 fn no_weak_pool() -> Vec<&'static str> { Vec::new() }
@@ -281,8 +279,7 @@ fn act2_event_pool() -> Vec<&'static str> { crate::event_db::act2_event_ids() }
 fn act3_strong_pool() -> Vec<&'static str> { encounter_db::encounter_pool(3, EncounterPool::Strong) }
 fn act3_elite_pool() -> Vec<&'static str> { encounter_db::encounter_pool(3, EncounterPool::Elite) }
 fn act3_boss_pool() -> Vec<&'static str> { encounter_db::encounter_pool(3, EncounterPool::Boss) }
-// Act 3's events are stand-ins (replaced in Batch 9).
-fn act3_standin_event_pool() -> Vec<&'static str> { act1_event_pool() }
+fn act3_event_pool() -> Vec<&'static str> { crate::event_db::act3_event_ids() }
 
 static ACT_SPECS: [(u8, ActMapSpec); 3] = [
     (1, ActMapSpec {
@@ -307,7 +304,7 @@ static ACT_SPECS: [(u8, ActMapSpec); 3] = [
         strong_pool: act3_strong_pool,
         elite_pool: act3_elite_pool,
         boss_pool: act3_boss_pool,
-        event_pool: act3_standin_event_pool,
+        event_pool: act3_event_pool,
     }),
 ];
 

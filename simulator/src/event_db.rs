@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::card_db::CardRarity;
+use crate::card_db::{CardRarity, CardType};
 use crate::effects::{DieOutcome, Effect};
 use crate::encounter_db::EncounterPool;
 use crate::static_data::{self, StaticStr};
@@ -307,12 +307,12 @@ static ACT2_EVENTS: &[EventInfo] = &[
         options: &[
             EventOptionInfo {
                 label: "Fight an Encounter",
-                effects: &[Effect::StartEventCombat { pool: EncounterPool::Strong, relic: false, upgraded_cards: false }],
+                effects: &[Effect::StartEventCombat { pool: EncounterPool::Strong, relic: false, upgraded_cards: false, act: None, encounter_rewards: true }],
                 condition: None,
             },
             EventOptionInfo {
                 label: "Fight an Elite",
-                effects: &[Effect::StartEventCombat { pool: EncounterPool::Elite, relic: true, upgraded_cards: true }],
+                effects: &[Effect::StartEventCombat { pool: EncounterPool::Elite, relic: true, upgraded_cards: true, act: None, encounter_rewards: true }],
                 condition: None,
             },
         ],
@@ -375,8 +375,42 @@ const JOUST_ROLL: Effect = Effect::EventDieRoll { seed: 0, auto_apply_relics: tr
     DieOutcome { min: 4, max: 6, effects: &[Effect::GainGold(6)] },
 ] };
 
-static OTHER_EVENTS: &[EventInfo] = &[
-    // BGTombRedMask.java (Act 3 event): wearing BGRedMask grants 6 Gold; paying all gold grants a random relic.
+/// Events the mod registers for `BGTheBeyond` at A0-A2 (`BoardGame.java:794-805`), apart from
+/// `ACT3_SHARED_EVENTS`. At A3 and above it also registers `BGHallwayEncounter` (twice) and
+/// `BGMerchantEncounter`. Screens and options are left out as for `ACT2_EVENTS`.
+static ACT3_EVENTS: &[EventInfo] = &[
+    // BGPurificationShrine.java:34-110. No option is ever locked: with no curses, the second one
+    // does nothing. With nothing to remove, the first one gets the mod stuck on an empty grid.
+    EventInfo {
+        id: "BGPurificationShrine",
+        name: "Purifier",
+        options: &[
+            EventOptionInfo { label: "Pray (Remove a Card)", effects: &[Effect::PurgeFromDeck], condition: None },
+            EventOptionInfo { label: "Cleanse (Remove All Curses)", effects: &[Effect::PurgeAllOfType(CardType::Curse)], condition: None },
+            EventOptionInfo { label: "Leave", effects: &[], condition: None },
+        ],
+    },
+    // BGMindBloom.java:48-140.
+    EventInfo {
+        id: "BGMindBloom",
+        name: "Mind Bloom",
+        options: &[
+            // The event isn't on the list of those whose fights give the encounter's own rewards
+            // (AbstractBGDungeon.addGoldToRewardsPatch, addPotionToRewardsPatch).
+            EventOptionInfo {
+                label: "I am War (Fight an Act 1 Boss, Relic)",
+                effects: &[Effect::StartEventCombat { pool: EncounterPool::Boss, relic: true, upgraded_cards: false, act: Some(1), encounter_rewards: false }],
+                condition: None,
+            },
+            // The grid opens first, but the HP is lost before a card can be picked. With fewer
+            // than 2 cards to upgrade, the mod gets stuck on the grid.
+            EventOptionInfo { label: "I am Awake (Lose 3 HP, Upgrade 2 Cards)", effects: &[Effect::LoseHP(3), Effect::UpgradeFromDeckCount(2)], condition: None },
+            EventOptionInfo { label: "I am Rich (Gain 5 Gold)", effects: &[Effect::GainGold(5)], condition: None },
+            // Unlike other events, this one doesn't call removeCardFromRewardDeck.
+            EventOptionInfo { label: "I am Healthy (Full Heal + Curse)", effects: &[Effect::FullHeal, Effect::GainRandomCurseKeepInPool], condition: None },
+        ],
+    },
+    // BGTombRedMask.java: wearing BGRedMask grants 6 Gold; paying all gold grants a random relic.
     EventInfo {
         id: "BGTombRedMask",
         name: "Tomb of Lord Red Mask",
@@ -394,10 +428,72 @@ static OTHER_EVENTS: &[EventInfo] = &[
             EventOptionInfo { label: "Leave", effects: &[], condition: None },
         ],
     },
+    // BGFalling.java:46-177. The introduction doesn't show the three cards yet.
+    EventInfo {
+        id: "BGFalling",
+        name: "Falling",
+        options: &[
+            EventOptionInfo { label: "Continue (Lose 1 of 3 Random Cards)", effects: &[Effect::PurgeOneOfRandomCards(3)], condition: None },
+        ],
+    },
+    // BGSecretPortal.java:33-82. There is no way to refuse (line 34 is commented out).
+    EventInfo {
+        id: "BGSecretPortal",
+        name: "Secret Portal",
+        options: &[
+            EventOptionInfo { label: "Enter the Portal", effects: &[Effect::GainRelicById("BGSecretPortalRelic")], condition: None },
+        ],
+    },
+    // BGWindingHalls.java:58-115.
+    EventInfo {
+        id: "BGWindingHalls",
+        name: "Winding Halls",
+        options: &[
+            EventOptionInfo { label: "Embrace Madness (2 Random Cards)", effects: &[Effect::GainRandomCards(2)], condition: None },
+            EventOptionInfo { label: "Focus (Heal 3 HP + Curse)", effects: &[Effect::Heal(3), Effect::GainRandomCurse], condition: None },
+            EventOptionInfo { label: "Retrace Your Steps (Lose 2 HP)", effects: &[Effect::LoseHP(2)], condition: None },
+        ],
+    },
+    // BGSensoryStone.java:53-110. The HP is lost as the rewards open, before any is taken.
+    EventInfo {
+        id: "BGSensoryStone",
+        name: "Sensory Stone",
+        options: &[
+            EventOptionInfo { label: "Recall (Choose a Colorless Card)", effects: &[Effect::OpenNeowCardRewards { count: 1, colorless: true }], condition: None },
+            EventOptionInfo {
+                label: "Recall 2 (Lose 2 HP, Choose 2 Colorless Cards)",
+                effects: &[Effect::LoseHP(2), Effect::OpenNeowCardRewards { count: 2, colorless: true }],
+                condition: None,
+            },
+        ],
+    },
+    // BGTheMoaiHead.java:49-101. The damage is NORMAL without an owner; nothing outside combat
+    // tells it apart from HP loss.
+    EventInfo {
+        id: "BGTheMoaiHead",
+        name: "The Moai Head",
+        options: &[
+            EventOptionInfo { label: "Offer a Relic (Gain its Price)", effects: &[Effect::SellChosenRelic], condition: Some(EventCondition::HasTradeableRelic) },
+            EventOptionInfo { label: "Jump Inside (Full Heal, Lose 2 HP)", effects: &[Effect::FullHeal, Effect::LoseHP(2)], condition: None },
+        ],
+    },
+    // BGFaceTrader.java:56-131. The gold and leave buttons are never shown. The new relic can be
+    // given right back. If none can be given, none is lost; the mod only checks for that when
+    // the new relic is BGOld Coin, and gets stuck if it is BGNinjaScroll.
+    EventInfo {
+        id: "BGFaceTrader",
+        name: "Face Trader",
+        options: &[
+            EventOptionInfo { label: "Take and Give (Gain a Relic, then Lose One)", effects: &[Effect::GainRandomRelic, Effect::ChooseRelicToLose], condition: None },
+        ],
+    },
 ];
 
+/// Act 3 events that are also in an earlier act's table.
+static ACT3_SHARED_EVENTS: &[&str] = &["BGWheel of Change", "BGBonfire Elementals", "BGANoteForYourself"];
+
 pub fn lookup(id: &str) -> Option<&'static EventInfo> {
-    ACT1_EVENTS.iter().chain(ACT2_EVENTS).chain(OTHER_EVENTS).find(|e| e.id == id)
+    ACT1_EVENTS.iter().chain(ACT2_EVENTS).chain(ACT3_EVENTS).find(|e| e.id == id)
 }
 
 /// Events whose room keeps the potion popup closed, so potions can't be used or discarded
@@ -418,4 +514,9 @@ pub fn act1_event_ids() -> Vec<&'static str> {
 /// Get all Act 2 event IDs (`BoardGame.java`: events registered for `BGTheCity`).
 pub fn act2_event_ids() -> Vec<&'static str> {
     std::iter::once("BGWheel of Change").chain(ACT2_EVENTS.iter().map(|e| e.id)).collect()
+}
+
+/// Get all Act 3 event IDs (`BoardGame.java`: events registered for `BGTheBeyond`).
+pub fn act3_event_ids() -> Vec<&'static str> {
+    ACT3_SHARED_EVENTS.iter().copied().chain(ACT3_EVENTS.iter().map(|e| e.id)).collect()
 }
