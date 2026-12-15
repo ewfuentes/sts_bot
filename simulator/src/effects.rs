@@ -193,6 +193,11 @@ pub enum Effect {
     PurgeFromDeckOfRarity(
         #[serde(deserialize_with = "static_data::slice")] &'static [crate::card_db::CardRarity],
     ),
+    /// Pick this many random cards of the deck with `misc_rng` and open a Grid screen to purge
+    /// one of them (`BGFalling.setCards`). Unpurgeable ones count, but can't be chosen.
+    PurgeOneOfRandomCards(u8),
+    /// Purge every purgeable card of this type from the deck (`BGPurificationShrine`).
+    PurgeAllOfType(crate::card_db::CardType),
     /// Open a Grid screen to upgrade a card from the deck.
     UpgradeFromDeck,
     /// Open a Grid screen to upgrade `count` cards from the deck (BGAstrolabe); auto-upgrades if <= count.
@@ -218,6 +223,8 @@ pub enum Effect {
     /// Gain a specific relic by ID. Single funnel for every relic acquisition
     /// (sets initial_counter, initializes combat uses if in combat, queues on_equip).
     GainRelic(String),
+    /// `GainRelic` for static tables, which can't hold a `String` (`BGSecretPortal`).
+    GainRelicById(#[serde(deserialize_with = "static_data::str")] StaticStr),
     /// Decrement a finite-charge relic's counter (sets -2 when reaching 0, matching mod setCounter(-2)).
     DecrementRelicCounter(#[serde(deserialize_with = "static_data::str")] StaticStr),
     /// Lose the relic with this ID: the last one held, if there are several
@@ -228,6 +235,9 @@ pub enum Effect {
     LoseRandomTradeableRelic,
     /// The player chooses a tradeable relic to lose (`RelicTradingScreen`).
     ChooseRelicToLose,
+    /// The player chooses a tradeable relic to lose for Gold equal to its price
+    /// (`BGTheMoaiHead`).
+    SellChosenRelic,
     /// The player chooses a held potion to lose; `then` is queued if it is destroyed
     /// (the potion buttons of `BGNloth` and `BGTheJoust`).
     ChoosePotionToLose {
@@ -245,6 +255,9 @@ pub enum Effect {
     GainRandomRelic,
     /// Gain a random curse from the curse pool.
     GainRandomCurse,
+    /// Gain a random curse that also stays in the curse pool, at the bottom: the event draws it
+    /// without calling `removeCardFromRewardDeck` (`BGMindBloom`).
+    GainRandomCurseKeepInPool,
     /// Pick one of N random cards to add to the deck.
     ChooseCardReward,
     /// Pick one of 3 random Rare cards to add to the deck (BGNeowReward CHOOSE_RARE_CARD).
@@ -315,13 +328,18 @@ pub enum Effect {
         #[serde(deserialize_with = "static_data::slice")]
         options: &'static [crate::event_db::EventOptionInfo],
     },
-    /// Fight an encounter from `pool` inside the current event room
-    /// (`enterCombatFromImage`: `BGColosseum`, and `BGMindBloom` in Act 3). The rewards are the
-    /// encounter's own plus a relic if `relic`, with the cards upgraded if `upgraded_cards`.
+    /// Fight an encounter from `pool` of `act` (the current one if None) inside the current
+    /// event room (`enterCombatFromImage`: `BGColosseum`, `BGMindBloom`). The rewards are cards,
+    /// the encounter's own gold and potion if `encounter_rewards`, and a relic if `relic`, with
+    /// the cards upgraded if `upgraded_cards`.
     StartEventCombat {
         pool: crate::encounter_db::EncounterPool,
         relic: bool,
         upgraded_cards: bool,
+        #[serde(default)]
+        act: Option<u8>,
+        #[serde(default = "crate::screen::default_true")]
+        encounter_rewards: bool,
     },
     /// Scry up to `count` cards from the top of the draw pile (`BGGoldenEye`).
     Scry(u8),

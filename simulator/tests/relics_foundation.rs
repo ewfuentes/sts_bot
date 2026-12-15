@@ -8,6 +8,7 @@ use sts_simulator::{pools, relic_db, Action, Card, GameState, HandCard, Screen};
 fn every_pool_and_starter_relic_is_implemented_with_canonical_ids() {
     // Mod pool sizes: 58 regular relics, 20 boss relics (BGEternalFeather removed
     // in AbstractBGRelic.initializeBossRelics), 2 starters, 1 special (BGDiscardedOld Coin) = 81 unique IDs.
+    // BGSecretPortalRelic, only obtained in its event, is the 82nd.
     assert_eq!(pools::RELICS.len(), 58);
     assert_eq!(pools::BOSS_RELICS.len(), 20);
     assert_eq!(relic_db::STARTER_RELICS.len(), 2);
@@ -19,8 +20,9 @@ fn every_pool_and_starter_relic_is_implemented_with_canonical_ids() {
         .chain(pools::BOSS_RELICS.iter().copied())
         .chain(relic_db::STARTER_RELICS.iter().copied())
         .chain(relic_db::SPECIAL_RELICS.iter().copied())
+        .chain(["BGSecretPortalRelic"])
         .collect();
-    assert_eq!(all_pool_and_starter.len(), 81);
+    assert_eq!(all_pool_and_starter.len(), 82);
 
     // Every relic a run can hold is implemented, under the same ID (a typo on
     // either side shows up here).
@@ -30,7 +32,7 @@ fn every_pool_and_starter_relic_is_implemented_with_canonical_ids() {
     let missing: Vec<&&str> = all_pool_and_starter.difference(&implemented).collect();
     assert!(missing.is_empty(), "pool/starter relics not implemented in relic_db: {:?}", missing);
 
-    // all_relic_ids() matches the exact 81 canonical IDs.
+    // all_relic_ids() matches the exact 82 canonical IDs.
     let all_ids: HashSet<&str> = relic_db::all_relic_ids().into_iter().collect();
     assert_eq!(all_ids, all_pool_and_starter);
 }

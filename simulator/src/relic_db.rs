@@ -245,6 +245,15 @@ static RELICS: &[RelicInfo] = &[
         combat_uses: 0,
         die_ability: None,
     },
+    // Obtained only in the BGSecretPortal event; its counter is always -2. See `map_reach`.
+    RelicInfo {
+        id: "BGSecretPortalRelic",
+        triggers: &[],
+        initial_counter: Some(-2),
+        on_equip: &[],
+        combat_uses: 0,
+        die_ability: None,
+    },
     // ── Energy boss relics & damage modifiers (Batch 2) ──
     passive_relic("BGCoffee Dripper", &[]),
     passive_relic("BGFusion Hammer", &[]),
@@ -635,6 +644,7 @@ pub fn price_of(id: &str) -> u16 {
         "BGBird Faced Urn" | "BGDead Branch" | "BGNecronomicon" | "BGPocketwatch" => 9,
         "BGMummified Hand" => 10,
         "BGIncense Burner" => 11,
+        "BGSecretPortalRelic" => 9999,
         _ => 7,
     }
 }
@@ -673,6 +683,25 @@ pub fn is_energy_boss_relic(id: &str) -> bool {
             | "BGMarkOfPain"
             | "BGSozu"
     )
+}
+
+/// Map nodes a relic lets the player move to without a path (`BGWingBoots.java:55-78`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapReach {
+    /// Any node in the next row, for one charge of the relic's counter.
+    NextRow,
+    /// Any node in the next row or a later one. The next move loses the relic, even along a
+    /// path, and costs no other relic a charge (`BGWingBoots.java:85-89`).
+    AnyLaterRow,
+}
+
+/// What this relic adds to the player's next move on the map, if anything.
+pub fn map_reach(relic: &crate::types::Relic) -> Option<MapReach> {
+    match relic.id.as_str() {
+        "BGWingedGreaves" if relic.counter > 0 => Some(MapReach::NextRow),
+        "BGSecretPortalRelic" => Some(MapReach::AnyLaterRow),
+        _ => None,
+    }
 }
 
 /// When a relic can be given away (`AbstractBGRelic.usableAsPayment`).
