@@ -187,6 +187,7 @@ pub enum Screen {
         card_type: crate::card_db::CardType,
         target: Option<u8>,
         max_energy: u8,
+        damage_bonus: i16,
     },
     /// Cards drawn by Distilled Chaos waiting to be played for free.
     /// Player picks one at a time; each is played before the next pick.

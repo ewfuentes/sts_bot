@@ -1787,7 +1787,7 @@ impl GameState {
                     };
 
                 let mut energy_to_spend: u8 = 0;
-                let mut relic_on_play: Vec<(Effect, ResolvedTarget)> = Vec::new();
+                let relics_ref = &self.relics;
                 if let Some(Screen::Combat {
                     hand, player_powers, monsters, ..
                 }) = self.screen.last_mut()
@@ -1802,61 +1802,49 @@ impl GameState {
 
                     // Compute energy cost paid (deducted via Effect::SpendEnergy below).
                     // Affordability is checked separately in `combat_actions` via `can_afford`.
-                    let base_cost = cost_override.unwrap_or_else(|| info.effective_cost(card.upgraded));
+                    // BGConfusionPower.ConfusionUseCardPatch (line 186): checks `c.costForTurn > -1`,
+                    // so Liquid Memories (`cost_override = Some(0)`) on an X-cost card under
+                    // Confusion charges Confusion's cost here AND again in `BGWhirlwindAction`
+                    // (energy saturates at 0).
+                    let printed_cost = info.effective_cost(card.upgraded);
+                    let base_cost = cost_override.unwrap_or(printed_cost);
                     let cost = power_db::get_modified_cost(base_cost, info.card_type, player_powers);
-                    // X-cost cards (`base_cost == -1`) handle their own energy spend in `Effect::XCost`
-                    // (matching `BGConfusionPower.ConfusionUseCardPatch`: `c.costForTurn > -1`).
-                    if base_cost != -1 && cost >= 0 {
+                    if base_cost > -1 && cost >= 0 {
                         energy_to_spend = cost as u8;
                     }
 
                     // BGWristBlade.atDamageModify checks `c.costForTurn == 0`, which Confusion
                     // does not modify; pass `base_cost` (which already includes `cost_override`).
-                    let attack_bonus = attack_relic_bonus(&self.relics, &card, base_cost, false);
+                    let attack_bonus = attack_relic_bonus(relics_ref, &card, base_cost, false);
                     let raw_effects = info.effective_effects(card.upgraded);
                     let modified_effects: Vec<Effect> = raw_effects
                         .iter()
                         .map(|e| apply_attack_relic_bonus(e, attack_bonus))
                         .collect();
-                    play_card_effects(&modified_effects, info.card_type, target, player_powers, monsters, &mut self.effect_queue, CardPlayMode::FromHand);
 
-                    // Queue disposition as the final effect (after all card effects).
-                    // Powers are consumed — no disposition needed.
-                    if info.card_type != card_db::CardType::Power {
-                        let force_exhaust = info.card_type == card_db::CardType::Skill
-                            && power_db::has_modifier(power_db::PowerModifier::SkillsExhaust, player_powers);
-                        let does_exhaust = info.does_exhaust(card.upgraded) || force_exhaust;
-                        let does_rebound = info.rebound;
-                        self.effect_queue.push_back((Effect::DisposeCard {
-                            card,
-                            exhaust: does_exhaust,
-                            rebound: does_rebound,
-                        }, ResolvedTarget::NoTarget));
-                    }
-
-                    // Fire card-type power triggers (e.g. BGAnger on Skill, SharpHide on Attack)
-                    let triggered = power_db::collect_all_triggered_effects(
-                        power_db::Trigger::PlayerOnPlay { card_type: info.card_type },
+                    let ctx = CardPlayContext {
+                        card: &card,
+                        card_type: info.card_type,
+                        cost_for_turn: base_cost,
+                        cost_override,
+                        base_exhaust: info.does_exhaust(card.upgraded),
+                        rebound: info.rebound,
+                        relics: relics_ref,
+                    };
+                    play_card_effects(
+                        &modified_effects,
+                        target,
                         player_powers,
                         monsters,
-                    );
-                    queue_triggered(&mut self.effect_queue, triggered);
-                    // Collect relic card-type triggers (BGBirdFacedUrn.onUseCard uses addToTop,
-                    // resolving BEFORE card.use() effects like BGJuggernaut).
-                    relic_on_play = crate::relic_db::collect_relic_triggered_effects(
-                        power_db::Trigger::PlayerOnPlay { card_type: info.card_type },
-                        &self.relics,
+                        &mut self.effect_queue,
+                        CardPlayMode::FromHand(ctx),
                     );
                 }
 
                 // Push front-of-card effects in reverse execution order:
                 // 1. pending_force_lock / had_trigger_any (CardQueueItem constructor)
                 // 2. SpendEnergy (AbstractPlayer.useCard)
-                // 3. BGBirdFacedUrn addToTop (UseCardAction constructor, resolves before card.use())
-                // 4. card.use() effects (already in queue)
-                for (effect, eff_target) in relic_on_play.into_iter().rev() {
-                    self.effect_queue.push_front((effect, eff_target));
-                }
+                // 3. BGBirdFacedUrn addToTop & card.use() effects (already in queue from play_card_effects)
                 if energy_to_spend > 0 {
                     self.effect_queue.push_front((Effect::SpendEnergy(energy_to_spend), ResolvedTarget::NoTarget));
                 }
@@ -1955,14 +1943,15 @@ impl GameState {
                         }
                         self.drain_effect_queue();
                     }
-                } else if let Screen::XCostSelect { per_energy, bonus, card_type, target, max_energy } = self.current_screen() {
+                } else if let Screen::XCostSelect { per_energy, bonus, card_type, target, max_energy, damage_bonus } = self.current_screen() {
                     let spend = idx as u8;
                     if spend <= *max_energy {
                         let reps = (spend as i16 + bonus).max(0);
+                        let damage_bonus = *damage_bonus;
                         let mut resolved_effects = Vec::new();
                         for _ in 0..reps {
                             for e in per_energy.iter() {
-                                resolved_effects.push(e.clone());
+                                resolved_effects.push(apply_attack_relic_bonus(e, damage_bonus));
                             }
                         }
                         let card_type = *card_type;
@@ -1971,16 +1960,39 @@ impl GameState {
                             None => ResolvedTarget::NoTarget,
                         };
                         self.pop_screen();
-                        // Play the resolved effects through play_card_effects, preceded by
-                        // SpendEnergy and any addToTop relic PlayerOnPlay triggers.
-                        if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
-                            play_card_effects(&resolved_effects, card_type, target, player_powers, monsters, &mut self.effect_queue, CardPlayMode::XCostResolution);
+                        // If a repeated X-cost follow-up copy is waiting in the queue,
+                        // record copy 1's chosen X value so copy 2 replays with it for free
+                        // (`BGXCostCardAction` lines 97-102).
+                        if let Some((
+                            Effect::ScheduleFollowUp {
+                                mode: crate::effects::QueuedCardMode::FollowUp { xcost_energy, .. },
+                                ..
+                            },
+                            _,
+                        )) = self.effect_queue.iter_mut().find(|(e, _)| {
+                            matches!(
+                                e,
+                                Effect::ScheduleFollowUp {
+                                    mode: crate::effects::QueuedCardMode::FollowUp { xcost_energy: None, .. },
+                                    ..
+                                }
+                            )
+                        }) {
+                            *xcost_energy = Some(spend);
                         }
-                        for (effect, eff_target) in crate::relic_db::collect_relic_triggered_effects(
-                            power_db::Trigger::PlayerOnPlay { card_type },
-                            &self.relics,
-                        ).into_iter().rev() {
-                            self.effect_queue.push_front((effect, eff_target));
+                        let mut sub_queue = std::collections::VecDeque::new();
+                        if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                            play_card_effects(
+                                &resolved_effects,
+                                target,
+                                player_powers,
+                                monsters,
+                                &mut sub_queue,
+                                CardPlayMode::XCostResolution { card_type },
+                            );
+                        }
+                        for item in sub_queue.into_iter().rev() {
+                            self.effect_queue.push_front(item);
                         }
                         if spend > 0 {
                             self.effect_queue.push_front((Effect::SpendEnergy(spend), ResolvedTarget::NoTarget));
@@ -2005,7 +2017,10 @@ impl GameState {
                             }
                         }
 
-                        if !self.play_autoplay_card(card, false) {
+                        if !self.schedule_queued_card(
+                            card,
+                            crate::effects::QueuedCardMode::AutoPlay { force_exhaust: false },
+                        ) {
                             self.drain_effect_queue();
                         }
                     }
@@ -2027,7 +2042,8 @@ impl GameState {
                                         draw_pile.push(card);
                                     }
                                     crate::screen::DiscardSelectDestination::Hand { cost_override } => {
-                                        hand.push(HandCard { card, cost_override });
+                                        let effective_override = apply_cost_override(&card, cost_override);
+                                        hand.push(HandCard { card, cost_override: effective_override });
                                     }
                                 }
                             }
@@ -2243,68 +2259,33 @@ impl GameState {
         }
     }
 
-    /// Play an autoplayed card (Havoc / Distilled Chaos). Builds the card's full effect
-    /// list once via `play_card_effects`, then either queues it directly (no target needed)
-    /// or routes it through `push_target_select_or_resolve` (returns true if paused).
-    fn play_autoplay_card(&mut self, card: Card, force_exhaust: bool) -> bool {
+    /// Step 1 of queueing an auto-played or follow-up card (`TargetSelectScreenAction` ->
+    /// `NewQueueCardAction`): chooses target if needed (pausing on `TargetSelect` when 2+
+    /// monsters are alive), then pushes `Effect::EnqueueQueuedCard` to the front of the queue.
+    /// Returns `true` if paused on `TargetSelect`.
+    fn schedule_queued_card(&mut self, card: Card, mode: crate::effects::QueuedCardMode) -> bool {
         let info = card_db::lookup(&card.id);
         let has_target = info.map(|i| i.target.has_target()).unwrap_or(false);
-        let is_power = info.map(|i| i.card_type == card_db::CardType::Power).unwrap_or(false);
-        let card_type = info.map(|i| i.card_type).unwrap_or(card_db::CardType::Skill);
-
-        // BGBirdFacedUrn.onUseCard uses addToTop, resolving BEFORE card.use().
-        let mut all_effects: Vec<Effect> = crate::relic_db::collect_relic_triggered_effects(
-            power_db::Trigger::PlayerOnPlay { card_type },
-            &self.relics,
-        )
-        .into_iter()
-        .map(|(effect, _)| effect)
-        .collect();
-
-        // Havoc (BGPlayDrawnCardAction) & Distilled Chaos use NewQueueCardAction(..., true),
-        // which does NOT set freeToPlayOnce in vanilla StS — so BGWristBlade only applies
-        // if the card itself has costForTurn == 0 (free_to_play = false).
-        let base_cost = info.map_or(card.cost, |i| i.effective_cost(card.upgraded));
-        let attack_bonus = attack_relic_bonus(&self.relics, &card, base_cost, false);
-        let modified_effects: Vec<Effect> = info
-            .map(|i| {
-                i.effective_effects(card.upgraded)
-                    .iter()
-                    .map(|e| apply_attack_relic_bonus(e, attack_bonus))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
-            let mut sub_queue = std::collections::VecDeque::new();
-            play_card_effects(
-                &modified_effects,
-                card_type,
-                ResolvedTarget::NoTarget,
-                player_powers,
-                monsters,
-                &mut sub_queue,
-                CardPlayMode::AutoPlay,
-            );
-            all_effects.extend(sub_queue.into_iter().map(|(e, _)| e));
-        }
-
-        if !is_power {
-            all_effects.push(Effect::DisposeCard {
-                card: card.clone(),
-                exhaust: force_exhaust,
-                rebound: false,
-            });
-        }
+        let enqueue = Effect::EnqueueQueuedCard { card: card.clone(), mode };
 
         if has_target {
-            self.push_target_select_or_resolve(TargetReason::Card(card), all_effects)
-        } else {
-            if let Some(Screen::Combat { .. }) = find_combat_in(&mut self.screen) {
-                for effect in all_effects.into_iter().rev() {
-                    self.effect_queue.push_front((effect, ResolvedTarget::NoTarget));
+            let has_live_monster = match find_combat_in(&mut self.screen) {
+                Some(Screen::Combat { monsters, .. }) => {
+                    monsters.iter().any(|m| m.state == MonsterState::Alive)
                 }
+                _ => false,
+            };
+            if has_live_monster {
+                self.push_target_select_or_resolve(TargetReason::Card(card), vec![enqueue])
+            } else {
+                // TargetSelectScreen.update() invokes action.execute(null) when 0 monsters
+                // are targetable; enqueue with NoTarget so PlayQueuedCard sees `canUse == false`
+                // and still disposes of the card without effects or triggers.
+                self.effect_queue.push_front((enqueue, ResolvedTarget::NoTarget));
+                false
             }
+        } else {
+            self.effect_queue.push_front((enqueue, ResolvedTarget::NoTarget));
             false
         }
     }
@@ -3593,7 +3574,8 @@ impl GameState {
                     }
                     if discard_pile.len() == 1 {
                         let card = discard_pile.pop().unwrap();
-                        hand.push(HandCard { card, cost_override: *cost_override });
+                        let effective_override = apply_cost_override(&card, *cost_override);
+                        hand.push(HandCard { card, cost_override: effective_override });
                         return EffectResult::Continue;
                     }
                     let cards: Vec<(u8, Card)> = discard_pile.iter().enumerate()
@@ -3702,26 +3684,32 @@ impl GameState {
                 });
                 return EffectResult::Paused;
             }
-            Effect::XCost { per_energy, bonus, card_type, fixed_cost } => {
+            Effect::XCost { per_energy, bonus, card_type, fixed_cost, dont_expend_energy, damage_bonus } => {
                 if let Some(spend) = *fixed_cost {
-                    // BGXCostCardAction constructor (lines 82-88) & update() (lines 120-154):
-                    // fixed_cost was captured at play time from CostOverrideFromAmount
-                    // (BGConfusionPower), before PlayerOnPlayAny reset it.
+                    // BGXCostCardAction: fixed_cost captured at play time (follow-up copy >
+                    // BGConfusionPower > isInAutoplay / SkillsCostZero > isCostModifiedForTurn).
                     let reps = (spend as i16 + bonus).max(0);
                     let mut resolved_effects = Vec::new();
                     for _ in 0..reps {
                         for e in per_energy.iter() {
-                            resolved_effects.push(e.clone());
+                            resolved_effects.push(apply_attack_relic_bonus(e, *damage_bonus));
                         }
                     }
                     let mut sub_queue = std::collections::VecDeque::new();
                     if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
-                        play_card_effects(&resolved_effects, *card_type, target, player_powers, monsters, &mut sub_queue, CardPlayMode::XCostResolution);
+                        play_card_effects(
+                            &resolved_effects,
+                            target,
+                            player_powers,
+                            monsters,
+                            &mut sub_queue,
+                            CardPlayMode::XCostResolution { card_type: *card_type },
+                        );
                     }
                     for item in sub_queue.into_iter().rev() {
                         self.effect_queue.push_front(item);
                     }
-                    if spend > 0 {
+                    if !*dont_expend_energy && spend > 0 {
                         self.effect_queue.push_front((Effect::SpendEnergy(spend), ResolvedTarget::NoTarget));
                     }
                 } else if let Some(Screen::Combat { player_energy, .. }) = self.screen.last() {
@@ -3735,6 +3723,7 @@ impl GameState {
                             _ => None,
                         },
                         max_energy,
+                        damage_bonus: *damage_bonus,
                     });
                     return EffectResult::Paused;
                 }
@@ -3750,16 +3739,19 @@ impl GameState {
                 }
             }
             Effect::DisposeCard { card, exhaust, rebound } => {
-                if *exhaust {
+                // UseCardAction.update checks `purgeOnUse` (Anger's rebound) before `exhaustCard`,
+                // so rebound wins over exhaust (e.g. Havoc playing Anger puts it on top of the
+                // draw pile without exhausting it or firing exhaust triggers).
+                if *rebound {
+                    if let Some(Screen::Combat { draw_pile, .. }) = find_combat_in(&mut self.screen) {
+                        draw_pile.push(card.clone());
+                    }
+                } else if *exhaust {
                     if let Some(Screen::Combat { .. }) = find_combat_in(&mut self.screen) {
                         self.effect_queue.push_front((Effect::ExhaustCard { card: card.clone() }, ResolvedTarget::NoTarget));
                     }
-                } else if let Some(Screen::Combat { discard_pile, draw_pile, .. }) = find_combat_in(&mut self.screen) {
-                    if *rebound {
-                        draw_pile.push(card.clone());
-                    } else {
-                        discard_pile.push(card.clone());
-                    }
+                } else if let Some(Screen::Combat { discard_pile, .. }) = find_combat_in(&mut self.screen) {
+                    discard_pile.push(card.clone());
                 }
             }
             Effect::ExhaustCard { card } => {
@@ -3881,7 +3873,10 @@ impl GameState {
                     None
                 };
                 if let Some(card) = card {
-                    if self.play_autoplay_card(card, true) {
+                    if self.schedule_queued_card(
+                        card,
+                        crate::effects::QueuedCardMode::AutoPlay { force_exhaust: true },
+                    ) {
                         return EffectResult::Paused;
                     }
                 }
@@ -4627,6 +4622,25 @@ impl GameState {
                     }
                 }
             }
+            Effect::TriggerPlayerOnPlay { card_type } => {
+                if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                    let triggered = power_db::collect_all_triggered_effects(
+                        power_db::Trigger::PlayerOnPlay { card_type: *card_type },
+                        player_powers,
+                        monsters,
+                    );
+                    // UseCardAction.<init>: `onUseCard` runs before the card's effects execute;
+                    // `addToBot` effects (e.g. SharpHidePower, BGCuriosityPower) land after
+                    // the card's own effects and BEFORE `UseCardAction.update` (Weak/Vuln
+                    // tick-down, `onAfterUseCard`, `onAfterCompletelyResolveCard`, card disposal).
+                    for entry in triggered.back {
+                        push_before_use_card_finish(&mut self.effect_queue, entry);
+                    }
+                    for entry in triggered.front.into_iter().rev() {
+                        self.effect_queue.push_front(entry);
+                    }
+                }
+            }
             Effect::TriggerPlayerAfterPlay => {
                 if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
                     let triggered = power_db::collect_all_triggered_effects(
@@ -4641,6 +4655,169 @@ impl GameState {
                     }
                     for entry in triggered.front.into_iter().rev() {
                         self.effect_queue.push_front(entry);
+                    }
+                }
+            }
+            Effect::TriggerPlayerAfterResolve { card_type } => {
+                if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                    let triggered = power_db::collect_all_triggered_effects(
+                        power_db::Trigger::PlayerAfterResolve { card_type: *card_type },
+                        player_powers,
+                        monsters,
+                    );
+                    // BGAngerPower.AfterCompletelyResolveCardPatch: runs in UseCardAction.update()
+                    // after `if (purgeOnUse) return;`, once per card (never on purged repeat copies).
+                    for entry in triggered.back.into_iter().rev() {
+                        self.effect_queue.push_front(entry);
+                    }
+                    for entry in triggered.front.into_iter().rev() {
+                        self.effect_queue.push_front(entry);
+                    }
+                }
+            }
+            Effect::ScheduleFollowUp { card, mode } => {
+                if self.schedule_queued_card(card.clone(), mode.clone()) {
+                    return EffectResult::Paused;
+                }
+            }
+            Effect::EnqueueQueuedCard { card, mode } => {
+                // NewQueueCardAction -> CardQueueItem constructor (BGAboutToUseCard.Patch2):
+                // consume a repeat power for AutoPlay cards (FollowUp has ignoreFurtherCopies = true),
+                // then append PlayQueuedCard to the card-queue zone (behind all pending actions,
+                // ahead of turn-phase barriers).
+                let is_repeated = if matches!(mode, crate::effects::QueuedCardMode::AutoPlay { .. }) {
+                    let card_type = card_db::lookup(&card.id)
+                        .map(|i| i.card_type)
+                        .unwrap_or(card_db::CardType::Skill);
+                    if let Some(Screen::Combat { player_powers, .. }) = find_combat_in(&mut self.screen) {
+                        consume_repeat_power(card_type, player_powers)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                push_to_card_queue(
+                    &mut self.effect_queue,
+                    (
+                        Effect::PlayQueuedCard {
+                            card: card.clone(),
+                            mode: mode.clone(),
+                            is_repeated,
+                        },
+                        target,
+                    ),
+                );
+            }
+            Effect::PlayQueuedCard { card, mode, is_repeated } => {
+                // GameActionManager.getNextAction reads cardQueue once `actions` is empty:
+                // check `canUse` against current state (Item B), then either build effects
+                // onto the front of the queue or skip effects/triggers and dispose of the card.
+                let info = card_db::lookup(&card.id);
+                let card_type = info.map(|i| i.card_type).unwrap_or(card_db::CardType::Skill);
+                let (cost_for_turn, cost_override, base_exhaust, is_autoplay, followup_xcost) = match mode {
+                    crate::effects::QueuedCardMode::AutoPlay { force_exhaust } => {
+                        let cft = info.map_or(card.cost, |i| i.effective_cost(card.upgraded));
+                        let ex = *force_exhaust || info.map_or(false, |i| i.does_exhaust(card.upgraded));
+                        (cft, None, ex, true, None)
+                    }
+                    crate::effects::QueuedCardMode::FollowUp {
+                        cost_for_turn,
+                        cost_override,
+                        exhaust,
+                        xcost_energy,
+                    } => (*cost_for_turn, *cost_override, *exhaust, false, *xcost_energy),
+                };
+
+                let playable = if let Some(Screen::Combat {
+                    hand, monsters, draw_pile, player_powers, player_energy, ..
+                }) = find_combat_in(&mut self.screen)
+                {
+                    can_use_card(
+                        card,
+                        cost_override,
+                        target,
+                        hand,
+                        monsters,
+                        draw_pile,
+                        player_powers,
+                        *player_energy,
+                        true,
+                    )
+                } else {
+                    false
+                };
+
+                if playable {
+                    // Havoc, Distilled Chaos, and FollowUpCardChain all use NewQueueCardAction(..., true),
+                    // which does not set freeToPlayOnce — BGWristBlade only checks `cost_for_turn == 0`.
+                    let attack_bonus = attack_relic_bonus(&self.relics, card, cost_for_turn, false);
+                    let modified_effects: Vec<Effect> = info
+                        .map(|i| {
+                            i.effective_effects(card.upgraded)
+                                .iter()
+                                .map(|e| apply_attack_relic_bonus(e, attack_bonus))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let rebound = info.map_or(false, |i| i.rebound);
+                    let mut sub_queue = std::collections::VecDeque::new();
+                    let relics_ref = &self.relics;
+                    if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                        let ctx = CardPlayContext {
+                            card,
+                            card_type,
+                            cost_for_turn,
+                            cost_override,
+                            base_exhaust,
+                            rebound,
+                            relics: relics_ref,
+                        };
+                        play_card_effects(
+                            &modified_effects,
+                            target,
+                            player_powers,
+                            monsters,
+                            &mut sub_queue,
+                            CardPlayMode::Queued {
+                                ctx,
+                                is_autoplay,
+                                is_repeated: *is_repeated,
+                                followup_xcost,
+                            },
+                        );
+                    }
+                    for item in sub_queue.into_iter().rev() {
+                        self.effect_queue.push_front(item);
+                    }
+                } else {
+                    // `canUse == false` in autoplay (`dontTriggerOnUseCard = true`):
+                    // no card effects and no onUseCard / onAfterUseCard / onAfterCardPlayed
+                    // triggers. A purged copy 1 still schedules its follow-up; an original card
+                    // is still disposed of (exhausted if Havoc or innate exhaust, else discarded;
+                    // rebound is false because card.use() never ran).
+                    if *is_repeated {
+                        self.effect_queue.push_front((
+                            Effect::ScheduleFollowUp {
+                                card: card.clone(),
+                                mode: crate::effects::QueuedCardMode::FollowUp {
+                                    cost_for_turn,
+                                    cost_override,
+                                    exhaust: base_exhaust,
+                                    xcost_energy: followup_xcost.or(if is_autoplay { Some(0) } else { None }),
+                                },
+                            },
+                            ResolvedTarget::NoTarget,
+                        ));
+                    } else {
+                        self.effect_queue.push_front((
+                            Effect::DisposeCard {
+                                card: card.clone(),
+                                exhaust: base_exhaust,
+                                rebound: false,
+                            },
+                            ResolvedTarget::NoTarget,
+                        ));
                     }
                 }
             }
@@ -5814,7 +5991,8 @@ fn attack_relic_bonus(relics: &[Relic], card: &Card, cost_for_turn: i8, free_to_
     if relics.iter().any(|r| r.id == "BGWristBlade") {
         let base_cost = card_db::lookup(&card.id).map_or(card.cost, |i| i.effective_cost(card.upgraded));
         let is_x_cost = base_cost == -1;
-        if !is_x_cost && (cost_for_turn == 0 || free_to_play) {
+        // BGWristBlade.atDamageModify: `c.costForTurn == 0 || (c.freeToPlayOnce && c.cost != -1)`
+        if cost_for_turn == 0 || (free_to_play && !is_x_cost) {
             bonus += 1;
         }
     }
@@ -5836,6 +6014,16 @@ fn apply_attack_relic_bonus(effect: &Effect, bonus: i16) -> Effect {
                 per_card,
                 exhaust_matched: *exhaust_matched,
                 bonus,
+            }
+        }
+        Effect::XCost { per_energy, bonus: extra_hits, card_type, fixed_cost, dont_expend_energy, damage_bonus } => {
+            Effect::XCost {
+                per_energy,
+                bonus: *extra_hits,
+                card_type: *card_type,
+                fixed_cost: *fixed_cost,
+                dont_expend_energy: *dont_expend_energy,
+                damage_bonus: damage_bonus + bonus,
             }
         }
         other => other.clone(),
@@ -5953,6 +6141,79 @@ fn card_type_of(card: &Card) -> Option<card_db::CardType> {
     }
 }
 
+/// `AbstractBGCard.setCostForTurn` (line 173): only modifies cards with `costForTurn >= -1`
+/// (normal and X-cost cards); unplayable cards with `cost == -2` (Status/Curse such as Wound)
+/// are unaffected.
+fn apply_cost_override(card: &Card, cost_override: Option<i8>) -> Option<i8> {
+    let base_cost = card_db::lookup(&card.id)
+        .map(|i| i.effective_cost(card.upgraded))
+        .unwrap_or(card.cost);
+    if base_cost >= -1 { cost_override } else { None }
+}
+
+/// Shared card playability check (`AbstractCard.canUse` / `AbstractBGCard.canUse`),
+/// used by both `combat_actions` (playing from hand) and `Effect::PlayQueuedCard`
+/// (auto-played and follow-up cards).
+///
+/// - When `autoplay` is `false`: checks energy affordability (`power_db::can_afford`), and
+///   target validity is left to `combat_actions` which enumerates living targets.
+/// - When `autoplay` is `true`: skips energy check, and targeted cards require `target` to
+///   be an `Alive` monster (`AbstractBGCard.canUse` lines 158-166).
+fn can_use_card(
+    card: &Card,
+    cost_override: Option<i8>,
+    target: ResolvedTarget,
+    hand: &[HandCard],
+    monsters: &[Monster],
+    draw_pile: &[Card],
+    player_powers: &[crate::types::Power],
+    energy: u8,
+    autoplay: bool,
+) -> bool {
+    if !power_db::can_play_cards(player_powers) {
+        return false;
+    }
+    let info = card_db::lookup(&card.id);
+    let printed_cost = info.map(|i| i.effective_cost(card.upgraded)).unwrap_or(card.cost);
+    if printed_cost < -1 {
+        return false;
+    }
+    let card_type = info.map(|i| i.card_type).unwrap_or(card_db::CardType::Skill);
+    if !autoplay {
+        let base_cost = cost_override.unwrap_or(printed_cost);
+        if !power_db::can_afford(base_cost, card_type, player_powers, energy) {
+            return false;
+        }
+    }
+    if let Some(cond) = info.and_then(|i| i.play_condition) {
+        use card_db::PlayCondition::*;
+        let met = match cond {
+            HandAllAttacks => hand.iter().all(|hc| hc.card.card_type == "ATTACK"),
+            HandNoOtherAttacks => {
+                // From hand, the card itself is still in `hand` (<= 1);
+                // in autoplay, it has already been removed from `hand` (== 0).
+                let attack_count = hand.iter().filter(|hc| hc.card.card_type == "ATTACK").count();
+                if autoplay { attack_count == 0 } else { attack_count <= 1 }
+            }
+            DrawPileEmpty => draw_pile.is_empty(),
+            Never => false,
+        };
+        if !met {
+            return false;
+        }
+    }
+    if autoplay && info.map(|i| i.target.has_target()).unwrap_or(false) {
+        match target {
+            ResolvedTarget::Monster(idx) => {
+                monsters.get(idx as usize).map_or(false, |m| m.state == MonsterState::Alive)
+            }
+            _ => false,
+        }
+    } else {
+        true
+    }
+}
+
 fn combat_actions(hand: &[HandCard], monsters: &[Monster], energy: u8, draw_pile: &[Card], player_powers: &[crate::types::Power]) -> Vec<Action> {
     let mut actions = Vec::new();
     if !power_db::can_play_cards(player_powers) {
@@ -5966,35 +6227,23 @@ fn combat_actions(hand: &[HandCard], monsters: &[Monster], energy: u8, draw_pile
         .map(|(i, m)| (i as u8, m))
         .collect();
 
-    // Precompute hand-level conditions for play predicates
-    let all_attacks = hand.iter().all(|hc| hc.card.card_type == "ATTACK");
-    let attack_count = hand.iter().filter(|hc| hc.card.card_type == "ATTACK").count();
-    let draw_pile_empty = draw_pile.is_empty();
-
     for (i, hc) in hand.iter().enumerate() {
-        let info = card_db::lookup(&hc.card.id);
-        let base_cost = hc.cost_override.unwrap_or_else(|| {
-            info.map(|i| i.effective_cost(hc.card.upgraded))
-                .unwrap_or(hc.card.cost)
-        });
-        let card_type = info.map(|i| i.card_type).unwrap_or(card_db::CardType::Skill);
-        if !power_db::can_afford(base_cost, card_type, player_powers, energy) {
+        if !can_use_card(
+            &hc.card,
+            hc.cost_override,
+            ResolvedTarget::NoTarget,
+            hand,
+            monsters,
+            draw_pile,
+            player_powers,
+            energy,
+            false,
+        ) {
             continue;
         }
-        // Check play condition
-        if let Some(cond) = info.and_then(|i| i.play_condition) {
-            use card_db::PlayCondition::*;
-            let met = match cond {
-                HandAllAttacks => all_attacks,
-                HandNoOtherAttacks => attack_count <= 1,
-                DrawPileEmpty => draw_pile_empty,
-                Never => false,
-            };
-            if !met {
-                continue;
-            }
-        }
-        let has_target = info.map(|i| i.target.has_target()).unwrap_or(false);
+        let has_target = card_db::lookup(&hc.card.id)
+            .map(|i| i.target.has_target())
+            .unwrap_or(false);
         if has_target {
             for &(mi, ref m) in &live_monsters {
                 actions.push(Action::PlayCard {
@@ -6024,11 +6273,66 @@ enum EffectResult {
     CombatOver,
 }
 
-/// Deal damage to a monster, accounting for its block.
-/// Insert `item` before the first turn-phase barrier (EndPlayerTurn / RunMonsterTurns /
-/// StartPlayerTurn) if one is queued, otherwise append to the back. This ensures reactive
-/// triggers (FeelNoPain, Juggernaut, etc.) resolve within their current phase.
+/// Insert `item` before the start of `UseCardAction.update` (Weak/Vuln tick-down,
+/// `onAfterUseCard`, `onAfterCompletelyResolveCard`, card disposal, follow-up scheduling,
+/// queued cards, or turn-phase barriers) so `onUseCard` `addToBot` triggers (e.g.
+/// `SharpHidePower`, `BGCuriosityPower`) resolve after the card's own effects and BEFORE
+/// `UseCardAction.update` (e.g. before `FeelNoPain` from exhausting the card).
+fn push_before_use_card_finish(
+    queue: &mut std::collections::VecDeque<(Effect, ResolvedTarget)>,
+    item: (Effect, ResolvedTarget),
+) {
+    if let Some(pos) = queue.iter().position(|(e, _)| {
+        matches!(
+            e,
+            Effect::TickDownAttackPowers { .. }
+                | Effect::TriggerPlayerAfterPlay
+                | Effect::TriggerPlayerAfterResolve { .. }
+                | Effect::DisposeCard { .. }
+                | Effect::ScheduleFollowUp { .. }
+                | Effect::PlayQueuedCard { .. }
+                | Effect::EndPlayerTurn
+                | Effect::DiscardHandAtEndOfTurn
+                | Effect::DiscardUnretainedHand(_)
+                | Effect::RunMonsterTurns
+                | Effect::StartPlayerTurn
+        )
+    }) {
+        queue.insert(pos, item);
+    } else {
+        queue.push_back(item);
+    }
+}
+
+/// Insert `item` at the back of the active action zone — before any queued cards
+/// (`Effect::PlayQueuedCard`, modeling `GameActionManager.cardQueue` waiting until
+/// `actions` is empty) and before turn-phase barriers. This ensures reactive triggers
+/// (`CurlUp`, `SporeCloud`, `FeelNoPain`, `Juggernaut`, etc.) resolve before queued
+/// auto-played or follow-up cards start.
 fn push_before_turn_barrier(
+    queue: &mut std::collections::VecDeque<(Effect, ResolvedTarget)>,
+    item: (Effect, ResolvedTarget),
+) {
+    if let Some(pos) = queue.iter().position(|(e, _)| {
+        matches!(
+            e,
+            Effect::PlayQueuedCard { .. }
+                | Effect::EndPlayerTurn
+                | Effect::DiscardHandAtEndOfTurn
+                | Effect::DiscardUnretainedHand(_)
+                | Effect::RunMonsterTurns
+                | Effect::StartPlayerTurn
+        )
+    }) {
+        queue.insert(pos, item);
+    } else {
+        queue.push_back(item);
+    }
+}
+
+/// Append a `PlayQueuedCard` entry to the card-queue zone (behind all active actions and
+/// any earlier queued cards in FIFO order, ahead of turn-phase barriers).
+fn push_to_card_queue(
     queue: &mut std::collections::VecDeque<(Effect, ResolvedTarget)>,
     item: (Effect, ResolvedTarget),
 ) {
@@ -6336,98 +6640,158 @@ fn apply_hand_select_action(
     }
 }
 
+/// Consume one stack of an active repeat power matching `card_type`
+/// (`BGDoubleAttackPower` / `BGBurstPower` in `BGAboutToUseCard.Patch2`).
+fn consume_repeat_power(
+    card_type: card_db::CardType,
+    player_powers: &mut Vec<crate::types::Power>,
+) -> bool {
+    let modifier = match card_type {
+        card_db::CardType::Attack => power_db::PowerModifier::RepeatAttack,
+        card_db::CardType::Skill => power_db::PowerModifier::RepeatSkill,
+        _ => return false,
+    };
+    if let Some(repeat_power_id) = power_db::find_active_modifier(modifier, player_powers) {
+        apply_power(player_powers, &repeat_power_id, -1);
+        true
+    } else {
+        false
+    }
+}
+
+/// Card metadata passed to `play_card_effects` for queueing disposition,
+/// follow-up copies (`BGDoubleAttackPower` / `BGBurstPower`), and X-cost overrides.
+struct CardPlayContext<'a> {
+    card: &'a Card,
+    card_type: card_db::CardType,
+    cost_for_turn: i8,
+    /// Explicit per-turn cost override (e.g. `Some(0)` from Liquid Memories).
+    cost_override: Option<i8>,
+    /// Base exhaust flag (`force_exhaust || card.exhaust`), before `BGCorruptionPower`.
+    base_exhaust: bool,
+    rebound: bool,
+    relics: &'a [Relic],
+}
+
 /// How a card is being queued into `play_card_effects`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CardPlayMode {
-    /// Played directly from hand (`Action::PlayCard`): consumes RepeatAttack/RepeatSkill
-    /// and fires `TriggerPlayerOnPlayAny` before each copy.
-    FromHand,
-    /// Played for free by Havoc or Distilled Chaos: does not consume repeat powers,
-    /// fires `TriggerPlayerOnPlayAny` and `TriggerPlayerAfterPlay`.
-    AutoPlay,
-    /// Resolving an X-cost card after its energy spend is known (`Effect::XCost` with
-    /// `fixed_cost` or `Screen::XCostSelect`): consumes repeat powers, skips
-    /// `TriggerPlayerOnPlayAny` on the first copy (already fired when the card was played).
-    XCostResolution,
+enum CardPlayMode<'a> {
+    /// Played directly from hand (`Action::PlayCard`); consumes repeat power here.
+    FromHand(CardPlayContext<'a>),
+    /// Played from `Effect::PlayQueuedCard` (auto-played or follow-up copy); repeat power
+    /// was already checked and consumed in `Effect::EnqueueQueuedCard`.
+    Queued {
+        ctx: CardPlayContext<'a>,
+        is_autoplay: bool,
+        is_repeated: bool,
+        followup_xcost: Option<u8>,
+    },
+    /// Resolving an X-cost card's expanded per-energy effects after energy spend is known
+    /// (`Effect::XCost` with `fixed_cost` or `Screen::XCostSelect`).
+    XCostResolution {
+        card_type: card_db::CardType,
+    },
 }
 
 /// Shared card-play queue builder used by every way of playing a card:
 /// - `Action::PlayCard` (from hand, including X-cost)
 /// - `Effect::XCost` / `Screen::XCostSelect` (post-energy-selection resolution)
-/// - `Effect::PlayLastDrawnFromHand` (Havoc) & `Action::PickAutoPlay` (Distilled Chaos)
-///
-/// Fires `TriggerPlayerOnPlayAny` before each copy's effects and `TriggerPlayerAfterPlay`
-/// after each copy's effects (matching `BGDoubleAttackPower` / `BGBurstPower` playing a
-/// purged copy followed by the original card, both of which invoke `UseCardAction.update()`'s
-/// `onAfterUseCard` before `purgeOnUse` returns).
+/// - `Effect::PlayQueuedCard` (Havoc, Distilled Chaos, and follow-up copies)
 fn play_card_effects(
     effects: &[Effect],
-    card_type: card_db::CardType,
     target: ResolvedTarget,
     player_powers: &mut Vec<crate::types::Power>,
     monsters: &[crate::types::Monster],
     effect_queue: &mut std::collections::VecDeque<(Effect, ResolvedTarget)>,
-    mode: CardPlayMode,
+    mode: CardPlayMode<'_>,
 ) {
-    let allow_repeat = matches!(mode, CardPlayMode::FromHand | CardPlayMode::XCostResolution);
-    let skip_first_on_play_any = matches!(mode, CardPlayMode::XCostResolution);
+    if let CardPlayMode::XCostResolution { card_type } = mode {
+        effect_queue.push_back((Effect::TriggerPlayerOnPlay { card_type }, ResolvedTarget::NoTarget));
+        for effect in effects {
+            effect_queue.push_back((effect.clone(), target));
+        }
+        if card_type == card_db::CardType::Attack {
+            effect_queue.push_back((make_tick_down_attack_powers_effect(player_powers, monsters), target));
+            effect_queue.push_back((Effect::ConsumeAkabeko, ResolvedTarget::NoTarget));
+        }
+        effect_queue.push_back((Effect::TriggerPlayerAfterPlay, ResolvedTarget::NoTarget));
+        return;
+    }
+
+    let (ctx, is_autoplay, is_repeated, followup_xcost) = match mode {
+        CardPlayMode::FromHand(ctx) => {
+            let repeated = consume_repeat_power(ctx.card_type, player_powers);
+            (ctx, false, repeated, None)
+        }
+        CardPlayMode::Queued { ctx, is_autoplay, is_repeated, followup_xcost } => {
+            (ctx, is_autoplay, is_repeated, followup_xcost)
+        }
+        CardPlayMode::XCostResolution { .. } => unreachable!(),
+    };
+
+    let is_attack = ctx.card_type == card_db::CardType::Attack;
+    let is_skill = ctx.card_type == card_db::CardType::Skill;
+    let corruption_exhaust = is_skill
+        && power_db::has_modifier(power_db::PowerModifier::SkillsExhaust, player_powers);
+    let effective_exhaust = ctx.base_exhaust || corruption_exhaust;
+
+    // Relic onUseCard triggers (BGBirdFacedUrn.onUseCard uses addToTop, resolving BEFORE
+    // card.use() effects like BGJuggernaut; BGMummifiedHand marks a Power played).
+    for item in crate::relic_db::collect_relic_triggered_effects(
+        power_db::Trigger::PlayerOnPlay { card_type: ctx.card_type },
+        ctx.relics,
+    ) {
+        effect_queue.push_back(item);
+    }
+
+    // AbstractPower.onAfterCardPlayed (CardGroup.triggerOnOtherCardPlayed): runs BEFORE
+    // the card's own queued effects.
+    effect_queue.push_back((Effect::TriggerPlayerOnPlayAny, ResolvedTarget::NoTarget));
+
     let has_xcost = effects.iter().any(|e| matches!(e, Effect::XCost { .. }));
+    let mut xcost_fixed: Option<u8> = None;
 
     if has_xcost {
-        // Capture CostOverrideFromAmount (BGConfusionPower) at play time BEFORE
-        // TriggerPlayerOnPlayAny resets Confusion to -1 (`BGXCostCardAction` constructor).
-        let captured_fixed_cost = power_db::cost_override(player_powers).map(|c| c.max(0) as u8);
-        if !skip_first_on_play_any {
-            effect_queue.push_back((Effect::TriggerPlayerOnPlayAny, ResolvedTarget::NoTarget));
-        }
-        // Queue the raw effects with captured fixed_cost; repeat, tick-down, and
-        // TriggerPlayerAfterPlay are handled when play_card_effects is called again
-        // with the resolved effects.
+        // BGXCostCardAction priority ladder (preProcessCard lines 35-68, constructor lines 78-103):
+        // 1. Repeated follow-up copy (copiedCard != null): replay copy 1's X, don't spend energy
+        // 2. BGConfusionPower (amount > -1): exactEnergyCost = amount, DO spend energy
+        // 3. isInAutoplay or BGCorruptionPower on Skill: exactEnergyCost = 0, don't spend energy
+        // 4. isCostModifiedForTurn (Liquid Memories cost_override): exactEnergyCost = costForTurn
+        // 5. Otherwise: open XCostSelect
+        let (fixed_cost, dont_expend_energy) = if let Some(x) = followup_xcost {
+            (Some(x), true)
+        } else if let Some(conf) = power_db::cost_override(player_powers) {
+            (Some(conf.max(0) as u8), false)
+        } else if is_autoplay
+            || (is_skill
+                && power_db::has_modifier(power_db::PowerModifier::SkillsCostZero, player_powers))
+        {
+            (Some(0), true)
+        } else if let Some(ov) = ctx.cost_override {
+            (Some(ov.max(0) as u8), false)
+        } else {
+            (None, false)
+        };
+        xcost_fixed = fixed_cost;
+
         for effect in effects {
             let mapped = match effect {
-                Effect::XCost { per_energy, bonus, card_type, .. } => Effect::XCost {
+                Effect::XCost { per_energy, bonus, card_type, damage_bonus, .. } => Effect::XCost {
                     per_energy,
                     bonus: *bonus,
                     card_type: *card_type,
-                    fixed_cost: captured_fixed_cost,
+                    fixed_cost,
+                    dont_expend_energy,
+                    damage_bonus: *damage_bonus,
                 },
                 other => other.clone(),
             };
             effect_queue.push_back((mapped, target));
         }
-        return;
-    }
-
-    let is_attack = card_type == card_db::CardType::Attack;
-    let is_skill = card_type == card_db::CardType::Skill;
-    let repeat_count = if allow_repeat && is_attack {
-        if let Some(repeat_power_id) = power_db::find_active_modifier(
-            power_db::PowerModifier::RepeatAttack,
-            player_powers,
-        ) {
-            apply_power(player_powers, &repeat_power_id, -1);
-            2
-        } else {
-            1
-        }
-    } else if allow_repeat && is_skill {
-        if let Some(repeat_power_id) = power_db::find_active_modifier(
-            power_db::PowerModifier::RepeatSkill,
-            player_powers,
-        ) {
-            apply_power(player_powers, &repeat_power_id, -1);
-            2
-        } else {
-            1
-        }
     } else {
-        1
-    };
-
-    for copy_idx in 0..repeat_count {
-        if !(skip_first_on_play_any && copy_idx == 0) {
-            effect_queue.push_back((Effect::TriggerPlayerOnPlayAny, ResolvedTarget::NoTarget));
-        }
+        effect_queue.push_back((
+            Effect::TriggerPlayerOnPlay { card_type: ctx.card_type },
+            ResolvedTarget::NoTarget,
+        ));
         for effect in effects {
             effect_queue.push_back((effect.clone(), target));
         }
@@ -6436,6 +6800,44 @@ fn play_card_effects(
             effect_queue.push_back((Effect::ConsumeAkabeko, ResolvedTarget::NoTarget));
         }
         effect_queue.push_back((Effect::TriggerPlayerAfterPlay, ResolvedTarget::NoTarget));
+    }
+
+    if is_repeated {
+        // BGDoubleAttackPower / BGBurstPower: copy 1 has purgeOnUse = true (skips
+        // onAfterCompletelyResolveCard and DisposeCard); original card is scheduled via
+        // FollowUpCardChainPatch (TargetSelectScreenAction + NewQueueCardAction).
+        effect_queue.push_back((
+            Effect::ScheduleFollowUp {
+                card: ctx.card.clone(),
+                mode: crate::effects::QueuedCardMode::FollowUp {
+                    cost_for_turn: ctx.cost_for_turn,
+                    cost_override: ctx.cost_override,
+                    exhaust: ctx.base_exhaust,
+                    xcost_energy: if has_xcost { xcost_fixed } else { None },
+                },
+            },
+            ResolvedTarget::NoTarget,
+        ));
+    } else {
+        // Original card: fires onAfterCompletelyResolveCard (BGAnger) unless purged
+        // (`ctx.rebound` models Anger's `purgeOnUse = true` + draw pile rebound),
+        // then disposes to draw pile / exhaust / discard.
+        if !ctx.rebound {
+            effect_queue.push_back((
+                Effect::TriggerPlayerAfterResolve { card_type: ctx.card_type },
+                ResolvedTarget::NoTarget,
+            ));
+        }
+        if ctx.card_type != card_db::CardType::Power {
+            effect_queue.push_back((
+                Effect::DisposeCard {
+                    card: ctx.card.clone(),
+                    exhaust: effective_exhaust,
+                    rebound: ctx.rebound,
+                },
+                ResolvedTarget::NoTarget,
+            ));
+        }
     }
 }
 
@@ -7987,10 +8389,11 @@ mod batch1_tests {
 
     #[test]
     fn havoc_playing_whirlwind_ticks_vulnerable_down_once() {
-        // Derived from BGVulnerableProccedPower.onAfterUseCard (lines 53-59):
-        // playing Whirlwind via Havoc (BGPlayDrawnCardAction -> BGWhirlwind ->
-        // BGXCostCardAction) ticks BGVulnerable down once when the card resolves,
-        // not once at play time and a second time after energy selection.
+        // Derived from BGXCostCardAction.preProcessCard (lines 48-51: isInAutoplay sets
+        // exactEnergyCost = 0, dontExpendResources = true), BGWhirlwindAction.update
+        // (lines 76-78: 0 hits emits WEAKVULN_ZEROHITS), and BGVulnerableProccedPower.onAfterUseCard
+        // (lines 53-59): playing Whirlwind via Havoc resolves at X = 0 without XCostSelect,
+        // deals 0 damage, spends 0 extra energy, and removes exactly 1 Vulnerable stack (2 -> 1).
         let mut s = combat_state(
             vec![HandCard { card: make_card("BGHavoc"), cost_override: None }],
             vec![make_card("BGWhirlwind")],
@@ -8008,22 +8411,1120 @@ mod batch1_tests {
 
         let play_havoc = play_card_action(&s, "BGHavoc", None);
         s.apply(&play_havoc);
-        assert!(
-            matches!(s.current_screen(), Screen::XCostSelect { .. }),
-            "Havoc playing Whirlwind opens XCostSelect"
-        );
-        // Spend 1 energy: 1 hit of 1 * 2 (Vulnerable) = 2 damage (10 -> 8 HP).
-        s.apply(&Action::PickChoice { choice_index: 1, label: "1".into() });
 
-        if let Screen::Combat { monsters, .. } = s.current_screen() {
-            assert_eq!(monsters[0].hp, 8, "1 hit with Vulnerable deals 2 damage");
+        if let Screen::Combat { monsters, player_energy, exhaust_pile, .. } = s.current_screen() {
+            assert_eq!(monsters[0].hp, 10, "auto-played Whirlwind has X = 0 (0 hits)");
+            assert_eq!(*player_energy, 2, "only Havoc's 1 energy is spent; Whirlwind spends 0");
+            assert!(
+                exhaust_pile.iter().any(|c| c.id == "BGWhirlwind"),
+                "Havoc exhausts the auto-played Whirlwind"
+            );
         } else {
-            panic!("expected Combat screen");
+            panic!("Havoc playing Whirlwind must resolve immediately without XCostSelect");
         }
         assert_eq!(
             monster_power_amt(&s, 0, "BGVulnerable"),
             Some(1),
             "exactly one Vulnerable stack must be removed (2 -> 1)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod card_play_fixes_tests {
+    use super::*;
+    use crate::screen::HandCard;
+    use crate::types::{Card, Monster, MonsterState, Potion, Power, Relic};
+
+    fn make_card_inner(id: &str, upgraded: bool) -> Card {
+        let info = card_db::lookup(id).expect("card in card_db");
+        let card_type = match info.card_type {
+            card_db::CardType::Attack => "ATTACK",
+            card_db::CardType::Skill => "SKILL",
+            card_db::CardType::Power => "POWER",
+            card_db::CardType::Status => "STATUS",
+            card_db::CardType::Curse => "CURSE",
+        };
+        Card {
+            id: id.to_string(),
+            name: id.to_string(),
+            cost: info.effective_cost(upgraded),
+            card_type: card_type.to_string(),
+            upgraded,
+        }
+    }
+
+    fn make_card(id: &str) -> Card {
+        make_card_inner(id, false)
+    }
+
+    fn make_upgraded_card(id: &str) -> Card {
+        make_card_inner(id, true)
+    }
+
+    fn make_relic(id: &str) -> Relic {
+        Relic {
+            id: id.to_string(),
+            name: id.to_string(),
+            counter: -1,
+            clickable: false,
+            pulsing: false,
+        }
+    }
+
+    fn make_monster(id: &str, hp: u16, max_hp: u16, powers: Vec<Power>) -> Monster {
+        let pattern = monster_db::lookup(id)
+            .map(|i| i.pattern)
+            .unwrap_or_default();
+        Monster {
+            id: id.to_string(),
+            name: id.to_string(),
+            hp,
+            max_hp,
+            block: 0,
+            intent: "ATTACK".to_string(),
+            damage: Some(1),
+            hits: 1,
+            powers,
+            state: MonsterState::Alive,
+            move_index: 0,
+            pattern,
+            lethal_response_used: false,
+            cannot_lose: false,
+        }
+    }
+
+    fn combat_state(
+        hand: Vec<HandCard>,
+        draw_pile: Vec<Card>,
+        monsters: Vec<Monster>,
+        energy: u8,
+        player_powers: Vec<Power>,
+        relics: Vec<Relic>,
+        potions: Vec<&str>,
+    ) -> GameState {
+        let potion_slots: Vec<Option<Potion>> = if potions.is_empty() {
+            vec![None, None]
+        } else {
+            potions
+                .into_iter()
+                .map(|id| Some(Potion { id: id.to_string(), name: id.to_string() }))
+                .collect()
+        };
+        let json = serde_json::json!({
+            "hp": 9,
+            "max_hp": 9,
+            "gold": 0,
+            "floor": 1,
+            "act": 1,
+            "ascension": 0,
+            "deck": [],
+            "relics": relics,
+            "potions": potion_slots,
+            "actions": [],
+            "screen": {
+                "type": "combat",
+                "encounter": "BoardGame:Cultist",
+                "monsters": monsters,
+                "hand": hand,
+                "draw_pile": draw_pile,
+                "discard_pile": [],
+                "exhaust_pile": [],
+                "player_block": 0,
+                "player_energy": energy,
+                "player_powers": player_powers,
+                "turn": 1,
+                "die_roll": 3,
+                "die_locked": true
+            }
+        });
+        let mut s = GameState::from_json(&json.to_string()).expect("valid combat json");
+        if let Screen::Combat { rng, .. } = s.current_screen_mut() {
+            *rng = crate::rng::Rng::from_seed(42);
+        }
+        s
+    }
+
+    fn play_card_action(s: &GameState, card_id: &str, target: Option<u8>) -> Action {
+        s.available_actions()
+            .into_iter()
+            .find(|a| {
+                matches!(
+                    a,
+                    Action::PlayCard { card, target_index, .. }
+                    if card.id == card_id && *target_index == target
+                )
+            })
+            .unwrap_or_else(|| panic!("no PlayCard action for {card_id} target={target:?}"))
+    }
+
+    fn use_potion_action(s: &GameState, slot: u8) -> Action {
+        s.available_actions()
+            .into_iter()
+            .find(|a| matches!(a, Action::UsePotion { slot: sl, .. } if *sl == slot))
+            .unwrap_or_else(|| panic!("no UsePotion action for slot {slot}"))
+    }
+
+    fn pick_autoplay_action(s: &GameState, card_id: &str) -> Action {
+        s.available_actions()
+            .into_iter()
+            .find(|a| matches!(a, Action::PickAutoPlay { card, .. } if card.id == card_id))
+            .unwrap_or_else(|| panic!("no PickAutoPlay action for {card_id}"))
+    }
+
+    fn pick_target_action(s: &GameState, target_idx: u8) -> Action {
+        s.available_actions()
+            .into_iter()
+            .find(|a| matches!(a, Action::PickTarget { target_index, .. } if *target_index == target_idx))
+            .unwrap_or_else(|| panic!("no PickTarget action for monster {target_idx}"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Item 1: Auto-played X-cost cards
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn item1_havoc_autoplay_whirlwind_plus_uses_x_zero_and_keeps_bonus_hit() {
+        // Derived from BGXCostCardAction.preProcessCard (lines 48-51: isInAutoplay sets
+        // exactEnergyCost = 0, dontExpendResources = true) and BGWhirlwindAction.update
+        // (line 52: effect = energyOnUse + extrahits).
+        // Havoc (cost 1) draws BGWhirlwind+ (bonus +1 hit): no XCostSelect, X = 0,
+        // 0 + 1 = 1 hit of 1 damage (10 -> 9 HP), energy 3 -> 2 (only Havoc spent).
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGHavoc"), cost_override: None }],
+            vec![make_upgraded_card("BGWhirlwind")],
+            vec![make_monster("BGCultist", 10, 10, vec![])],
+            3,
+            vec![],
+            vec![],
+            vec![],
+        );
+
+        let act = play_card_action(&s, "BGHavoc", None);
+        s.apply(&act);
+
+        if let Screen::Combat { monsters, player_energy, exhaust_pile, .. } = s.current_screen() {
+            assert_eq!(monsters[0].hp, 9, "Whirlwind+ at X=0 still gets its +1 bonus hit (10 -> 9)");
+            assert_eq!(*player_energy, 2, "Havoc spends 1 energy; auto-played Whirlwind+ spends 0");
+            assert!(exhaust_pile.iter().any(|c| c.id == "BGWhirlwind"));
+        } else {
+            panic!("expected Combat screen without XCostSelect");
+        }
+    }
+
+    #[test]
+    fn item1_distilled_chaos_autoplay_whirlwind_overridden_by_confusion() {
+        // Derived from BGXCostCardAction.preProcessCard (lines 48-51) and constructor
+        // (lines 82-88: active BGConfusionPower overrides exactEnergyCost = amount and
+        // sets dontExpendResources = false, taking precedence over isInAutoplay).
+        // Potions do not trigger PlayerOnPlayAny, so Confusion(2) stays active when
+        // Distilled Chaos plays BGWhirlwind+ (bonus +1 hit): 2 + 1 = 3 hits (10 -> 7 HP),
+        // spends 2 energy (3 -> 1), and Confusion resets to -1 via onAfterCardPlayed.
+        let mut s = combat_state(
+            vec![],
+            vec![make_upgraded_card("BGWhirlwind")],
+            vec![make_monster("BGCultist", 10, 10, vec![])],
+            3,
+            vec![Power { id: "__test_confusion".into(), amount: 2 }],
+            vec![],
+            vec!["BoardGame:BGDistilledChaos"],
+        );
+
+        let use_pot = use_potion_action(&s, 0);
+        s.apply(&use_pot);
+        // Distilled Chaos presents AutoPlaySelect with the drawn Whirlwind+.
+        assert!(matches!(s.current_screen(), Screen::AutoPlaySelect { .. }));
+        let pick = pick_autoplay_action(&s, "BGWhirlwind");
+        s.apply(&pick);
+
+        if let Screen::Combat { monsters, player_energy, player_powers, discard_pile, .. } = s.current_screen() {
+            assert_eq!(monsters[0].hp, 7, "Confusion(2) overrides autoplay X=0 -> 2+1=3 hits (10 -> 7)");
+            assert_eq!(*player_energy, 1, "Confusion forces spending 2 energy (3 -> 1)");
+            assert_eq!(
+                player_powers.iter().find(|p| p.id == "__test_confusion").map(|p| p.amount),
+                Some(-1),
+                "PlayerOnPlayAny resets Confusion to -1"
+            );
+            assert!(discard_pile.iter().any(|c| c.id == "BGWhirlwind"));
+        } else {
+            panic!("expected Combat screen without XCostSelect");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Item 2: Liquid Memories on an X-cost card (+ Wrist Blade & Confusion)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn item2_liquid_memories_whirlwind_fixes_x_zero_and_triggers_wrist_blade() {
+        // Derived from BetterDiscardPileToHandAction (setCostForTurn(0)),
+        // BGXCostCardAction.preProcessCard (lines 58-63: isCostModifiedForTurn fixes
+        // exactEnergyCost = costForTurn = 0), and BGWristBlade.atDamageModify
+        // (line 27: c.costForTurn == 0 adds +1 damage per hit).
+        // Liquid Memories brings back BGWhirlwind+ with cost_override = Some(0):
+        // no XCostSelect, X = 0 -> 1 bonus hit dealing 1 + 1 (Wrist Blade) = 2 damage (10 -> 8 HP),
+        // energy stays 3.
+        let mut s = combat_state(
+            vec![HandCard { card: make_upgraded_card("BGWhirlwind"), cost_override: Some(0) }],
+            vec![],
+            vec![make_monster("BGCultist", 10, 10, vec![])],
+            3,
+            vec![],
+            vec![make_relic("BGWristBlade")],
+            vec![],
+        );
+
+        let act = play_card_action(&s, "BGWhirlwind", None);
+        s.apply(&act);
+
+        if let Screen::Combat { monsters, player_energy, .. } = s.current_screen() {
+            assert_eq!(monsters[0].hp, 8, "Whirlwind+ at costForTurn=0: 1 hit * (1+1 Wrist Blade) = 2 dmg");
+            assert_eq!(*player_energy, 3, "0 energy spent for cost_override=0 Whirlwind+");
+        } else {
+            panic!("Liquid Memories Whirlwind must not open XCostSelect");
+        }
+    }
+
+    #[test]
+    fn item2_liquid_memories_whirlwind_overridden_by_confusion() {
+        // Derived from BGConfusionPower.ConfusionUseCardPatch (line 186: c.costForTurn > -1
+        // spends Confusion's amount) AND BGXCostCardAction constructor (lines 82-88) ->
+        // BGWhirlwindAction (line 73: !dontExpendResources spends Confusion's amount again):
+        // Liquid Memories sets costForTurn = 0 (> -1), so under Confusion(2) the mod charges
+        // twice (2 + 2 = 4), saturating at 0 energy.
+        let mut s5 = combat_state(
+            vec![HandCard { card: make_card("BGWhirlwind"), cost_override: Some(0) }],
+            vec![],
+            vec![make_monster("BGCultist", 10, 10, vec![])],
+            5,
+            vec![Power { id: "__test_confusion".into(), amount: 2 }],
+            vec![],
+            vec![],
+        );
+
+        let act5 = play_card_action(&s5, "BGWhirlwind", None);
+        s5.apply(&act5);
+
+        if let Screen::Combat { monsters, player_energy, .. } = s5.current_screen() {
+            assert_eq!(monsters[0].hp, 8, "Confusion(2) overrides cost_override=0 -> 2 hits (10 -> 8)");
+            assert_eq!(
+                *player_energy, 1,
+                "ConfusionUseCardPatch + BGWhirlwindAction charge Confusion(2) twice (5 -> 3 -> 1)"
+            );
+        } else {
+            panic!("expected Combat screen without XCostSelect");
+        }
+
+        // Starting at 3 energy: double charge (2 + 2) stops at 0.
+        let mut s3 = combat_state(
+            vec![HandCard { card: make_card("BGWhirlwind"), cost_override: Some(0) }],
+            vec![],
+            vec![make_monster("BGCultist", 10, 10, vec![])],
+            3,
+            vec![Power { id: "__test_confusion".into(), amount: 2 }],
+            vec![],
+            vec![],
+        );
+        let act3 = play_card_action(&s3, "BGWhirlwind", None);
+        s3.apply(&act3);
+        if let Screen::Combat { monsters, player_energy, .. } = s3.current_screen() {
+            assert_eq!(monsters[0].hp, 8);
+            assert_eq!(*player_energy, 0, "double charge of 2 from 3 energy stops at 0");
+        } else {
+            panic!("expected Combat screen without XCostSelect");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Item 3: On-play triggers — SharpHide (UseCardAction.<init>) vs Anger
+    // (onAfterCompletelyResolveCard)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn item3_sharp_hide_fires_on_autoplay_and_twice_on_repeated_attack() {
+        // Derived from SharpHidePower.onUseCard (called in UseCardAction.<init>):
+        // 1. Playing Strike with BGDoubleAttack active plays 2 copies -> SharpHide(1)
+        //    fires twice (2 thorns damage: player HP 9 -> 7).
+        // 2. Playing Havoc drawing Strike -> SharpHide(1) fires on the auto-played Strike
+        //    (player HP 7 -> 6).
+        let mut s = combat_state(
+            vec![
+                HandCard { card: make_card("BGStrike_R"), cost_override: None },
+                HandCard { card: make_card("BGHavoc"), cost_override: None },
+            ],
+            vec![make_card("BGStrike_R")],
+            vec![make_monster(
+                "BGGuardian",
+                20,
+                20,
+                vec![Power { id: "BGSharpHide".into(), amount: 1 }],
+            )],
+            3,
+            vec![Power { id: "BGDoubleAttack".into(), amount: 1 }],
+            vec![],
+            vec![],
+        );
+
+        let play_strike = play_card_action(&s, "BGStrike_R", Some(0));
+        s.apply(&play_strike);
+        assert_eq!(s.hp, 7, "SharpHide(1) must fire once per copy of Double-Tapped Strike (9 -> 7)");
+
+        let play_havoc = play_card_action(&s, "BGHavoc", None);
+        s.apply(&play_havoc);
+        assert_eq!(s.hp, 6, "SharpHide(1) must fire on Havoc's auto-played Strike (7 -> 6)");
+    }
+
+    #[test]
+    fn item3_anger_fires_once_on_repeated_skill_and_fires_on_autoplay_skill() {
+        // Derived from BGAngerPower.AfterCompletelyResolveCardPatch (UseCardAction.update
+        // after `if (purgeOnUse) return;`):
+        // 1. BGBurst(1) + BGDefend_R: copy 1 has purgeOnUse=true (skips Anger); original
+        //    copy 2 fires Anger once -> 1 thorns damage (blocked by Defend's 2 Block: 2 -> 1).
+        // 2. BGHavoc drawing BGDefend_R: both Havoc (Skill) and auto-played Defend (Skill)
+        //    resolve completely -> Anger fires twice (2 thorns total, 1+1 Block -> 0 Block, HP 9).
+        let mut s = combat_state(
+            vec![
+                HandCard { card: make_card("BGDefend_R"), cost_override: None },
+                HandCard { card: make_card("BGHavoc"), cost_override: None },
+            ],
+            vec![make_card("BGDefend_R")],
+            vec![make_monster(
+                "BGGremlinNob",
+                20,
+                20,
+                vec![Power { id: "BGAnger".into(), amount: 1 }],
+            )],
+            3,
+            vec![Power { id: "BGBurst".into(), amount: 1 }],
+            vec![],
+            vec![],
+        );
+
+        // BGBurst repeats BGDefend_R (+1 Block twice = 2 Block), Anger fires ONCE (-1 Block -> 1).
+        let play_defend = play_card_action(&s, "BGDefend_R", None);
+        s.apply(&play_defend);
+        if let Screen::Combat { player_block, .. } = s.current_screen() {
+            assert_eq!(*player_block, 1, "Burst+Defend gives 2 Block; Anger fires ONCE (2 - 1 = 1 Block)");
+            assert_eq!(s.hp, 9);
+        } else {
+            panic!("expected Combat screen");
+        }
+
+        // BGHavoc draws BGDefend_R (+1 Block -> 2 Block). Both Havoc and auto-played Defend
+        // are Skills that completely resolve -> Anger fires TWICE (2 - 2 = 0 Block, HP still 9).
+        let play_havoc = play_card_action(&s, "BGHavoc", None);
+        s.apply(&play_havoc);
+        if let Screen::Combat { player_block, .. } = s.current_screen() {
+            assert_eq!(*player_block, 0, "Anger fires for both Havoc and auto-played Defend (2 - 2 = 0)");
+            assert_eq!(s.hp, 9);
+        } else {
+            panic!("expected Combat screen");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Item 4: Repeat powers apply to auto-played cards
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn item4_double_attack_repeats_havoc_autoplayed_attack() {
+        // Derived from BGPlayDrawnCardAction (NewQueueCardAction -> 5-arg CardQueueItem)
+        // patched by BGAboutToUseCard.Patch2 -> BGDoubleAttackPower.onAboutToUseCard:
+        // Havoc drawing Strike while BGDoubleAttack(1) is active plays Strike twice
+        // (10 -> 8 HP), consumes BGDoubleAttack, and exhausts Strike once.
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGHavoc"), cost_override: None }],
+            vec![make_card("BGStrike_R")],
+            vec![make_monster("BGCultist", 10, 10, vec![])],
+            3,
+            vec![Power { id: "BGDoubleAttack".into(), amount: 1 }],
+            vec![],
+            vec![],
+        );
+
+        let act = play_card_action(&s, "BGHavoc", None);
+        s.apply(&act);
+
+        if let Screen::Combat { monsters, player_powers, exhaust_pile, .. } = s.current_screen() {
+            assert_eq!(monsters[0].hp, 8, "Havoc's auto-played Strike must be repeated (2 damage: 10 -> 8)");
+            assert!(
+                !player_powers.iter().any(|p| p.id == "BGDoubleAttack"),
+                "BGDoubleAttack(1) must be consumed"
+            );
+            assert_eq!(
+                exhaust_pile.iter().filter(|c| c.id == "BGStrike_R").count(),
+                1,
+                "only the original Strike is exhausted once (copy 1 is purgeOnUse)"
+            );
+        } else {
+            panic!("expected Combat screen");
+        }
+    }
+
+    #[test]
+    fn item4_burst_repeats_distilled_chaos_autoplayed_skill() {
+        // Derived from BGDistilledChaosChoice / FollowUpCardChainPatch (NewQueueCardAction)
+        // patched by BGAboutToUseCard.Patch2 -> BGBurstPower.onAboutToUseCard:
+        // Distilled Chaos playing BGDefend_R while BGBurst(1) is active grants 2 Block
+        // (1 Block per copy), consumes BGBurst, and discards Defend once.
+        let mut s = combat_state(
+            vec![],
+            vec![make_card("BGDefend_R")],
+            vec![make_monster("BGCultist", 10, 10, vec![])],
+            3,
+            vec![Power { id: "BGBurst".into(), amount: 1 }],
+            vec![],
+            vec!["BoardGame:BGDistilledChaos"],
+        );
+
+        let use_pot = use_potion_action(&s, 0);
+        s.apply(&use_pot);
+        let pick = pick_autoplay_action(&s, "BGDefend_R");
+        s.apply(&pick);
+
+        if let Screen::Combat { player_block, player_powers, discard_pile, .. } = s.current_screen() {
+            assert_eq!(*player_block, 2, "Burst repeats Distilled Chaos Defend (1 + 1 = 2 Block)");
+            assert!(!player_powers.iter().any(|p| p.id == "BGBurst"));
+            assert_eq!(discard_pile.iter().filter(|c| c.id == "BGDefend_R").count(), 1);
+        } else {
+            panic!("expected Combat screen");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Item 5: Second copy's target (FollowUpCardChainPatch + TargetSelectScreen)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn item5_repeated_attack_lets_player_choose_new_target_for_copy_two() {
+        // Derived from AbstractBGCard.FollowUpCardChainPatch (lines 341-349) and
+        // TargetSelectScreen.update: when 2+ monsters survive copy 1, TargetSelect opens
+        // so the player can choose a different target for copy 2.
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGStrike_R"), cost_override: None }],
+            vec![],
+            vec![
+                make_monster("BGCultist", 5, 5, vec![]),
+                make_monster("BGCultist", 5, 5, vec![]),
+            ],
+            3,
+            vec![Power { id: "BGDoubleAttack".into(), amount: 1 }],
+            vec![],
+            vec![],
+        );
+
+        let play_strike = play_card_action(&s, "BGStrike_R", Some(0));
+        s.apply(&play_strike);
+
+        // Copy 1 hit monster 0 (5 -> 4); copy 2 must pause on TargetSelect.
+        assert!(
+            matches!(s.current_screen(), Screen::TargetSelect { .. }),
+            "2 live monsters remain -> copy 2 must open TargetSelect"
+        );
+        // Pick monster 1 for copy 2.
+        let pick = pick_target_action(&s, 1);
+        s.apply(&pick);
+
+        if let Screen::Combat { monsters, discard_pile, .. } = s.current_screen() {
+            assert_eq!(monsters[0].hp, 4, "copy 1 damaged monster 0 (5 -> 4)");
+            assert_eq!(monsters[1].hp, 4, "copy 2 damaged chosen monster 1 (5 -> 4)");
+            assert_eq!(discard_pile.iter().filter(|c| c.id == "BGStrike_R").count(), 1);
+        } else {
+            panic!("expected Combat screen after PickTarget");
+        }
+    }
+
+    #[test]
+    fn item5_repeated_attack_auto_targets_survivor_when_copy_one_kills() {
+        // Derived from TargetSelectScreen.update (lines 107-115: monstercount == 1
+        // auto-executes on the sole surviving monster without opening the screen).
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGStrike_R"), cost_override: None }],
+            vec![],
+            vec![
+                make_monster("BGCultist", 1, 5, vec![]),
+                make_monster("BGCultist", 5, 5, vec![]),
+            ],
+            3,
+            vec![Power { id: "BGDoubleAttack".into(), amount: 1 }],
+            vec![],
+            vec![],
+        );
+
+        let play_strike = play_card_action(&s, "BGStrike_R", Some(0));
+        s.apply(&play_strike);
+
+        if let Screen::Combat { monsters, .. } = s.current_screen() {
+            assert_eq!(monsters[0].state, MonsterState::Dead, "copy 1 killed monster 0");
+            assert_eq!(monsters[1].hp, 4, "copy 2 auto-targeted sole survivor monster 1 (5 -> 4)");
+        } else {
+            panic!("expected Combat screen (auto-targeted when 1 monster remains)");
+        }
+    }
+
+    #[test]
+    fn item5_repeated_bash_snapshots_vulnerable_freshly_for_copy_two() {
+        // Derived from BGDoubleAttackPower + AbstractBGCard.FollowUpCardChainPatch:
+        // copy 1 of BGBash deals 2 dmg and applies BGVulnerable(1) (no pre-existing Vuln to tick down).
+        // Copy 2 runs as a fresh card play: it sees BGVulnerable(1) -> deals 2 * 2 = 4 dmg (8 -> 4),
+        // applies BGVulnerable(+1 -> 2), and ticks down the pre-existing stack (2 -> 1).
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGBash"), cost_override: None }],
+            vec![],
+            vec![make_monster("BGCultist", 10, 10, vec![])],
+            3,
+            vec![Power { id: "BGDoubleAttack".into(), amount: 1 }],
+            vec![],
+            vec![],
+        );
+
+        let play_bash = play_card_action(&s, "BGBash", Some(0));
+        s.apply(&play_bash);
+
+        if let Screen::Combat { monsters, .. } = s.current_screen() {
+            assert_eq!(monsters[0].hp, 4, "Bash copy 1 deals 2 + Vuln(1), copy 2 deals 4 (10 -> 4)");
+            assert_eq!(
+                monsters[0].powers.iter().find(|p| p.id == "BGVulnerable").map(|p| p.amount),
+                Some(1),
+                "copy 2 applies +1 Vuln (1 -> 2) and ticks down the 1 stack present at copy 2 start (2 -> 1)"
+            );
+        } else {
+            panic!("expected Combat screen");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Item 6: Relic onUseCard triggers (BGBirdFacedUrn)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn item6_bird_faced_urn_triggers_on_hand_and_autoplayed_power() {
+        // Derived from BGBirdFacedUrn.onUseCard (called in UseCardAction.<init> via
+        // addToTop): fires on every Power played, including via Havoc and Distilled Chaos.
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGHavoc"), cost_override: None }],
+            vec![make_card("BGInflame")],
+            vec![make_monster("BGCultist", 10, 10, vec![])],
+            3,
+            vec![],
+            vec![make_relic("BGBird Faced Urn")],
+            vec![],
+        );
+
+        let play_havoc = play_card_action(&s, "BGHavoc", None);
+        s.apply(&play_havoc);
+
+        if let Screen::Combat { player_block, player_powers, .. } = s.current_screen() {
+            assert_eq!(*player_block, 1, "BGBird Faced Urn grants 1 Block on auto-played BGInflame");
+            assert_eq!(
+                player_powers.iter().find(|p| p.id == "Strength").map(|p| p.amount),
+                Some(1),
+                "BGInflame still applies Strength(1)"
+            );
+        } else {
+            panic!("expected Combat screen");
+        }
+    }
+
+    #[test]
+    fn item5_repeated_xcost_replays_chosen_x_for_free() {
+        // Derived from BGXCostCardAction constructor (lines 97-102: copiedCard != null
+        // reuses copy 1's energyOnUse and sets dontExpendResources = true):
+        // BGDoubleAttack(1) + BGWhirlwind from hand with 3 energy, picking X = 2 ->
+        // copy 1 spends 2 energy (3 -> 1) and hits twice; copy 2 replays X = 2 for free
+        // (energy stays 1) and hits twice more (total 4 damage: 10 -> 6 HP).
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGWhirlwind"), cost_override: None }],
+            vec![],
+            vec![make_monster("BGCultist", 10, 10, vec![])],
+            3,
+            vec![Power { id: "BGDoubleAttack".into(), amount: 1 }],
+            vec![],
+            vec![],
+        );
+
+        let play_ww = play_card_action(&s, "BGWhirlwind", None);
+        s.apply(&play_ww);
+        assert!(matches!(s.current_screen(), Screen::XCostSelect { .. }));
+        s.apply(&Action::PickChoice { choice_index: 2, label: "2".into() });
+
+        if let Screen::Combat { monsters, player_energy, discard_pile, .. } = s.current_screen() {
+            assert_eq!(monsters[0].hp, 6, "2 hits from copy 1 + 2 free hits from copy 2 = 4 dmg (10 -> 6)");
+            assert_eq!(*player_energy, 1, "only copy 1 spends 2 energy (3 -> 1)");
+            assert_eq!(discard_pile.iter().filter(|c| c.id == "BGWhirlwind").count(), 1);
+        } else {
+            panic!("expected Combat screen after XCostSelect");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Additional card-play fixes: Auto-play Exhaust, Corruption, Rebound
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn extra_distilled_chaos_respects_innate_exhaust_corruption_and_rebound() {
+        // Derived from UseCardAction.update (honors card.exhaust), BGCorruptionPower.onUseCard
+        // (sets action.exhaustCard = true for Skills), and BGAnger.use (rebounds to draw pile):
+        // 1. Distilled Chaos playing BGSeeing Red (innate exhaust) -> exhausted.
+        // 2. Distilled Chaos playing BGDefend_R with BGCorruption -> exhausted.
+        // 3. Distilled Chaos playing BGAnger (card, rebound=true) -> top of draw pile.
+        let mut s = combat_state(
+            vec![],
+            vec![
+                make_card("BGAnger"),
+                make_card("BGDefend_R"),
+                make_card("BGSeeing Red"),
+            ],
+            vec![make_monster("BGCultist", 20, 20, vec![])],
+            3,
+            vec![Power { id: "BGCorruption".into(), amount: 1 }],
+            vec![],
+            vec!["BoardGame:BGDistilledChaos"],
+        );
+
+        let use_pot = use_potion_action(&s, 0);
+        s.apply(&use_pot);
+        // Play all three cards from AutoPlaySelect.
+        for expected_id in ["BGSeeing Red", "BGDefend_R", "BGAnger"] {
+            let pick = pick_autoplay_action(&s, expected_id);
+            s.apply(&pick);
+        }
+
+        if let Screen::Combat { exhaust_pile, draw_pile, discard_pile, .. } = s.current_screen() {
+            assert!(
+                exhaust_pile.iter().any(|c| c.id == "BGSeeing Red"),
+                "innate-exhaust BGSeeing Red played by Distilled Chaos must exhaust"
+            );
+            assert!(
+                exhaust_pile.iter().any(|c| c.id == "BGDefend_R"),
+                "Skill played by Distilled Chaos under BGCorruption must exhaust"
+            );
+            assert_eq!(
+                draw_pile.last().map(|c| c.id.as_str()),
+                Some("BGAnger"),
+                "BGAnger (rebound) played by Distilled Chaos goes to top of draw pile"
+            );
+            assert!(discard_pile.is_empty(), "none of the 3 cards should be in discard pile");
+        } else {
+            panic!("expected Combat screen");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Round 2 corrections (A–F)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn round2_a_repeated_copy_two_hits_curl_up_block() {
+        // Derived from GameActionManager.getNextAction (`cardQueue` only drains once
+        // `actions` is empty) and AbstractBGCard.FollowUpCardChainPatch:
+        // Copy 1 of BGStrike_R hits a Louse (10 -> 9 HP) and queues BGCurlUp's 3 Block;
+        // Curl Up's Block resolves BEFORE copy 2 starts, so copy 2 hits the 3 Block
+        // (leaving 9 HP and 2 Block, NOT 8 HP and 3 Block).
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGStrike_R"), cost_override: None }],
+            vec![],
+            vec![make_monster(
+                "BGFuzzyLouseNormal",
+                10,
+                10,
+                vec![Power { id: "BGCurlUp".into(), amount: 3 }],
+            )],
+            3,
+            vec![Power { id: "BGDoubleAttack".into(), amount: 1 }],
+            vec![],
+            vec![],
+        );
+
+        let act = play_card_action(&s, "BGStrike_R", Some(0));
+        s.apply(&act);
+
+        if let Screen::Combat { monsters, .. } = s.current_screen() {
+            assert_eq!(monsters[0].hp, 9, "copy 2 must hit Curl Up's Block rather than HP");
+            assert_eq!(monsters[0].block, 2, "Curl Up gave 3 Block before copy 2 dealt 1 dmg (3 -> 2)");
+        } else {
+            panic!("expected Combat screen");
+        }
+    }
+
+    #[test]
+    fn round2_a_havoc_drawing_reshuffling_card_finds_havoc_in_discard() {
+        // Derived from BGPlayDrawnCardAction (`NewQueueCardAction` puts the drawn card on
+        // `cardQueue`, which waits until Havoc's own `UseCardAction` finishes):
+        // BGHavoc finishes and moves to discard_pile BEFORE BGPommel Strike executes, so
+        // Pommel Strike's Draw(1) reshuffles discard_pile and draws BGHavoc into hand.
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGHavoc"), cost_override: None }],
+            vec![make_card("BGPommel Strike")],
+            vec![make_monster("BGCultist", 10, 10, vec![])],
+            3,
+            vec![],
+            vec![],
+            vec![],
+        );
+
+        let act = play_card_action(&s, "BGHavoc", None);
+        s.apply(&act);
+
+        if let Screen::Combat { hand, monsters, exhaust_pile, discard_pile, .. } = s.current_screen() {
+            assert_eq!(monsters[0].hp, 8, "Pommel Strike dealt 2 damage (10 -> 8)");
+            assert_eq!(
+                hand.iter().map(|hc| hc.card.id.as_str()).collect::<Vec<_>>(),
+                vec!["BGHavoc"],
+                "BGHavoc was already in discard_pile before Pommel Strike drew, so reshuffle drew BGHavoc"
+            );
+            assert!(exhaust_pile.iter().any(|c| c.id == "BGPommel Strike"));
+            assert!(discard_pile.is_empty());
+        } else {
+            panic!("expected Combat screen");
+        }
+    }
+
+    #[test]
+    fn round2_b_havoc_on_wound_exhausts_without_play_triggers_and_keeps_confusion() {
+        // Derived from GameActionManager.getNextAction (canUse == false in autoplay sets
+        // dontTriggerOnUseCard = true and goes straight to UseCardAction):
+        // 1. BGHavoc drawing Wound: Wound exhausts (FeelNoPain grants 2 Block), and
+        //    __test_after_play_countdown ticks only once (for Havoc, NOT Wound).
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGHavoc"), cost_override: None }],
+            vec![make_card("Wound")],
+            vec![make_monster("BGCultist", 10, 10, vec![])],
+            3,
+            vec![
+                Power { id: "FeelNoPain".into(), amount: 2 },
+                Power { id: "__test_after_play_countdown".into(), amount: 5 },
+            ],
+            vec![],
+            vec![],
+        );
+
+        let act = play_card_action(&s, "BGHavoc", None);
+        s.apply(&act);
+
+        if let Screen::Combat { exhaust_pile, discard_pile, player_block, player_powers, .. } = s.current_screen() {
+            assert!(exhaust_pile.iter().any(|c| c.id == "Wound"), "Havoc exhausts unplayable Wound");
+            assert!(discard_pile.iter().any(|c| c.id == "BGHavoc"));
+            assert_eq!(*player_block, 2, "FeelNoPain still fires when Havoc exhausts Wound");
+            assert_eq!(
+                player_powers.iter().find(|p| p.id == "__test_after_play_countdown").map(|p| p.amount),
+                Some(4),
+                "PlayerAfterPlay fires for Havoc only (5 -> 4), NOT for unplayable Wound"
+            );
+        } else {
+            panic!("expected Combat screen");
+        }
+
+        // 2. Direct Havoc autoplay (`PlayLastDrawnFromHand`) on Wound while Confusion(2) is
+        //    active: Wound exhausts (FeelNoPain fires), and Confusion(2) is NOT reset because
+        //    onAfterCardPlayed does not fire when dontTriggerOnUseCard = true.
+        let mut s2 = combat_state(
+            vec![HandCard { card: make_card("Wound"), cost_override: None }],
+            vec![],
+            vec![make_monster("BGCultist", 10, 10, vec![])],
+            3,
+            vec![
+                Power { id: "__test_confusion".into(), amount: 2 },
+                Power { id: "FeelNoPain".into(), amount: 2 },
+            ],
+            vec![],
+            vec![],
+        );
+        s2.effect_queue
+            .push_back((Effect::PlayLastDrawnFromHand, ResolvedTarget::NoTarget));
+        s2.drain_effect_queue();
+
+        if let Screen::Combat { exhaust_pile, player_block, player_powers, .. } = s2.current_screen() {
+            assert!(exhaust_pile.iter().any(|c| c.id == "Wound"));
+            assert_eq!(*player_block, 2, "FeelNoPain still fires on exhausted Wound");
+            assert_eq!(
+                player_powers.iter().find(|p| p.id == "__test_confusion").map(|p| p.amount),
+                Some(2),
+                "Confusion must NOT be reset by unplayable auto-played Wound"
+            );
+        } else {
+            panic!("expected Combat screen");
+        }
+    }
+
+    #[test]
+    fn round2_b_distilled_chaos_on_wound_discards_without_play_triggers() {
+        // Derived from GameActionManager.getNextAction + BGDistilledChaosChoice
+        // (`exhaustOnUseOnce = false`): Distilled Chaos playing a Wound discards it
+        // without exhausting it, firing no play triggers and keeping Confusion intact.
+        let mut s = combat_state(
+            vec![],
+            vec![make_card("Wound")],
+            vec![make_monster("BGCultist", 10, 10, vec![])],
+            3,
+            vec![
+                Power { id: "__test_confusion".into(), amount: 2 },
+                Power { id: "__test_after_play_countdown".into(), amount: 5 },
+            ],
+            vec![],
+            vec!["BoardGame:BGDistilledChaos"],
+        );
+
+        let use_pot = use_potion_action(&s, 0);
+        s.apply(&use_pot);
+        let pick = pick_autoplay_action(&s, "Wound");
+        s.apply(&pick);
+
+        if let Screen::Combat { discard_pile, exhaust_pile, player_powers, .. } = s.current_screen() {
+            assert!(discard_pile.iter().any(|c| c.id == "Wound"), "Distilled Chaos discards Wound");
+            assert!(exhaust_pile.is_empty(), "Distilled Chaos must not exhaust Wound");
+            assert_eq!(
+                player_powers.iter().find(|p| p.id == "__test_after_play_countdown").map(|p| p.amount),
+                Some(5),
+                "PlayerAfterPlay must not fire for unplayable Wound"
+            );
+            assert_eq!(
+                player_powers.iter().find(|p| p.id == "__test_confusion").map(|p| p.amount),
+                Some(2),
+                "Confusion must not reset for unplayable Wound"
+            );
+        } else {
+            panic!("expected Combat screen");
+        }
+    }
+
+    #[test]
+    fn round2_b_havoc_on_clash_with_skill_in_hand_exhausts_without_effects_or_triggers() {
+        // Derived from BGClash.canUse (checks every card in hand is ATTACK) called by
+        // GameActionManager.getNextAction for auto-played cards:
+        // Hand has [BGHavoc, BGDefend_R]; Havoc draws BGClash -> Clash fails canUse ->
+        // 0 damage, SharpHide does NOT trigger, PlayerAfterPlay only ticks once (for Havoc),
+        // and Clash is exhausted (triggering FeelNoPain).
+        let mut s = combat_state(
+            vec![
+                HandCard { card: make_card("BGHavoc"), cost_override: None },
+                HandCard { card: make_card("BGDefend_R"), cost_override: None },
+            ],
+            vec![make_card("BGClash")],
+            vec![make_monster(
+                "BGGuardian",
+                10,
+                10,
+                vec![Power { id: "BGSharpHide".into(), amount: 1 }],
+            )],
+            3,
+            vec![
+                Power { id: "FeelNoPain".into(), amount: 2 },
+                Power { id: "__test_after_play_countdown".into(), amount: 5 },
+            ],
+            vec![],
+            vec![],
+        );
+
+        let act = play_card_action(&s, "BGHavoc", None);
+        s.apply(&act);
+
+        assert_eq!(s.hp, 9, "SharpHide must not trigger when Clash fails canUse");
+        if let Screen::Combat { monsters, exhaust_pile, player_block, player_powers, .. } = s.current_screen() {
+            assert_eq!(monsters[0].hp, 10, "unplayable Clash deals 0 damage");
+            assert!(exhaust_pile.iter().any(|c| c.id == "BGClash"), "Havoc still exhausts unplayable Clash");
+            assert_eq!(*player_block, 2, "FeelNoPain fires when Clash is exhausted");
+            assert_eq!(
+                player_powers.iter().find(|p| p.id == "__test_after_play_countdown").map(|p| p.amount),
+                Some(4),
+                "PlayerAfterPlay fires for Havoc only (5 -> 4), NOT Clash"
+            );
+        } else {
+            panic!("expected Combat screen");
+        }
+    }
+
+    #[test]
+    fn round2_b_repeated_targeted_attack_with_no_living_target_skips_effects_and_triggers() {
+        // Derived from AbstractBGCard.canUse (lines 158-166: in autoplay, targeted card with
+        // null/dead/halfDead target returns false):
+        // BGDoubleAttack(1) + BGIron Wave (1 dmg, 1 Block) against 1-HP BGSlimeBoss ->
+        // copy 1 sends Slime Boss to HalfDead (0 living targets, combat continues) and grants 1 Block;
+        // copy 2 fails canUse -> NO second Block (stays 1), NO second PlayerAfterPlay (5 -> 4),
+        // and BGIron Wave is still disposed to discard_pile.
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGIron Wave"), cost_override: None }],
+            vec![],
+            vec![make_monster("BGSlimeBoss", 1, 22, vec![Power { id: "BGSplit".into(), amount: 1 }])],
+            3,
+            vec![
+                Power { id: "BGDoubleAttack".into(), amount: 1 },
+                Power { id: "__test_after_play_countdown".into(), amount: 5 },
+            ],
+            vec![],
+            vec![],
+        );
+
+        let act = play_card_action(&s, "BGIron Wave", Some(0));
+        s.apply(&act);
+
+        if let Screen::Combat { monsters, player_block, player_powers, discard_pile, .. } = s.current_screen() {
+            assert_eq!(monsters[0].state, MonsterState::HalfDead, "copy 1 sent Slime Boss to HalfDead");
+            assert_eq!(*player_block, 1, "copy 2 failed canUse and must NOT grant a second Block");
+            assert_eq!(
+                player_powers.iter().find(|p| p.id == "__test_after_play_countdown").map(|p| p.amount),
+                Some(4),
+                "copy 2 failed canUse and must NOT fire PlayerAfterPlay (5 -> 4)"
+            );
+            assert!(
+                discard_pile.iter().any(|c| c.id == "BGIron Wave"),
+                "copy 2 must still dispose BGIron Wave to discard_pile"
+            );
+        } else {
+            panic!("expected Combat screen (HalfDead Slime Boss keeps combat open)");
+        }
+    }
+
+    #[test]
+    fn round2_c_havoc_on_anger_rebounds_without_exhaust_or_after_resolve() {
+        // Derived from UseCardAction.update (`purgeOnUse` checked before `exhaustCard` and
+        // returns before `onAfterCompletelyResolveCard`) and BGAnger.use:
+        // BGHavoc playing BGAnger deals 1 dmg (10 -> 9), puts BGAnger on top of draw_pile
+        // (rebound wins over Havoc's exhaust), triggers NO FeelNoPain (0 Block), and does
+        // NOT fire PlayerAfterResolve (__test_after_resolve_attack grants 0 Block).
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGHavoc"), cost_override: None }],
+            vec![make_card("BGAnger")],
+            vec![make_monster("BGCultist", 10, 10, vec![])],
+            3,
+            vec![
+                Power { id: "FeelNoPain".into(), amount: 2 },
+                Power { id: "__test_after_resolve_attack".into(), amount: 3 },
+            ],
+            vec![],
+            vec![],
+        );
+
+        let act = play_card_action(&s, "BGHavoc", None);
+        s.apply(&act);
+
+        if let Screen::Combat { monsters, draw_pile, exhaust_pile, discard_pile, player_block, .. } = s.current_screen() {
+            assert_eq!(monsters[0].hp, 9, "Anger dealt 1 damage (10 -> 9)");
+            assert_eq!(
+                draw_pile.last().map(|c| c.id.as_str()),
+                Some("BGAnger"),
+                "Anger rebounds to top of draw_pile instead of exhausting under Havoc"
+            );
+            assert!(exhaust_pile.is_empty(), "Anger must not be exhausted");
+            assert!(discard_pile.iter().any(|c| c.id == "BGHavoc"));
+            assert_eq!(
+                *player_block, 0,
+                "neither FeelNoPain nor PlayerAfterResolve may fire for rebounding Anger"
+            );
+        } else {
+            panic!("expected Combat screen");
+        }
+    }
+
+    #[test]
+    fn round2_e_sharp_hide_hits_before_feel_no_pain_on_exhausting_attack() {
+        // Derived from UseCardAction.<init> (SharpHidePower.onUseCard calls addToBot BEFORE
+        // UseCardAction itself is queued) vs UseCardAction.update (exhausts card and triggers
+        // FeelNoPain):
+        // Playing BGFeed (innate-exhaust Attack) against Guardian with BGSharpHide(1) while
+        // player has FeelNoPain(2), 9 HP, 0 Block -> Sharp Hide hits BEFORE Feel No Pain's
+        // Block arrives, leaving HP = 8 and Block = 2 (NOT HP = 9 and Block = 1).
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGFeed"), cost_override: None }],
+            vec![],
+            vec![make_monster(
+                "BGGuardian",
+                20,
+                20,
+                vec![Power { id: "BGSharpHide".into(), amount: 1 }],
+            )],
+            3,
+            vec![Power { id: "FeelNoPain".into(), amount: 2 }],
+            vec![],
+            vec![],
+        );
+
+        let act = play_card_action(&s, "BGFeed", Some(0));
+        s.apply(&act);
+
+        assert_eq!(s.hp, 8, "SharpHide(1) must hit player HP (9 -> 8) before FeelNoPain's Block arrives");
+        if let Screen::Combat { player_block, exhaust_pile, .. } = s.current_screen() {
+            assert_eq!(*player_block, 2, "FeelNoPain(2) grants 2 Block AFTER SharpHide has already hit");
+            assert!(exhaust_pile.iter().any(|c| c.id == "BGFeed"));
+        } else {
+            panic!("expected Combat screen");
+        }
+    }
+
+    #[test]
+    fn round2_f_liquid_memories_on_wound_keeps_wound_unplayable() {
+        // Derived from AbstractBGCard.setCostForTurn (line 173: `if (this.costForTurn >= -1)`):
+        // Liquid Memories (`SelectFromDiscardToHand { cost_override: Some(0) }`) returning a
+        // Wound (cost -2) must NOT set cost_override or make it playable (both 1-card auto-return
+        // and multi-card DiscardSelect paths).
+
+        // 1. Single card in discard pile (auto-return):
+        let mut s1 = combat_state(
+            vec![],
+            vec![],
+            vec![make_monster("BGCultist", 10, 10, vec![])],
+            3,
+            vec![],
+            vec![],
+            vec![],
+        );
+        if let Screen::Combat { discard_pile, .. } = s1.current_screen_mut() {
+            discard_pile.push(make_card("Wound"));
+        }
+        s1.effect_queue.push_back((
+            Effect::SelectFromDiscardToHand { cost_override: Some(0) },
+            ResolvedTarget::NoTarget,
+        ));
+        s1.drain_effect_queue();
+
+        if let Screen::Combat { hand, .. } = s1.current_screen() {
+            assert_eq!(hand.len(), 1);
+            assert_eq!(hand[0].card.id, "Wound");
+            assert_eq!(hand[0].cost_override, None, "setCostForTurn ignores cost < -1");
+        } else {
+            panic!("expected Combat screen");
+        }
+        assert!(
+            !s1.available_actions().iter().any(|a| matches!(a, Action::PlayCard { .. })),
+            "Wound returned by Liquid Memories must stay unplayable"
+        );
+
+        // 2. Multiple cards in discard pile (DiscardSelect -> PickDiscard):
+        let mut s2 = combat_state(
+            vec![],
+            vec![],
+            vec![make_monster("BGCultist", 10, 10, vec![])],
+            3,
+            vec![],
+            vec![],
+            vec![],
+        );
+        if let Screen::Combat { discard_pile, .. } = s2.current_screen_mut() {
+            discard_pile.push(make_card("Wound"));
+            discard_pile.push(make_card("BGStrike_R"));
+        }
+        s2.effect_queue.push_back((
+            Effect::SelectFromDiscardToHand { cost_override: Some(0) },
+            ResolvedTarget::NoTarget,
+        ));
+        s2.drain_effect_queue();
+        let pick_wound = s2
+            .available_actions()
+            .into_iter()
+            .find(|a| matches!(a, Action::PickDiscard { card, .. } if card.id == "Wound"))
+            .expect("PickDiscard for Wound");
+        s2.apply(&pick_wound);
+
+        if let Screen::Combat { hand, .. } = s2.current_screen() {
+            assert_eq!(hand.len(), 1);
+            assert_eq!(hand[0].card.id, "Wound");
+            assert_eq!(hand[0].cost_override, None, "PickDiscard must ignore cost_override on Wound");
+        } else {
+            panic!("expected Combat screen");
+        }
+        assert!(
+            !s2.available_actions().iter().any(|a| matches!(a, Action::PlayCard { .. })),
+            "Wound picked via Liquid Memories DiscardSelect must stay unplayable"
         );
     }
 }
