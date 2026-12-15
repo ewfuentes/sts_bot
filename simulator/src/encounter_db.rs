@@ -113,7 +113,8 @@ static ACT1_STRONG: &[EncounterInfo] = &[
     },
     EncounterInfo {
         id: "BoardGame:Looter",
-        monsters: &[EncounterMonster { id: "BGLooter", hp: 7, move_index: 0, pattern: None }],
+        // BGLooter.java:59-61: non-hardmode Looter has 9 HP below A7 (7 HP at A7+).
+        monsters: &[EncounterMonster { id: "BGLooter", hp: 9, move_index: 0, pattern: None }],
     },
     EncounterInfo {
         id: "BoardGame:Jaw Worm (Medium)",

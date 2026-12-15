@@ -191,6 +191,7 @@ fn make_encounter_state(
 
     let mut state = GameState::from_json(&json.to_string()).expect("valid combat json");
     state.misc_rng = Rng::from_seed(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    state.move_order_decks.determinize(seed);
     state.reward_pools = Some(RewardPools::new(
         Character::Ironclad,
         seed.wrapping_add(0x517c_c1b7_2722_0a95),
