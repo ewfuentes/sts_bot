@@ -12,7 +12,7 @@ use crate::relic_db::MapReach;
 use crate::reward_deck::{self, Character, RewardDeck};
 use crate::event_db::{EventCondition, EventOptionInfo};
 use crate::screen::{EventCombatRewards, EventOption, HandCard, Screen, ShopCard, ShopPotion, ShopRelic, TargetReason};
-use crate::types::{Card, Monster, MonsterState, Potion, Relic};
+use crate::types::{Card, Key, Keys, Monster, MonsterState, Potion, Relic};
 
 /// Accepts a single screen (CommunicationMod style, and the default
 /// serialization) or a whole stack, bottom first (`GameState::to_json_with_stack`).
@@ -102,6 +102,9 @@ pub struct GameState {
     /// training, checkpoints, and traces behave identically.
     #[serde(default = "default_final_act")]
     pub final_act: u8,
+    /// The keys gained so far. They can only be gained if the run can go on to Act 4.
+    #[serde(default, skip_serializing_if = "Keys::is_empty")]
+    pub keys: Keys,
     /// RNG stream used when transitioning to the next act (next map + reward deck shuffle).
     /// Reseeded by `determinize` so search cannot see future acts ahead of time.
     #[serde(skip)]
@@ -121,6 +124,9 @@ fn default_final_act() -> u8 {
 }
 
 const ACT_RNG_SALT: u64 = 0x4143_5452_4E47_0001;
+
+/// The act that the keys open. A run with this `final_act` has `Settings.isFinalActAvailable`.
+const ENDING_ACT: u8 = 4;
 
 /// `hp` scaled by `scale`, rounded, and at least 1.
 pub fn scale_hp(hp: u16, scale: f32) -> u16 {
@@ -409,14 +415,16 @@ impl GameState {
         Self::new_ironclad_game_with_final_act(seed, 1).expect("final_act 1 is valid")
     }
 
-    /// Create a new Ironclad game from a seed ending after `final_act` (1, 2, or 3).
+    /// Create a new Ironclad game from a seed ending after `final_act` (1 to 4). With 4, the
+    /// keys can be gained, and the run ends after Act 3 without all three of them.
     pub fn new_ironclad_game_with_final_act(seed: u64, final_act: u8) -> Result<Self, String> {
-        if !(1..=3).contains(&final_act) {
-            return Err(format!("final_act must be in 1..=3, got {final_act}"));
+        if !(1..=ENDING_ACT).contains(&final_act) {
+            return Err(format!("final_act must be in 1..={ENDING_ACT}, got {final_act}"));
         }
 
         let mut rng = crate::rng::Rng::from_seed(seed);
-        let (map, start_node) = crate::dungeon::generate_act_map(1, &mut rng);
+        let (map, start_node) =
+            crate::dungeon::generate_act_map_with_key(1, final_act >= ENDING_ACT, &mut rng);
 
         fn card(id: &str, cost: i8, card_type: &str) -> Card {
             Card { id: id.to_string(), name: id.to_string(), cost, card_type: card_type.to_string(), upgraded: false }
@@ -472,6 +480,7 @@ impl GameState {
             boss_hp_scale: 1.0,
             misc_rng: crate::rng::Rng::from_seed(seed.wrapping_add(0x5EED_CAFE)),
             final_act,
+            keys: Keys::default(),
             act_rng: crate::rng::Rng::from_seed(seed.wrapping_add(ACT_RNG_SALT)),
             move_order_decks: monster_db::MoveOrderDecks::new(seed),
         };
@@ -579,6 +588,20 @@ impl GameState {
             _ => None,
         })?;
         self.map.as_ref()?.nodes.get(node)
+    }
+
+    /// Whether `key` can still be gained (`Settings.isFinalActAvailable && !Settings.has*Key`).
+    fn key_is_missing(&self, key: Key) -> bool {
+        self.final_act >= ENDING_ACT && !self.keys.has(key)
+    }
+
+    /// Whether the player is in the room of the elite with the Emerald Key.
+    fn in_emerald_elite_room(&self) -> bool {
+        let Some(map) = self.map.as_ref() else { return false };
+        match (map.emerald_node.and_then(|i| map.nodes.get(i)), self.current_node()) {
+            (Some(elite), Some(node)) => std::ptr::eq(elite, node),
+            _ => false,
+        }
     }
 
     /// Seed of the map node the player is on (0 without a map).
@@ -698,6 +721,16 @@ impl GameState {
                     }
                 }
             }
+        }
+
+        // The elite with the Emerald Key comes with 2 Burns (`BurningEliteBuffPatch`), also if the
+        // player already has the key: `AbstractPlayer.preBattlePrep` queues them between the
+        // monsters' powers and the relics.
+        if self.final_act >= ENDING_ACT && self.in_emerald_elite_room() {
+            self.effect_queue.push_back((
+                Effect::AddCardToDrawPileAtRandom { card_id: "BGBurn", count: 2 },
+                ResolvedTarget::NoTarget,
+            ));
         }
 
         // 2. Start-of-combat relic triggers (atBattleStart: Anchor, Bag of Preparation, Lantern, Frozen Core, ...)
@@ -1032,6 +1065,7 @@ impl GameState {
             self.floor,
             self.act,
             self.final_act,
+            self.keys,
             self.ascension,
             self.map.is_some(),
             self.boss_hp_scale.to_bits(),
@@ -1090,9 +1124,11 @@ impl GameState {
     }
 
     /// Decide what happens when the current act's map has no nodes left:
-    /// final act -> win the run; earlier act -> advance to the next act.
+    /// final act -> win the run; earlier act -> advance to the next act. Act 4 needs all three
+    /// keys; without them the run is won there too (`SpireHeart.buttonEffect`).
     fn act_end_effect(&self) -> Effect {
-        if self.act >= self.final_act {
+        let next_act_is_locked = self.act + 1 == ENDING_ACT && !self.keys.all();
+        if self.act >= self.final_act || next_act_is_locked {
             Effect::WinRun
         } else {
             Effect::AdvanceAct
@@ -1669,7 +1705,11 @@ impl GameState {
                                 self.effect_queue.push_front((Effect::UpgradeFromDeck, ResolvedTarget::NoTarget));
                                 self.drain_effect_queue();
                             }
-                            _ => {}
+                            other => {
+                                if let Some(key) = Key::from_reward_type(other) {
+                                    self.effect_queue.push_front((Effect::GainKey(key), ResolvedTarget::NoTarget));
+                                }
+                            }
                         }
                         if taken {
                             self.remove_reward(idx);
@@ -1790,6 +1830,15 @@ impl GameState {
                     picked: vec![],
                 });
             }
+            Action::Recall { .. } => {
+                let offered = matches!(self.current_screen(), Screen::Rest { options } if options.iter().any(|o| o == "recall"));
+                if !offered {
+                    return;
+                }
+                self.pop_screen();
+                self.effect_queue.push_back((Effect::GainKey(Key::Ruby), ResolvedTarget::NoTarget));
+                self.drain_effect_queue();
+            }
             Action::BuyCard { card, price, .. } => {
                 if self.gold >= *price {
                     // Remove first matching card from shop
@@ -1885,6 +1934,15 @@ impl GameState {
             Action::OpenChest { .. } => {
                 // Draw a relic from the relic pool, pop Treasure, then run GainRelic
                 let drawn = self.reward_pools.as_mut().and_then(|p| p.draw_relic());
+                if let Some(id) = drawn.clone().filter(|_| self.key_is_missing(Key::Sapphire)) {
+                    // AbstractChest.open offers the Sapphire Key instead of the relic, on a reward
+                    // screen. Without the key that screen is skipped: the relic is simply taken.
+                    let relic = Relic { id: id.clone(), name: id, counter: -1, clickable: false, pulsing: false };
+                    let mut rewards = vec![crate::screen::Reward::relic(relic)];
+                    self.link_sapphire_key(&mut rewards, 0);
+                    self.set_screen(Screen::CombatRewards { rewards, from_elite: false, curse_on_close: false });
+                    return;
+                }
                 self.pop_screen();
                 if let Some(id) = drawn {
                     self.gain_relic(id);
@@ -1981,6 +2039,11 @@ impl GameState {
                         }
                         if !self.has_relic("BGFusion Hammer") && !self.upgradeable_cards().is_empty() {
                             options.push("smith".to_string());
+                        }
+                        // CampfireUI.initializeButtons adds it last, after the relics had their
+                        // say (`canUseCampfireOption`), so none of them takes it away.
+                        if self.key_is_missing(Key::Ruby) {
+                            options.push("recall".to_string());
                         }
                         Screen::Rest { options }
                     }
@@ -2474,7 +2537,16 @@ impl GameState {
         self.drain_effect_queue();
     }
 
-    /// Remove a reward by index from the current CombatRewards screen.
+    /// Offer the Sapphire Key as the alternative to the relic at `relic_index`, right after it.
+    fn link_sapphire_key(&self, rewards: &mut Vec<crate::screen::Reward>, relic_index: usize) {
+        use crate::screen::Reward;
+        let group = rewards.iter().filter_map(|r| r.link_group).max().map_or(0, |g| g + 1);
+        rewards[relic_index].link_group = Some(group);
+        rewards.insert(relic_index + 1, Reward::key(Key::Sapphire).linked(group));
+    }
+
+    /// Remove a reward by index from the current CombatRewards screen, with its linked
+    /// alternatives (`RewardItem.relicLink`).
     /// If the screen had `curse_on_close` (BGCalling Bell) and becomes empty, queues
     /// `Effect::GainRandomCurse` at the back of `effect_queue` so any relic currently
     /// being claimed (e.g. BGOmamori pushed to front) resolves first.
@@ -2483,7 +2555,8 @@ impl GameState {
             let mut new_rewards = rewards.clone();
             let from_elite = *from_elite;
             let curse_on_close = *curse_on_close;
-            new_rewards.remove(idx);
+            let link_group = new_rewards.remove(idx).link_group;
+            new_rewards.retain(|r| link_group.is_none() || r.link_group != link_group);
             if new_rewards.is_empty() {
                 // Queue curse_on_close BEFORE pop_screen so GainRandomCurse resolves before
                 // any AdvanceAct queued by pop_screen (and still after any GainRelic pushed
@@ -4171,6 +4244,15 @@ impl GameState {
                     }
                 }
             }
+            Effect::AddCardToDrawPileAtRandom { card_id, count } => {
+                if let Some(Screen::Combat { draw_pile, rng, .. }) = find_combat_in(&mut self.screen) {
+                    for _ in 0..*count {
+                        let spot = if draw_pile.is_empty() { 0 } else { rng.gen_range(draw_pile.len() as u64) };
+                        draw_pile.insert(spot as usize, card_db::new_card(card_id, false));
+                    }
+                }
+            }
+            Effect::GainKey(key) => self.keys.add(*key),
             Effect::PutCardAtBottom { card_id, upgraded, pile } => {
                 if let Some(cards) = combat_pile(&mut self.screen, *pile) {
                     cards.insert(0, card_db::new_card(card_id, *upgraded));
@@ -4522,10 +4604,12 @@ impl GameState {
                     }
                 }
             }
-            Effect::ShuffleDiscardIntoDraw => {
+            Effect::ShuffleDiscardIntoDraw | Effect::ShuffleDrawPile => {
                 let mut red_skull_procs = 0usize;
                 if let Some(Screen::Combat { draw_pile, discard_pile, player_powers, relic_states, rng, .. }) = find_combat_in(&mut self.screen) {
-                    draw_pile.append(discard_pile);
+                    if matches!(effect, Effect::ShuffleDiscardIntoDraw) {
+                        draw_pile.append(discard_pile);
+                    }
                     rng.shuffle(draw_pile);
 
                     let triggered = power_db::collect_triggered_effects(
@@ -5853,10 +5937,12 @@ impl GameState {
                 ) {
                     // 1. Advance act (and boss chest floor, matching base game ProceedButton ->
                     //    nextRoomTransition entering TreasureRoomBoss before dungeonTransitionSetup).
+                    //    After Act 3 it is the Victory Room that costs a floor.
                     self.act += 1;
                     self.floor += 1;
 
-                    // 2. Shuffle the card reward deck (`BGTheCity.java:154`, `BGTheBeyond.java:101`).
+                    // 2. Shuffle the card reward deck (`BGTheCity.java:154`, `BGTheBeyond.java:101`,
+                    //    and the `BGTheEnding` constructor).
                     //    Rare, relic, boss relic, potion, curse and colorless decks carry over as-is.
                     if let Some(pools) = &mut self.reward_pools {
                         let rng = &mut self.act_rng;
@@ -5864,7 +5950,9 @@ impl GameState {
                     }
 
                     // 3. Generate the next act's map from the determinized act RNG and replace Map.
-                    let (map, start_node) = crate::dungeon::generate_act_map(self.act, &mut self.act_rng);
+                    let emerald_key = self.key_is_missing(Key::Emerald);
+                    let (map, start_node) =
+                        crate::dungeon::generate_act_map_with_key(self.act, emerald_key, &mut self.act_rng);
                     self.set_screen(Screen::new_map(&map, start_node));
                     self.map = Some(map);
 
@@ -6462,7 +6550,8 @@ impl GameState {
             // `BGAwakenedOne.java:138-140`, `MonsterGroupRewardsList.java:99-101`,
             // `AbstractBGDungeon.java:327-330`): no gold, cards, or boss relic.
             // `BGWhite Beast Statue` keeps `rewardAllowed = true` and adds 1 potion
-            // (`AbstractBGDungeon.java:640-645`).
+            // (`AbstractBGDungeon.java:640-645`), but the Corrupt Heart doesn't check for it
+            // (`BGCorruptHeart.java:74`).
             if self.act == 3 && self.has_relic("BGWhite Beast Statue") {
                 if let Some(pools) = &mut self.reward_pools {
                     if let Some(id) = pools.potion_deck.draw() {
@@ -6549,6 +6638,21 @@ impl GameState {
                     } else {
                         rewards.push(Reward::card(self.draw_reward_cards("CARD")));
                     }
+                }
+            }
+        }
+
+        // MonsterRoomElite.dropReward: each relic with the Sapphire Key as its alternative
+        // (EliteSapphireKeyPatch), then the Emerald Key, which comes on top of the relic.
+        if is_elite {
+            if let Some(relic_index) = rewards.iter().position(|r| r.relic.is_some()) {
+                let mut next = relic_index + 1;
+                if self.key_is_missing(Key::Sapphire) {
+                    self.link_sapphire_key(&mut rewards, relic_index);
+                    next += 1;
+                }
+                if self.key_is_missing(Key::Emerald) && self.in_emerald_elite_room() {
+                    rewards.insert(next, Reward::key(Key::Emerald));
                 }
             }
         }
@@ -7133,6 +7237,7 @@ fn rest_actions(options: &[String], no_rest: bool, no_smith: bool) -> Vec<Action
             "rest" if !no_rest => Some(Action::Rest { choice_index: i as u8 }),
             "smith" if !no_smith => Some(Action::Smith { choice_index: i as u8 }),
             "rest" | "smith" => None,
+            "recall" => Some(Action::Recall { choice_index: i as u8 }),
             _ => Some(Action::Rest { choice_index: i as u8 }),
         })
         .collect();
@@ -7683,6 +7788,7 @@ fn update_monster_display(monster: &mut crate::types::Monster, info: &monster_db
                 | Effect::MonsterHealFull
                 | Effect::MonsterHealAll(_)
                 | Effect::AddCardToPile { .. }
+                | Effect::AddCardToDrawPileAtRandom { .. }
         ));
 
         if !damage_effects.is_empty() {
@@ -7809,7 +7915,7 @@ fn apply_damage_to_monster(monster: &mut crate::types::Monster, damage: u16) -> 
         monster.block -= damage;
         0
     } else {
-        let remaining = damage - monster.block;
+        let remaining = power_db::take_from_damage_pools(damage - monster.block, &mut monster.powers);
         monster.block = 0;
         monster.hp = monster.hp.saturating_sub(remaining);
         remaining
@@ -7921,6 +8027,8 @@ fn apply_power_with_extra_cap(powers: &mut Vec<crate::types::Power>, power_id: &
             power_db::StackingRule::Replace => existing.amount = amount,
             power_db::StackingRule::KeepExisting => {}
         }
+    } else if power_db::is_blocked(power_id, powers) {
+        return;
     } else {
         let initial = match rule {
             power_db::StackingRule::AddCapped(cap) => amount.min(cap),
@@ -8477,6 +8585,7 @@ mod batch0_tests {
             "BGAkabeko",
             "BGAnger",
             "BGApotheosisPower",
+            "BGBeatOfDeathPower",
             "BGBerserk",
             "BGBurst",
             "BGChampPhase2WarningPower",
@@ -8491,6 +8600,7 @@ mod batch0_tests {
             "BGFreeCardPower",
             "BGIntangible",
             "BGIntangiblePower",
+            "BGInvinciblePower",
             "BGJuggernaut",
             "BGMayhemPower",
             "BGOneTurnRetain Cards",

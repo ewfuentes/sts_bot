@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::effects::{Effect, HandSelectAction};
 use crate::map::MapNodeKind;
-use crate::types::{Card, Monster, Power};
+use crate::types::{Card, Key, Monster, Power};
 
 pub(crate) fn default_true() -> bool {
     true
@@ -436,11 +436,25 @@ pub struct Reward {
     /// rewards screen is created, so skipping and reopening shows the same cards.
     #[serde(default)]
     pub cards: Vec<Card>,
+    /// Rewards of one screen with the same number are alternatives: taking one removes the
+    /// others (`RewardItem.relicLink`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_group: Option<u8>,
 }
 
 impl Reward {
     fn new(reward_type: &str) -> Self {
-        Reward { reward_type: reward_type.into(), gold: None, relic: None, potion: None, cards: Vec::new() }
+        Reward {
+            reward_type: reward_type.into(), gold: None, relic: None, potion: None, cards: Vec::new(),
+            link_group: None,
+        }
+    }
+    pub fn key(key: Key) -> Self {
+        Reward::new(key.reward_type())
+    }
+    /// This reward as one of the alternatives of `group`.
+    pub fn linked(self, group: u8) -> Self {
+        Reward { link_group: Some(group), ..self }
     }
     pub fn gold(amount: u16) -> Self {
         Reward { gold: Some(amount), ..Reward::new("GOLD") }

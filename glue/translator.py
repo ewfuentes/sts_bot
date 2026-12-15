@@ -84,6 +84,9 @@ def to_commod_command(action, raw_state):
     if atype == "smith":
         return f"choose {action['choice_index']}"
 
+    if atype == "recall":
+        return f"choose {action['choice_index']}"
+
     if atype == "open_chest":
         return f"choose {action['choice_index']}"
 
@@ -533,6 +536,16 @@ def _translate_combat_reward(screen_state, game):
     ]
     actions.append({"type": "proceed"})
 
+    # CommunicationMod gives the Sapphire Key the relic it is linked to (`link`); taking one
+    # removes the other. The key comes right after its relic.
+    link_groups = {}
+    for i, r in enumerate(rewards):
+        if r.get("link"):
+            for j in range(i - 1, -1, -1):
+                if (rewards[j].get("relic") or {}).get("id") == r["link"]["id"]:
+                    link_groups[i] = link_groups[j] = i
+                    break
+
     screen = {
         "type": "combat_rewards",
         "rewards": [
@@ -541,8 +554,9 @@ def _translate_combat_reward(screen_state, game):
                 "gold": r.get("gold"),
                 "relic": r.get("relic"),
                 "potion": r.get("potion"),
+                **({"link_group": link_groups[i]} if i in link_groups else {}),
             }
-            for r in rewards
+            for i, r in enumerate(rewards)
         ],
     }
 
@@ -656,6 +670,8 @@ def _translate_rest(screen_state, choice_list, available_commands):
             actions.append({"type": "rest", "choice_index": i})
         elif choice == "smith":
             actions.append({"type": "smith", "choice_index": i})
+        elif choice == "recall":
+            actions.append({"type": "recall", "choice_index": i})
         else:
             actions.append({"type": "rest_action", "label": choice, "choice_index": i})
 

@@ -377,12 +377,25 @@ pub enum Effect {
     /// screen, and pushes reward screens.
     CombatOver,
     /// Transition to the next act when leaving the boss rewards of an act before `final_act`:
-    /// increments act (and boss chest floor), shuffles `card_deck`, builds the next act's map,
-    /// replaces the `Map` screen at row 0, and queues the between-act heal.
+    /// increments act (and the floor, for the boss chest or, after Act 3, the Victory Room),
+    /// shuffles `card_deck`, builds the next act's map, replaces the `Map` screen at row 0, and
+    /// queues the between-act heal.
     AdvanceAct,
-    /// End the run in victory once the final act's map has no nodes left (or a combat-only
+    /// End the run in victory once the last act's map has no nodes left (or a combat-only
     /// fight finishes).
     WinRun,
+    /// Gain one of the keys that open Act 4 (`ObtainKeyEffect`).
+    GainKey(crate::types::Key),
+    /// Put `count` cards at random places in the draw pile, never on top unless it is empty
+    /// (`MakeTempCardInDrawPileAction` with `randomSpot`, `CardGroup.addToRandomSpot`).
+    AddCardToDrawPileAtRandom {
+        #[serde(deserialize_with = "static_data::str")]
+        card_id: StaticStr,
+        count: u8,
+    },
+    /// Shuffle the draw pile itself, which counts as a shuffle for relics and powers
+    /// (`ShuffleAction(drawPile, true)`).
+    ShuffleDrawPile,
     AddCardToPile {
         #[serde(deserialize_with = "static_data::str")]
         card_id: StaticStr,

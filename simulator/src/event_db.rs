@@ -493,8 +493,21 @@ static ACT3_EVENTS: &[EventInfo] = &[
 /// Act 3 events that are also in an earlier act's table.
 static ACT3_SHARED_EVENTS: &[&str] = &["BGWheel of Change", "BGBonfire Elementals", "BGANoteForYourself"];
 
+/// Act 4's only event (`dungeons/BGTheEnding.java`), where Shield and Spear would be at
+/// Ascension 11. The real one has no buttons: after a thought bubble the player can walk on.
+static ACT4_EVENTS: &[EventInfo] = &[EventInfo {
+    id: "FakeMonsterRoomEvent",
+    name: "Empty Room",
+    options: &[EventOptionInfo { label: "Proceed", effects: &[], condition: None }],
+}];
+
 pub fn lookup(id: &str) -> Option<&'static EventInfo> {
-    ACT1_EVENTS.iter().chain(ACT2_EVENTS).chain(ACT3_EVENTS).find(|e| e.id == id)
+    ACT1_EVENTS
+        .iter()
+        .chain(ACT2_EVENTS)
+        .chain(ACT3_EVENTS)
+        .chain(ACT4_EVENTS)
+        .find(|e| e.id == id)
 }
 
 /// Events whose room keeps the potion popup closed, so potions can't be used or discarded
@@ -520,4 +533,9 @@ pub fn act2_event_ids() -> Vec<&'static str> {
 /// Get all Act 3 event IDs (`BoardGame.java`: events registered for `BGTheBeyond`).
 pub fn act3_event_ids() -> Vec<&'static str> {
     ACT3_SHARED_EVENTS.iter().copied().chain(ACT3_EVENTS.iter().map(|e| e.id)).collect()
+}
+
+/// Get all Act 4 event IDs.
+pub fn act4_event_ids() -> Vec<&'static str> {
+    ACT4_EVENTS.iter().map(|e| e.id).collect()
 }

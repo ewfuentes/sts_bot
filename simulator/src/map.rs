@@ -43,6 +43,9 @@ pub struct ActMap {
     pub nodes: Arc<Vec<MapNode>>,
     /// Hidden like `MapNode::encounter`, so not serialized.
     pub spares: Arc<SpareEncounters>,
+    /// Index of the elite node with the Emerald Key (`MapRoomNode.hasEmeraldKey`), if the map
+    /// has one. The player can see it.
+    pub emerald_node: Option<usize>,
 }
 
 impl ActMap {
@@ -51,7 +54,7 @@ impl ActMap {
     }
 
     pub fn with_spares(nodes: Vec<MapNode>, spares: SpareEncounters) -> Self {
-        Self { nodes: Arc::new(nodes), spares: Arc::new(spares) }
+        Self { nodes: Arc::new(nodes), spares: Arc::new(spares), emerald_node: None }
     }
 
     /// Number of rows in this act's map grid (7 columns per row).
@@ -63,8 +66,11 @@ impl ActMap {
 impl serde::Serialize for ActMap {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut s = serializer.serialize_struct("ActMap", 1)?;
+        let mut s = serializer.serialize_struct("ActMap", 1 + self.emerald_node.is_some() as usize)?;
         s.serialize_field("nodes", self.nodes.as_slice())?;
+        if let Some(node) = self.emerald_node {
+            s.serialize_field("emerald_node", &node)?;
+        }
         s.end()
     }
 }
@@ -74,8 +80,10 @@ impl<'de> serde::Deserialize<'de> for ActMap {
         #[derive(serde::Deserialize)]
         struct Helper {
             nodes: Vec<MapNode>,
+            #[serde(default)]
+            emerald_node: Option<usize>,
         }
         let helper = Helper::deserialize(deserializer)?;
-        Ok(ActMap::new(helper.nodes))
+        Ok(ActMap { emerald_node: helper.emerald_node, ..ActMap::new(helper.nodes) })
     }
 }

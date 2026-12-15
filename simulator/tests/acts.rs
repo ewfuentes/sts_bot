@@ -160,7 +160,7 @@ fn final_act_validation_and_serde_default() {
         assert_eq!(s.act, 1);
     }
     assert!(GameState::new_ironclad_game_with_final_act(1, 0).is_err());
-    assert!(GameState::new_ironclad_game_with_final_act(1, 4).is_err());
+    assert!(GameState::new_ironclad_game_with_final_act(1, 5).is_err());
     assert!(GameState::new_ironclad_game_with_final_act(1, 99).is_err());
 
     // Serde default: JSON without `final_act` deserializes as 1.

@@ -9,7 +9,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Gauge, List, ListItem, Paragraph},
 };
-use sts_simulator::{Action, GameState, MapNodeKind, Screen};
+use sts_simulator::{Action, GameState, Key, MapNodeKind, Screen};
 
 mod model_eval;
 
@@ -224,9 +224,9 @@ fn main() -> io::Result<()> {
     let final_act: u8 = match parse_arg(&args, "--final-act") {
         None => 1,
         Some(s) => match s.parse() {
-            Ok(v) if (1..=3).contains(&v) => v,
+            Ok(v) if (1..=4).contains(&v) => v,
             _ => {
-                eprintln!("--final-act must be an integer in 1..=3, got {s:?}");
+                eprintln!("--final-act must be an integer in 1..=4, got {s:?}");
                 std::process::exit(2);
             }
         },
@@ -474,6 +474,10 @@ fn build_status(state: &GameState, view_screen: usize) -> Vec<Line<'static>> {
         )),
         Line::from(""),
     ];
+    let keys: Vec<String> = Key::ALL.into_iter().filter(|&k| state.keys.has(k)).map(|k| format!("{k:?}")).collect();
+    if !keys.is_empty() {
+        lines.insert(2, Line::from(format!("Keys: {}", keys.join(", "))));
+    }
 
     // Screen stack indicator
     let stack_line: Vec<Span> = state.screen.iter().enumerate().map(|(i, s)| {
@@ -500,6 +504,8 @@ fn build_status(state: &GameState, view_screen: usize) -> Vec<Line<'static>> {
                     let idx = row * 7 + col;
                     let node = &map.nodes[idx];
                     let ch = match node.kind {
+                        // The elite with the Emerald Key
+                        MapNodeKind::Elite if map.emerald_node == Some(idx) => 'É',
                         MapNodeKind::Monster => 'M',
                         MapNodeKind::Elite => 'E',
                         MapNodeKind::Boss => 'B',
@@ -806,7 +812,7 @@ fn format_action(action: &Action, state: &GameState) -> String {
                 let idx = *choice_index as usize;
                 if idx < rewards.len() {
                     let r = &rewards[idx];
-                    return match r.reward_type.as_str() {
+                    let text = match r.reward_type.as_str() {
                         "GOLD" => format!("Take {} gold", r.gold.unwrap_or(0)),
                         "POTION" => format!(
                             "Take potion: {}",
@@ -820,8 +826,13 @@ fn format_action(action: &Action, state: &GameState) -> String {
                         "UPGRADED_CARD" => "Open upgraded card reward".into(),
                         "RARE_CARD" => "Open rare card reward".into(),
                         "UPGRADE_CARD" => "Upgrade a card".into(),
-                        other => format!("Take {}", other),
+                        other => match Key::from_reward_type(other) {
+                            Some(key) => format!("Take the {key:?} Key"),
+                            None => format!("Take {}", other),
+                        },
                     };
+                    let note = if r.link_group.is_some() { " (removes its alternative)" } else { "" };
+                    return text + note;
                 }
             }
             format!("Take reward {}", choice_index)
@@ -843,6 +854,7 @@ fn format_action(action: &Action, state: &GameState) -> String {
         Action::LeaveShop => "Leave shop".into(),
         Action::Rest { .. } => "Rest (heal)".into(),
         Action::Smith { .. } => "Smith (upgrade)".into(),
+        Action::Recall { .. } => "Recall (Ruby Key)".into(),
         Action::OpenChest { .. } => "Open chest".into(),
         Action::PickGridCard { card, .. } => {
             format!(

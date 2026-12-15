@@ -259,6 +259,27 @@ static ACT3_LAYOUTS: &[MapLayout] = &[
     MapLayout { rows: ACT3_LAYOUT_ROWS, connections: ACT3_CONNECTIONS },
 ];
 
+// ── Act 4: The Ending (`dungeons/BGTheEnding.java`, `generateSpecialMap`, below Ascension 11) ──
+//
+// The mod's fifth row is the room the run ends in, which has no edge to it.
+
+static ACT4_LAYOUT_ROWS: &[&str] = &[
+    "...B...",
+    "...?...",
+    "...$...",
+    "...R...",
+];
+
+static ACT4_CONNECTIONS: &[(&str, &[&str])] = &[
+    ("0-3", &["1-3"]),
+    ("1-3", &["2-3"]),
+    ("2-3", &["3-3"]),
+];
+
+static ACT4_LAYOUTS: &[MapLayout] = &[
+    MapLayout { rows: ACT4_LAYOUT_ROWS, connections: ACT4_CONNECTIONS },
+];
+
 // ── Per-act encounter/event pool providers ──
 //
 // Weak pools are intentionally empty for Acts 2 and 3 (`generateWeakEnemies(0)`).
@@ -281,7 +302,12 @@ fn act3_elite_pool() -> Vec<&'static str> { encounter_db::encounter_pool(3, Enco
 fn act3_boss_pool() -> Vec<&'static str> { encounter_db::encounter_pool(3, EncounterPool::Boss) }
 fn act3_event_pool() -> Vec<&'static str> { crate::event_db::act3_event_ids() }
 
-static ACT_SPECS: [(u8, ActMapSpec); 3] = [
+fn act4_strong_pool() -> Vec<&'static str> { encounter_db::encounter_pool(4, EncounterPool::Strong) }
+fn act4_elite_pool() -> Vec<&'static str> { encounter_db::encounter_pool(4, EncounterPool::Elite) }
+fn act4_boss_pool() -> Vec<&'static str> { encounter_db::encounter_pool(4, EncounterPool::Boss) }
+fn act4_event_pool() -> Vec<&'static str> { crate::event_db::act4_event_ids() }
+
+static ACT_SPECS: [(u8, ActMapSpec); 4] = [
     (1, ActMapSpec {
         layouts: ACT1_LAYOUTS,
         weak_pool: act1_weak_pool,
@@ -306,6 +332,14 @@ static ACT_SPECS: [(u8, ActMapSpec); 3] = [
         boss_pool: act3_boss_pool,
         event_pool: act3_event_pool,
     }),
+    (4, ActMapSpec {
+        layouts: ACT4_LAYOUTS,
+        weak_pool: no_weak_pool,
+        strong_pool: act4_strong_pool,
+        elite_pool: act4_elite_pool,
+        boss_pool: act4_boss_pool,
+        event_pool: act4_event_pool,
+    }),
 ];
 
 fn spec_for_act(act: u8) -> &'static ActMapSpec {
@@ -313,12 +347,16 @@ fn spec_for_act(act: u8) -> &'static ActMapSpec {
         .iter()
         .find(|(a, _)| *a == act)
         .map(|(_, spec)| spec)
-        .unwrap_or_else(|| panic!("unsupported act {act}; only acts 1..=3 are implemented"))
+        .unwrap_or_else(|| panic!("unsupported act {act}; only acts 1..=4 exist"))
 }
 
-/// Dark token pool for A0 (no emerald key). Same in all three acts.
+/// The map symbol of the elite with the Emerald Key.
+const EMERALD_ELITE: char = 'É';
+/// Dark token pool for A0. Same in Acts 1 to 3.
 const DARK_TOKENS: &[char] = &['E', 'E', 'E', 'M', 'M', 'M', '?', '?'];
-/// Light token pool for A0. Same in all three acts.
+/// `DARK_TOKENS` while the Emerald Key can still be gained (`shuffleMapTokens`).
+const DARK_TOKENS_WITH_EMERALD: &[char] = &['E', 'E', 'E', EMERALD_ELITE, 'M', 'M', '?', '?'];
+/// Light token pool for A0. Same in Acts 1 to 3.
 const LIGHT_TOKENS: &[char] = &['M', '?', '$', '$', 'R', 'R', 'R'];
 
 fn parse_coord(s: &str) -> (usize, usize) {
@@ -335,7 +373,7 @@ fn node_index(row: usize, col: usize) -> usize {
 fn symbol_to_kind(ch: char) -> Option<MapNodeKind> {
     match ch {
         'M' => Some(MapNodeKind::Monster),
-        'E' => Some(MapNodeKind::Elite),
+        'E' | EMERALD_ELITE => Some(MapNodeKind::Elite),
         'B' => Some(MapNodeKind::Boss),
         'R' => Some(MapNodeKind::Rest),
         '$' => Some(MapNodeKind::Shop),
@@ -345,9 +383,14 @@ fn symbol_to_kind(ch: char) -> Option<MapNodeKind> {
     }
 }
 
-/// Generate the board game map for `act` (1, 2, or 3).
+/// Generate the board game map for `act` (1 to 4), without an Emerald Key.
 /// Returns an ActMap laid out in a 7×rows grid, and the index of the starting node.
 pub fn generate_act_map(act: u8, rng: &mut Rng) -> (ActMap, usize) {
+    generate_act_map_with_key(act, false, rng)
+}
+
+/// `generate_act_map`, where one of the elites has the Emerald Key if `emerald_key`.
+pub fn generate_act_map_with_key(act: u8, emerald_key: bool, rng: &mut Rng) -> (ActMap, usize) {
     let spec = spec_for_act(act);
 
     // Pick layout (a one-layout act makes no layout roll).
@@ -361,7 +404,7 @@ pub fn generate_act_map(act: u8, rng: &mut Rng) -> (ActMap, usize) {
     let rows = layout.rows.len();
 
     // Shuffle token pools (rebuilt fresh for each act).
-    let mut dark_tokens: Vec<char> = DARK_TOKENS.to_vec();
+    let mut dark_tokens: Vec<char> = if emerald_key { DARK_TOKENS_WITH_EMERALD } else { DARK_TOKENS }.to_vec();
     let mut light_tokens: Vec<char> = LIGHT_TOKENS.to_vec();
     rng.shuffle(&mut dark_tokens);
     rng.shuffle(&mut light_tokens);
@@ -370,6 +413,7 @@ pub fn generate_act_map(act: u8, rng: &mut Rng) -> (ActMap, usize) {
 
     // Build nodes — layout is top-to-bottom, reverse to make row 0 = bottom.
     let mut nodes: Vec<MapNode> = Vec::with_capacity(rows * COLS);
+    let mut emerald_node = None;
     for row in 0..rows {
         let layout_row = rows - 1 - row;
         let line = layout.rows[layout_row];
@@ -380,6 +424,9 @@ pub fn generate_act_map(act: u8, rng: &mut Rng) -> (ActMap, usize) {
                 other => other,
             };
             let kind = symbol_to_kind(resolved).unwrap_or(MapNodeKind::Unknown);
+            if resolved == EMERALD_ELITE {
+                emerald_node = Some(nodes.len());
+            }
             nodes.push(MapNode {
                 x: col as u8,
                 y: row as u8,
@@ -449,8 +496,8 @@ pub fn generate_act_map(act: u8, rng: &mut Rng) -> (ActMap, usize) {
         elite: elite_iter.next().map(str::to_string),
     };
 
-    let start_node = node_index(0, 3); // Row 0, col 3 — the first monster
-    (ActMap::with_spares(nodes, spares), start_node)
+    let start_node = node_index(0, 3); // Row 0, col 3 — the first monster (Act 4: the rest site)
+    (ActMap { emerald_node, ..ActMap::with_spares(nodes, spares) }, start_node)
 }
 
 /// Generate the Act 1 board game map.
