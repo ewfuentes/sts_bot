@@ -32,8 +32,14 @@ pub enum Trigger {
     /// Monster dealt unblocked non-thorns damage to the player (`BGPainfulStabsPower.onInflictDamage`).
     MonsterDealtDamage,
     MonsterOnDeath,
-    /// Player played a card of the given type (e.g. Skill triggers BGAnger, Attack triggers SharpHide).
+    /// Player played a card of the given type (`AbstractPower.onUseCard` / `AbstractRelic.onUseCard`
+    /// in `UseCardAction.<init>`, e.g. `SharpHidePower`, `BGCuriosityPower`, `BGBirdFacedUrn`).
+    /// Fires on every played card including auto-played cards and once per copy of a repeated card.
     PlayerOnPlay { card_type: crate::card_db::CardType },
+    /// Player completely resolved a non-purged card (`AfterCompletelyResolveCardPower.onAfterCompletelyResolveCard`
+    /// in `UseCardAction.update` after `if (purgeOnUse) return;`, e.g. `BGAngerPower`).
+    /// Fires once per card (including auto-played cards, NOT on purged repeat copies).
+    PlayerAfterResolve { card_type: crate::card_db::CardType },
     /// Player played any card (`AbstractPower.onAfterCardPlayed`, called from
     /// `CardGroup.triggerOnOtherCardPlayed` inside `AbstractPlayer.useCard`).
     /// Runs before the card's own queued effects. Player powers only.
@@ -402,7 +408,7 @@ static POWERS: &[PowerInfo] = &[
     PowerInfo {
         id: "BGAnger",
         triggers: &[TriggeredEffect {
-            trigger: Trigger::PlayerOnPlay { card_type: crate::card_db::CardType::Skill },
+            trigger: Trigger::PlayerAfterResolve { card_type: crate::card_db::CardType::Skill },
             effects: &[Effect::ThornsToPlayer(0)],
             front_effects: &[],
         }],
@@ -636,6 +642,15 @@ static TEST_POWERS: &[PowerInfo] = &[
                 power_id: "Strength",
                 amount: 0,
             }],
+            front_effects: &[],
+        }],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "__test_after_resolve_attack",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::PlayerAfterResolve { card_type: crate::card_db::CardType::Attack },
+            effects: &[Effect::Block(0)],
             front_effects: &[],
         }],
         ..PowerInfo::DEFAULT

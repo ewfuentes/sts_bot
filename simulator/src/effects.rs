@@ -21,6 +21,24 @@ pub enum DamageSource {
     StrengthMultiplier { base: i16, multiplier: i16 },
 }
 
+/// How a queued card (`GameActionManager.cardQueue`) was scheduled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueuedCardMode {
+    /// Auto-played card from Havoc (`force_exhaust = true`) or Distilled Chaos (`force_exhaust = false`).
+    AutoPlay { force_exhaust: bool },
+    /// Second (original) copy replayed after a `BGDoubleAttackPower` / `BGBurstPower` copy
+    /// (`AbstractBGCard.FollowUpCardChainPatch` -> `NewQueueCardAction(..., true, true)`).
+    FollowUp {
+        cost_for_turn: i8,
+        cost_override: Option<i8>,
+        /// Base exhaust flag (`force_exhaust || card.exhaust`), before `BGCorruptionPower`.
+        exhaust: bool,
+        /// For repeated X-cost cards: replay with copy 1's X value without spending energy
+        /// (`BGXCostCardAction` lines 97-102).
+        xcost_energy: Option<u8>,
+    },
+}
+
 /// What happens when a card effect resolves.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
@@ -234,14 +252,16 @@ pub enum Effect {
         relic_id: String,
     },
     /// X-cost: present choices for spending 0..=current_energy. Per-energy effects are
-    /// repeated (energy_spent + bonus) times. Energy is deducted.
-    /// `fixed_cost` is captured at card-play time from `CostOverrideFromAmount`
-    /// (e.g. `BGConfusionPower`), before `PlayerOnPlayAny` resets it (`BGXCostCardAction`).
+    /// repeated (energy_spent + bonus) times. Energy is deducted unless `dont_expend_energy`.
+    /// `fixed_cost` is captured at card-play time per `BGXCostCardAction` (follow-up copy >
+    /// `BGConfusionPower` > `isInAutoplay` / `SkillsCostZero` > `isCostModifiedForTurn`).
     XCost {
         per_energy: &'static [Effect],
         bonus: i16,
         card_type: crate::card_db::CardType,
         fixed_cost: Option<u8>,
+        dont_expend_energy: bool,
+        damage_bonus: i16,
     },
     /// If the current die roll is within [min, max] (inclusive), push effects to the queue.
     ConditionalOnDieRoll {
@@ -353,9 +373,39 @@ pub enum Effect {
     /// called from `CardGroup.triggerOnOtherCardPlayed` inside `AbstractPlayer.useCard`).
     /// Runs before the card's own queued effects.
     TriggerPlayerOnPlayAny,
+    /// Fire `Trigger::PlayerOnPlay { card_type }` on player and alive monster powers
+    /// (matching `AbstractPower.onUseCard` in `UseCardAction.<init>`, e.g. `SharpHidePower`,
+    /// `BGCuriosityPower`). Collects triggers before the card's effects execute and queues
+    /// `back` effects after this copy's effects (before any follow-up copy).
+    TriggerPlayerOnPlay { card_type: crate::card_db::CardType },
     /// Fire `Trigger::PlayerAfterPlay` on player and alive monster powers (matching
     /// `AbstractPower.onAfterUseCard` in `UseCardAction.update`). Runs after the card's effects.
     TriggerPlayerAfterPlay,
+    /// Fire `Trigger::PlayerAfterResolve { card_type }` on player and alive monster powers
+    /// (matching `AfterCompletelyResolveCardPower.onAfterCompletelyResolveCard` in
+    /// `UseCardAction.update` after `if (purgeOnUse) return;`, e.g. `BGAngerPower`).
+    TriggerPlayerAfterResolve { card_type: crate::card_db::CardType },
+    /// Schedule target selection + `CardQueueItem` enqueueing for a follow-up copy
+    /// (`AbstractBGCard.FollowUpCardChainPatch` -> `TargetSelectScreenAction` + `NewQueueCardAction`).
+    ScheduleFollowUp {
+        card: crate::types::Card,
+        mode: QueuedCardMode,
+    },
+    /// `NewQueueCardAction` / `CardQueueItem` constructor step (`BGAboutToUseCard.Patch2`):
+    /// consumes a repeat power (if `AutoPlay`), then appends `PlayQueuedCard` with `target`
+    /// to the card-queue zone (behind all pending actions, ahead of turn barriers).
+    EnqueueQueuedCard {
+        card: crate::types::Card,
+        mode: QueuedCardMode,
+    },
+    /// Execute a queued card (`GameActionManager.getNextAction` reading `cardQueue` once
+    /// `actions` is empty): checks `canUse` against current state, then either builds the
+    /// card's effects onto the front of the queue or disposes of it without effects/triggers.
+    PlayQueuedCard {
+        card: crate::types::Card,
+        mode: QueuedCardMode,
+        is_repeated: bool,
+    },
     /// Fire `Trigger::EndOfRound` on player and alive monster powers (matching `atEndOfRound`
     /// in `MonsterGroup.applyEndOfTurnPowers`). Runs after all monsters act, before the player's
     /// next turn.
