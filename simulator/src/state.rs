@@ -89,6 +89,10 @@ pub struct GameState {
     /// Reseeded by `determinize` so search cannot see future acts ahead of time.
     #[serde(skip)]
     pub act_rng: crate::rng::Rng,
+    /// Per-run draw-without-replacement move-order decks for pool-based monsters
+    /// (`BGExordium.getSummon*`, etc.). Not serialized; old JSON starts with full decks.
+    #[serde(skip)]
+    pub move_order_decks: monster_db::MoveOrderDecks,
 }
 
 fn default_boss_hp_scale() -> f32 {
@@ -352,8 +356,8 @@ impl GameState {
                 }
             })
             .collect();
-        if let Some(Screen::Combat { encounter, monsters, rng, relic_states, .. }) = find_combat_in(&mut state.screen) {
-            fill_missing_patterns(encounter, monsters, rng);
+        if let Some(Screen::Combat { encounter, monsters, relic_states, .. }) = find_combat_in(&mut state.screen) {
+            fill_missing_patterns(encounter, monsters, &mut state.move_order_decks);
             if relic_states.len() < init_relic_states.len() {
                 relic_states.extend(init_relic_states.into_iter().skip(relic_states.len()));
             }
@@ -445,6 +449,7 @@ impl GameState {
             misc_rng: crate::rng::Rng::from_seed(seed.wrapping_add(0x5EED_CAFE)),
             final_act,
             act_rng: crate::rng::Rng::from_seed(seed.wrapping_add(ACT_RNG_SALT)),
+            move_order_decks: monster_db::MoveOrderDecks::new(seed),
         };
 
         state.reward_pools = Some(RewardPools::new(
@@ -494,7 +499,7 @@ impl GameState {
 
             // Resolve patterns and initial monster intents. Die-roll monsters get
             // their move when RollDie below sets the turn's roll.
-            fill_missing_patterns(encounter, monsters, rng);
+            fill_missing_patterns(encounter, monsters, &mut self.move_order_decks);
             for monster in monsters.iter_mut() {
                 if let Some(info) = monster_db::lookup(&monster.id) {
                     let move_idx = monster_db::next_move(monster.pattern, 1, 1, monster.move_index);
@@ -905,6 +910,7 @@ impl GameState {
         }
         self.misc_rng = crate::rng::Rng::from_seed(seed.wrapping_add(0x5EED_CAFE));
         self.act_rng = crate::rng::Rng::from_seed(seed.wrapping_add(ACT_RNG_SALT));
+        self.move_order_decks.determinize(seed);
     }
 
     pub fn has_relic(&self, id: &str) -> bool {
@@ -1729,7 +1735,7 @@ impl GameState {
                                     let pattern = if let Some(pattern) = em.pattern {
                                         pattern
                                     } else if let Some(info) = monster_db::lookup(em.id) {
-                                        monster_db::instantiate_pattern(info.pattern, rng)
+                                        self.move_order_decks.draw(info)
                                     } else {
                                         monster_db::MovePattern::default()
                                     };
@@ -1769,7 +1775,7 @@ impl GameState {
                                     for &pick in &pool_indices[..2] {
                                         let (gid, ghp) = gremlin_pool[pick];
                                         let pattern = if let Some(info) = monster_db::lookup(gid) {
-                                            info.pattern
+                                            self.move_order_decks.draw(info)
                                         } else {
                                             monster_db::MovePattern::default()
                                         };
@@ -4103,7 +4109,7 @@ impl GameState {
                     Some(Screen::Combat { encounter, .. }) => scale_hp(*hp, self.hp_scale_for(encounter)),
                     _ => *hp,
                 };
-                if let Some(Screen::Combat { monsters, rng, die_roll, .. }) = find_combat_in(&mut self.screen) {
+                if let Some(Screen::Combat { monsters, die_roll, .. }) = find_combat_in(&mut self.screen) {
                     let alive = monsters.iter()
                         .filter(|m| m.id == *id && m.state == MonsterState::Alive)
                         .count();
@@ -4111,7 +4117,7 @@ impl GameState {
                         return EffectResult::Continue; // no free slot
                     }
                     if let Some(info) = monster_db::lookup(id) {
-                        pattern = monster_db::instantiate_pattern(info.pattern, rng);
+                        pattern = self.move_order_decks.draw(info);
                     }
                     roll = die_roll.unwrap_or(1);
                 }
@@ -6572,8 +6578,12 @@ fn set_die_roll_moves(monsters: &mut [crate::types::Monster], roll: u8) -> Vec<(
 
 /// Give each monster without a move pattern (unset, or not serialized) its default: the
 /// encounter's own move order for that slot when the encounter lists the same monster
-/// there, else the monster_db pattern (pools draw one of their orders).
-fn fill_missing_patterns(encounter: &str, monsters: &mut [crate::types::Monster], rng: &mut crate::rng::Rng) {
+/// there, else the monster_db pattern (pools deal from `move_order_decks`).
+fn fill_missing_patterns(
+    encounter: &str,
+    monsters: &mut [crate::types::Monster],
+    move_order_decks: &mut monster_db::MoveOrderDecks,
+) {
     let slots = encounter_db::lookup(encounter).map(|e| e.monsters).unwrap_or(&[]);
     for (i, monster) in monsters.iter_mut().enumerate() {
         if monster.pattern != monster_db::MovePattern::default() {
@@ -6583,7 +6593,7 @@ fn fill_missing_patterns(encounter: &str, monsters: &mut [crate::types::Monster]
         if let Some(pattern) = from_encounter {
             monster.pattern = pattern;
         } else if let Some(info) = monster_db::lookup(&monster.id) {
-            monster.pattern = monster_db::draw_from_pool(info.pattern, rng);
+            monster.pattern = move_order_decks.draw(info);
         }
     }
 }

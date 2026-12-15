@@ -322,7 +322,8 @@ pub enum Effect {
     /// Monster steals gold from the player.
     StealGold(u16),
     /// Spawn a new monster into the current combat. It gets its move pattern the same way
-    /// as a monster created for an encounter (`monster_db::instantiate_pattern`).
+    /// as a monster created for an encounter (drawing from `GameState.move_order_decks`
+    /// when its `MonsterInfo.pattern` is a pool).
     /// `max_alive`: if non-zero, spawn only while fewer than this many monsters with this
     /// id are alive (e.g. Acid Slime L summons into 4 slots).
     SpawnMonster { id: &'static str, hp: u16, max_alive: u8 },

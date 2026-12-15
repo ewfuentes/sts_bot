@@ -47,27 +47,113 @@ pub enum MovePattern {
     StateMachine {
         states: &'static [SmState],
     },
-    /// Like DieRoll3, with the move order drawn per instance from this pool when the
-    /// monster is created (the mod's per-type behavior pools, `BGExordium.getSummon*`).
-    /// Only appears in monster_db; instances hold the drawn DieRoll3 (see
-    /// `instantiate_pattern`).
+    /// Like DieRoll3, with the move order dealt without replacement from a per-run deck
+    /// (`GameState.move_order_decks`, matching `BGExordium.getSummon*` and later-act
+    /// `getSummon*` decks). Only appears in `monster_db`; instances hold the dealt `DieRoll3`.
     DieRoll3Pool(&'static [[u8; 3]]),
 }
 
-/// The pattern a new monster instance gets from its monster_db pattern: pool patterns
-/// draw one of their orders. Fixed die-roll orders are kept as is, as in the mod, where
-/// each monster's behavior is set by its encounter (see `EncounterMonster::pattern`).
-pub fn instantiate_pattern(pattern: MovePattern, rng: &mut crate::rng::Rng) -> MovePattern {
-    draw_from_pool(pattern, rng)
+const MOVE_ORDER_DECK_SALT: u64 = 0x4D4F_5645_4445_434B;
+
+fn encode_order_3(order: &[u8; 3]) -> String {
+    format!("{},{},{}", order[0], order[1], order[2])
 }
 
-/// Resolve a pool pattern to one of its move orders; other patterns are returned as is.
-pub fn draw_from_pool(pattern: MovePattern, rng: &mut crate::rng::Rng) -> MovePattern {
-    match pattern {
-        MovePattern::DieRoll3Pool(orders) => {
-            MovePattern::DieRoll3(orders[rng.gen_range(orders.len() as u64) as usize])
+fn decode_order_3(s: &str) -> [u8; 3] {
+    let mut parts = s.split(',');
+    let a = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let b = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let c = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    [a, b, c]
+}
+
+/// Per-run draw-without-replacement move-order decks for every monster whose
+/// `MonsterInfo.pattern` is a pool (`BGExordium.getSummon*`, `BGTheCity.getSummon*`,
+/// `BGTheBeyond.getSummon*`). Carries over across fights and acts, refilling and
+/// reshuffling only when empty.
+///
+/// Note: In the mod, these pools are static fields on the dungeon classes and survive
+/// into the next run. We intentionally ignore that bug and start every new run with
+/// full decks.
+#[derive(Debug, Clone)]
+pub struct MoveOrderDecks {
+    /// One `Pool` per monster ID with a pool pattern. Sorted (`BTreeMap`) so
+    /// `determinize` iterates decks in a deterministic order.
+    decks: std::collections::BTreeMap<&'static str, crate::pool::Pool>,
+    /// RNG used to shuffle a deck when it empties and refills; reseeded by `determinize`.
+    rng: crate::rng::Rng,
+}
+
+impl MoveOrderDecks {
+    /// Build full move-order decks for every pool-based monster in `MONSTERS`,
+    /// shuffled from `seed`.
+    pub fn new(seed: u64) -> Self {
+        let mut rng = crate::rng::Rng::from_seed(seed.wrapping_add(MOVE_ORDER_DECK_SALT));
+        let mut decks = std::collections::BTreeMap::new();
+        for info in MONSTERS {
+            if let MovePattern::DieRoll3Pool(orders) = info.pattern {
+                decks.insert(info.id, Self::build_full_pool_3(orders, &mut rng));
+            }
         }
-        other => other,
+        Self { decks, rng }
+    }
+
+    fn build_full_pool_3(orders: &[[u8; 3]], rng: &mut crate::rng::Rng) -> crate::pool::Pool {
+        let mut items: Vec<String> = orders.iter().map(encode_order_3).collect();
+        rng.shuffle(&mut items);
+        crate::pool::Pool::ordered(items)
+    }
+
+    /// Reshuffle the remaining cards in every deck and reseed the refill RNG.
+    /// Which cards remain is preserved (including duplicates); their order is hidden.
+    pub fn determinize(&mut self, seed: u64) {
+        self.rng = crate::rng::Rng::from_seed(seed.wrapping_add(MOVE_ORDER_DECK_SALT));
+        for pool in self.decks.values_mut() {
+            if pool.is_ordered() {
+                pool.shuffle(&mut |items| self.rng.shuffle(items));
+            } else {
+                pool.determinize(&mut |items| self.rng.shuffle(items));
+            }
+        }
+    }
+
+    /// Resolve `info.pattern` to a concrete `MovePattern` for a new monster instance.
+    /// Pool patterns deal without replacement from `info.id`'s deck, refilling and
+    /// reshuffling only when empty. Other patterns are returned unchanged.
+    pub fn draw(&mut self, info: &MonsterInfo) -> MovePattern {
+        match info.pattern {
+            MovePattern::DieRoll3Pool(orders) => {
+                if orders.is_empty() {
+                    return MovePattern::Fixed(0);
+                }
+                let deck = self
+                    .decks
+                    .entry(info.id)
+                    .or_insert_with(|| Self::build_full_pool_3(orders, &mut self.rng));
+                let card = match deck.draw_without_replacement() {
+                    Some(c) => c,
+                    None => {
+                        *deck = Self::build_full_pool_3(orders, &mut self.rng);
+                        deck.draw_without_replacement().expect("non-empty refilled deck")
+                    }
+                };
+                MovePattern::DieRoll3(decode_order_3(&card))
+            }
+            other => other,
+        }
+    }
+
+    /// Remaining move orders in `monster_id`'s deck (in current draw order), if it uses a pool.
+    pub fn remaining_orders(&self, monster_id: &str) -> Option<Vec<[u8; 3]>> {
+        self.decks
+            .get(monster_id)
+            .map(|pool| pool.contents().into_iter().map(decode_order_3).collect())
+    }
+}
+
+impl Default for MoveOrderDecks {
+    fn default() -> Self {
+        Self::new(0)
     }
 }
 
@@ -385,9 +471,10 @@ static MONSTERS: &[MonsterInfo] = &[
         moves: &[
             MonsterMove {
                 name: "Entangle",
+                // BGRedSlaver.takeTurn case 2 queues the Dazed before the damage.
                 effects: &[
-                    Effect::Damage(2),
                     Effect::AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 1 },
+                    Effect::Damage(2),
                 ],
             },
             MonsterMove {
@@ -903,9 +990,8 @@ static TEST_MONSTERS: &[MonsterInfo] = &[
 ];
 
 // Behavior pools (the mod's BGExordium.getSummon*, used whenever these monsters are
-// created, not only when summoned): the die-roll move orders an instance draws from,
-// as indices into the monster's move table. The mod draws without replacement from a
-// pool shared across the act; here each instance draws uniformly.
+// created, not only when summoned): the die-roll move orders dealt without replacement
+// from `GameState.move_order_decks`, as indices into each monster's move table.
 
 /// Acid Slime L (split): "4SW", "SW4", "W4S", "W4S" (4=Tackle 0, S=Slime Tackle 1, W=Lick 2).
 pub const ACID_SLIME_L_SPLIT_ORDERS: &[[u8; 3]] = &[[0, 1, 2], [1, 2, 0], [2, 0, 1], [2, 0, 1]];

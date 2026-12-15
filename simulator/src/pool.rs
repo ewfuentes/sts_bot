@@ -52,6 +52,15 @@ impl Pool {
         }
     }
 
+    /// Draw the next item without cycling it back (for draw-without-replacement decks
+    /// such as monster move-order decks). Returns `None` when empty.
+    pub fn draw_without_replacement(&mut self) -> Option<String> {
+        match self {
+            Pool::Ordered(deck) => Arc::make_mut(deck).pop_front(),
+            Pool::Unordered(items) => Arc::make_mut(items).pop(),
+        }
+    }
+
     /// Remove one instance of an item from the pool (e.g., when a card is taken).
     /// Works on both Unordered and Ordered pools.
     pub fn remove(&mut self, item_id: &str) {
@@ -201,5 +210,15 @@ mod tests {
         unord.shuffle(&mut |items| items.reverse());
         assert!(!unord.is_ordered());
         assert_eq!(unord.contents(), vec!["x", "y"]);
+    }
+
+    #[test]
+    fn draw_without_replacement_empties_ordered_pool() {
+        let mut pool = Pool::ordered(vec!["a".into(), "b".into(), "b".into()]);
+        assert_eq!(pool.draw_without_replacement().as_deref(), Some("a"));
+        assert_eq!(pool.draw_without_replacement().as_deref(), Some("b"));
+        assert_eq!(pool.draw_without_replacement().as_deref(), Some("b"));
+        assert_eq!(pool.draw_without_replacement(), None);
+        assert!(pool.is_empty());
     }
 }
