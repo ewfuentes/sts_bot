@@ -404,7 +404,7 @@ fn wrist_blade_buffs_zero_cost_attacks_body_slam_plus_shivs_and_excludes_x_cost(
 
 #[test]
 fn wrist_blade_does_not_apply_to_havoc_or_distilled_chaos_nonzero_cost_and_applies_to_nested_effects() {
-    // 1. Havoc (PlayLastDrawnFromHand) & Distilled Chaos (PickAutoPlay) do NOT set freeToPlayOnce:
+    // 1. Havoc (PlayDrawnCards) &Distilled Chaos (PickAutoPlay) do NOT set freeToPlayOnce:
     //    a 1-cost BGStrike_R gets NO Wrist Blade bonus (1 dmg), while 0-cost BGAnger gets +1 (2 dmg).
     let mut s = make_combat_state(
         vec![make_card("BGHavoc", 1, "SKILL")],
@@ -426,9 +426,9 @@ fn wrist_blade_does_not_apply_to_havoc_or_distilled_chaos_nonzero_cost_and_appli
     // Distilled Chaos playing 1-cost Strike -> 1 dmg; playing 0-cost Anger -> 2 dmg.
     s.push_screen(Screen::AutoPlaySelect {
         cards: vec![make_card("BGStrike_R", 1, "ATTACK"), make_card("BGAnger", 0, "ATTACK")],
+        order: vec![],
     });
     s.apply(&Action::PickAutoPlay { card: make_card("BGStrike_R", 1, "ATTACK"), choice_index: 0 });
-    s.apply(&Action::PickAutoPlay { card: make_card("BGAnger", 0, "ATTACK"), choice_index: 0 });
     let Screen::Combat { monsters, .. } = s.current_screen() else { panic!() };
     assert_eq!(monsters[0].hp, 26, "Distilled Chaos: 1-cost Strike (1 dmg) + 0-cost Anger (2 dmg) = 3 dmg");
 

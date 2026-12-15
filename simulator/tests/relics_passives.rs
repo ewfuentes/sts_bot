@@ -194,7 +194,7 @@ fn bird_faced_urn_block_resolves_before_power_card_effects_on_all_play_paths() {
     assert_eq!(monsters[0].hp, 10, "Urn Block must resolve BEFORE Juggernaut is applied (0 dmg)");
     assert!(player_powers.iter().any(|p| p.id == "BGJuggernaut"));
 
-    // Path 2: Havoc (Effect::PlayTopOfDraw -> PlayLastDrawnFromHand)
+    // Path 2: Havoc (Effect::DrawThenPlay -> PlayDrawnCards)
     let mut s2 = make_combat_state(
         vec![make_card("BGHavoc", 1, "SKILL")],
         vec![make_relic("BGBird Faced Urn", -1)],
@@ -217,7 +217,7 @@ fn bird_faced_urn_block_resolves_before_power_card_effects_on_all_play_paths() {
         vec![make_monster("BGCultist", 10)],
     );
     s3.start_combat();
-    s3.push_screen(Screen::AutoPlaySelect { cards: vec![make_card("BGJuggernaut", 2, "POWER")] });
+    s3.push_screen(Screen::AutoPlaySelect { cards: vec![make_card("BGJuggernaut", 2, "POWER")], order: vec![] });
     s3.apply(&Action::PickAutoPlay { card: make_card("BGJuggernaut", 2, "POWER"), choice_index: 0 });
     let Screen::Combat { monsters, player_block, player_powers, .. } = s3.current_screen() else { panic!() };
     assert_eq!(*player_block, 1);

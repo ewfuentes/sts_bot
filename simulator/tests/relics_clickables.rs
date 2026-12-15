@@ -283,6 +283,7 @@ fn runic_pyramid_retains_chosen_cards_filters_noops_canonicalizes_order_and_roun
         vec![
             HandCard { card: make_card("BGStrike_R", 1, "ATTACK"), cost_override: None },
             HandCard { card: make_card("BGBurn", -2, "STATUS"), cost_override: None },
+            HandCard { card: make_card("BGInflame", 2, "POWER"), cost_override: None },
             HandCard { card: make_card("Dazed", -2, "STATUS"), cost_override: None },
             HandCard { card: make_card("BGRegret", -2, "CURSE"), cost_override: None },
             HandCard { card: make_card("BGDefend_R", 1, "SKILL"), cost_override: None },
@@ -301,38 +302,42 @@ fn runic_pyramid_retains_chosen_cards_filters_noops_canonicalizes_order_and_roun
     s.apply(&use_relic_action(&s, "BGRunic Pyramid").unwrap());
     s.apply(&Action::EndTurn);
 
-    // Only Strike (0), Burn (1), Defend (4) are retainable candidates (Dazed & Regret filtered out!).
+    // Only Strike, Inflame and Defend are retainable candidates (Dazed & Regret filtered out!).
+    // Burn already played itself into the discard pile (BGBurn.triggerOnEndOfTurnForPlayingCard).
     assert!(matches!(s.current_screen(), Screen::HandSelect { min_cards: 0, max_cards: 3, .. }));
     let open_actions = s.available_actions();
-    assert!(!open_actions.iter().any(|a| matches!(a, Action::PickHandCard { card, .. } if card.id == "Dazed" || card.id == "BGRegret")));
+    assert!(!open_actions.iter().any(|a| matches!(a, Action::PickHandCard { card, .. }
+        if ["Dazed", "BGRegret", "BGBurn"].contains(&card.id.as_str()))));
+    let Some(Screen::Combat { discard_pile, .. }) = s.active_combat() else { panic!() };
+    assert!(discard_pile.iter().any(|c| c.id == "BGBurn"));
 
     // JSON round-trip preserves the HandSelect screen and its legal actions.
     let json = s.to_json_with_stack().unwrap();
     let restored = GameState::from_json(&json).unwrap();
     assert_eq!(restored.available_actions(), open_actions);
 
-    // Pick Strike (idx 0) -> Burn (now idx 0) -> Skip (leave Defend unretained).
-    // Canonical order test: picking Burn (idx 1) first would leave ONLY Defend (not Strike!).
+    // Pick Strike (idx 0) -> Inflame (now idx 0) -> Skip (leave Defend unretained).
+    // Canonical order test: picking Inflame (idx 1) first would leave ONLY Defend (not Strike!).
     let mut order_check = s.clone();
-    order_check.apply(&Action::PickHandCard { card: make_card("BGBurn", -2, "STATUS"), choice_index: 1 });
+    order_check.apply(&Action::PickHandCard { card: make_card("BGInflame", 2, "POWER"), choice_index: 1 });
     assert!(
         !order_check.available_actions().iter().any(|a| matches!(a, Action::PickHandCard { card, .. } if card.id == "BGStrike_R")),
         "Increasing-index canonicalization must not offer earlier cards after picking a later card"
     );
 
     s.apply(&Action::PickHandCard { card: make_card("BGStrike_R", 1, "ATTACK"), choice_index: 0 });
-    s.apply(&Action::PickHandCard { card: make_card("BGBurn", -2, "STATUS"), choice_index: 0 });
+    s.apply(&Action::PickHandCard { card: make_card("BGInflame", 2, "POWER"), choice_index: 0 });
     s.apply(&Action::Skip);
 
     // Burn dealt 1 damage (10 -> 9), Dazed exhausted, Regret stayed via innate retain,
-    // Strike & Burn stayed via Runic Pyramid retain, and Turn 2 drew on top!
+    // Strike & Inflame stayed via Runic Pyramid retain, and Turn 2 drew on top!
     assert_eq!(s.hp, 9, "Burn triggers end-of-turn damage before retain/discard");
     if let Screen::Combat { hand, exhaust_pile, player_powers, turn, .. } = s.current_screen() {
         assert_eq!(*turn, 2);
         assert!(!player_powers.iter().any(|p| p.id == "BGOneTurnRetain Cards"));
         assert!(exhaust_pile.iter().any(|c| c.id == "Dazed"), "Ethereal Dazed must exhaust");
         assert!(hand.iter().any(|hc| hc.card.id == "BGStrike_R"), "Strike retained");
-        assert!(hand.iter().any(|hc| hc.card.id == "BGBurn"), "Burn retained");
+        assert!(hand.iter().any(|hc| hc.card.id == "BGInflame"), "Inflame retained");
         assert!(hand.iter().any(|hc| hc.card.id == "BGRegret"), "Regret retained via innate retain");
     }
 }

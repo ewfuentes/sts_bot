@@ -735,7 +735,10 @@ fn format_screen_name(screen: &Screen) -> String {
         }
         Screen::ChoiceSelect { choices, .. } => format!("Choose ({} options)", choices.len()),
         Screen::XCostSelect { max_energy, .. } => format!("Choose X (max {})", max_energy),
-        Screen::AutoPlaySelect { cards } => format!("Auto-play ({} cards remaining)", cards.len()),
+        Screen::AutoPlaySelect { order, .. } => format!("Auto-play: choose which card goes {}", match order.len() {
+            0 => "first",
+            _ => "next",
+        }),
         Screen::CustomScreen { screen_enum, .. } => format!("Custom: {}", screen_enum),
         Screen::GameOver { victory: true } => "Victory!".into(),
         Screen::GameOver { victory: false } => "Defeated".into(),

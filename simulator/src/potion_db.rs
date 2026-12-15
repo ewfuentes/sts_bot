@@ -86,7 +86,7 @@ static POTIONS: &[PotionInfo] = &[
     },
     PotionInfo {
         id: "BoardGame:BGDistilledChaos",
-        effects: &[Effect::DistilledChaos],
+        effects: &[Effect::DrawThenPlay { count: 3, exhaust: false }],
     },
 ];
 
