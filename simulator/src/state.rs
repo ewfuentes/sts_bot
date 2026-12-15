@@ -716,18 +716,27 @@ impl GameState {
             return 0.0;
         };
         let scale = self.hp_scale_for(encounter);
-        let pending: u32 = monsters
+        let pending_summons: u32 = monsters
             .iter()
             .filter(|m| m.state == MonsterState::HalfDead)
             .map(|m| pending_summon_hp(m, scale))
             .sum();
-        let total: u32 = monsters.iter().map(|m| m.max_hp as u32).sum::<u32>() + pending;
+        let second_life_total: u32 = monsters.iter().map(second_life_hp).sum();
+        let second_life_remaining: u32 = monsters
+            .iter()
+            .filter(|m| !m.lethal_response_used && m.state != MonsterState::Dead)
+            .map(second_life_hp)
+            .sum();
+        let total: u32 = monsters.iter().map(|m| m.max_hp as u32).sum::<u32>()
+            + pending_summons
+            + second_life_total;
         if total == 0 {
             return 0.0;
         }
         // Killed monsters are at 0 HP; escaped ones keep theirs.
-        let remaining: u32 =
-            monsters.iter().map(|m| m.hp.min(m.max_hp) as u32).sum::<u32>() + pending;
+        let remaining: u32 = monsters.iter().map(|m| m.hp.min(m.max_hp) as u32).sum::<u32>()
+            + pending_summons
+            + second_life_remaining;
         1.0 - remaining as f32 / total as f32
     }
 
@@ -1759,24 +1768,13 @@ impl GameState {
                                     });
                                 }
 
-                                // Gremlin Team encounters: spawn 2 random gremlins
-                                // (BGSpawnTwoGremlinsAction.POSX = { -160, -10, 200 }; spawns at POSX[1], POSX[2]).
-                                if enc_id == "BoardGame:Sneaky Gremlin Team" || enc_id == "BoardGame:Angry Gremlin Team" {
-                                    const GREMLIN_SPAWN_X: [i16; 2] = [-10, 200];
-                                    let gremlin_pool: &[(&str, u16)] = &[
-                                        ("BGGremlinAngry", 4),
-                                        ("BGGremlinAngry", 4),
-                                        ("BGGremlinSneaky", 2),
-                                        ("BGGremlinSneaky", 2),
-                                        ("BGGremlinFat", 3),
-                                        ("BGGremlinFat", 3),
-                                        ("BGGremlinWizard", 4),
-                                        ("BGGremlinWizard", 4),
-                                    ];
-                                    let mut pool_indices: Vec<usize> = (0..gremlin_pool.len()).collect();
+                                // Extra monsters drawn without replacement from a shared pool
+                                // (e.g. Act 1 Gremlin Teams: BGSpawnTwoGremlinsAction.POSX[1..=2]).
+                                if let Some(ps) = enc.pool_spawn {
+                                    let mut pool_indices: Vec<usize> = (0..ps.pool.len()).collect();
                                     rng.shuffle(&mut pool_indices);
-                                    for (slot, &pick) in pool_indices[..2].iter().enumerate() {
-                                        let (gid, ghp) = gremlin_pool[pick];
+                                    for (slot, &pick) in pool_indices[..ps.xs.len()].iter().enumerate() {
+                                        let (gid, ghp) = ps.pool[pick];
                                         let pattern = if let Some(info) = monster_db::lookup(gid) {
                                             self.move_order_decks.draw(info)
                                         } else {
@@ -1797,7 +1795,7 @@ impl GameState {
                                             pattern,
                                             lethal_response_used: false,
                                             cannot_lose: false,
-                                            x: Some(GREMLIN_SPAWN_X[slot]),
+                                            x: Some(ps.xs[slot]),
                                         });
                                     }
                                 }
@@ -2704,6 +2702,15 @@ impl GameState {
                     }
                 }
             }
+            Effect::MonsterBlockAll(amount) => {
+                if let Some(Screen::Combat { monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
+                    for i in crate::screen::monster_turn_order(monsters, turn_order) {
+                        if monsters[i].state == MonsterState::Alive {
+                            monsters[i].block = monsters[i].block.saturating_add(*amount);
+                        }
+                    }
+                }
+            }
             Effect::DoubleBlock => {
                 if let Some(Screen::Combat { player_block, player_powers, .. }) = find_combat_in(&mut self.screen) {
                     let before = *player_block;
@@ -2798,6 +2805,43 @@ impl GameState {
                         }
                         EffectTarget::Player => {
                             apply_to_player(player_powers);
+                        }
+                    }
+                }
+            }
+            Effect::RemovePower { target: effect_target, power_id } => {
+                if let Some(Screen::Combat { player_powers, monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
+                    match effect_target {
+                        EffectTarget::TargetEnemy => {
+                            if let ResolvedTarget::Monster(idx) = target {
+                                let idx = idx as usize;
+                                if idx < monsters.len() && monsters[idx].state == MonsterState::Alive {
+                                    monsters[idx].powers.retain(|p| p.id != *power_id);
+                                }
+                            }
+                        }
+                        EffectTarget::_Self => {
+                            match target {
+                                ResolvedTarget::Monster(idx) => {
+                                    let idx = idx as usize;
+                                    if idx < monsters.len() && monsters[idx].state != MonsterState::Dead {
+                                        monsters[idx].powers.retain(|p| p.id != *power_id);
+                                    }
+                                }
+                                ResolvedTarget::Player | ResolvedTarget::NoTarget => {
+                                    player_powers.retain(|p| p.id != *power_id);
+                                }
+                            }
+                        }
+                        EffectTarget::AllEnemies => {
+                            for i in crate::screen::monster_turn_order(monsters, turn_order) {
+                                if monsters[i].state == MonsterState::Alive {
+                                    monsters[i].powers.retain(|p| p.id != *power_id);
+                                }
+                            }
+                        }
+                        EffectTarget::Player => {
+                            player_powers.retain(|p| p.id != *power_id);
                         }
                     }
                 }
@@ -4149,6 +4193,68 @@ impl GameState {
                     }
                 }
             }
+            Effect::RallyPoolSlots { pool, slots, initial } => {
+                let to_spawn: Vec<(&'static str, u16, i16)> = if let Some(Screen::Combat {
+                    monsters, turn_order, rng, ..
+                }) = find_combat_in(&mut self.screen) {
+                    if *initial {
+                        // Draw `slots.len()` distinct entries without replacement from `pool`.
+                        let mut pool_indices: Vec<usize> = (0..pool.len()).collect();
+                        rng.shuffle(&mut pool_indices);
+                        slots
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, &slot_x)| {
+                                pool_indices.get(i).map(|&pick| {
+                                    let (id, hp) = pool[pick];
+                                    (id, hp, slot_x)
+                                })
+                            })
+                            .collect()
+                    } else {
+                        // Match `BGSpawnTwoGremlinsForGremlinLeaderAction`:
+                        // 1. Check every slot `i` against `turn_order[i]` (dead monsters included)
+                        //    BEFORE spawning any of them.
+                        // 2. Slot `i`'s type is that of any monster that has stood at `slots[i]`
+                        //    (falling back to a random pool draw if `x` was absent in live JSON).
+                        let order = crate::screen::monster_turn_order(monsters, turn_order);
+                        let mut pending = Vec::new();
+                        for (i, &slot_x) in slots.iter().enumerate() {
+                            let is_empty = i >= order.len()
+                                || monsters[order[i]].state != MonsterState::Alive;
+                            if is_empty {
+                                let chosen = monsters
+                                    .iter()
+                                    .find(|m| m.x == Some(slot_x))
+                                    .and_then(|m| {
+                                        pool.iter()
+                                            .copied()
+                                            .find(|&(pid, _)| pid == m.id.as_str())
+                                    })
+                                    .or_else(|| {
+                                        if pool.is_empty() {
+                                            None
+                                        } else {
+                                            let pick = rng.gen_range(pool.len() as u64) as usize;
+                                            Some(pool[pick])
+                                        }
+                                    });
+                                if let Some((id, hp)) = chosen {
+                                    pending.push((id, hp, slot_x));
+                                }
+                            }
+                        }
+                        pending
+                    }
+                } else {
+                    Vec::new()
+                };
+                // `BGSpawnTwoGremlinsForGremlinLeaderAction.update` queues spawns via `addToTop`,
+                // so later slots are inserted before earlier slots.
+                for (id, hp, slot_x) in to_spawn.into_iter().rev() {
+                    self.spawn_monster_in_combat(id, hp, Some(slot_x));
+                }
+            }
             Effect::RollDie => {
                 let mut rolled = None;
                 let mut die_select = Vec::new();
@@ -4980,6 +5086,16 @@ impl GameState {
                     if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
                         if idx < monsters.len() && monsters[idx].state == MonsterState::Alive {
                             monsters[idx].hp = monsters[idx].hp.saturating_add(*amount).min(monsters[idx].max_hp);
+                        }
+                    }
+                }
+            }
+            Effect::MonsterHealFull => {
+                if let ResolvedTarget::Monster(idx) = target {
+                    let idx = idx as usize;
+                    if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
+                        if idx < monsters.len() && monsters[idx].state == MonsterState::Alive {
+                            monsters[idx].hp = monsters[idx].max_hp;
                         }
                     }
                 }
@@ -6754,9 +6870,12 @@ fn update_monster_display(monster: &mut crate::types::Monster, info: &monster_db
             .collect();
         let has_buff = next_move.effects.iter().any(|e| matches!(e,
             Effect::ApplyPower { .. }
+                | Effect::RemovePower { .. }
                 | Effect::MonsterBlock(_)
                 | Effect::MonsterBlockById { .. }
+                | Effect::MonsterBlockAll(_)
                 | Effect::MonsterHeal(_)
+                | Effect::MonsterHealFull
                 | Effect::MonsterHealAll(_)
                 | Effect::AddCardToPile { .. }
         ));
@@ -6831,6 +6950,26 @@ fn pending_summon_hp(monster: &crate::types::Monster, scale: f32) -> u32 {
         .iter()
         .map(|e| match e {
             Effect::SpawnMonster { hp, .. } => scale_hp(*hp, scale) as u32,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Extra HP a monster brings into the fight via a `once: true` healing lethal response
+/// (e.g. Champ's full heal for phase 2). Included in `fight_progress`'s total always and
+/// in remaining while unused, so progress does not drop when phase 2 begins.
+fn second_life_hp(monster: &crate::types::Monster) -> u32 {
+    let Some(resp) = monster_db::lookup(&monster.id).and_then(|info| info.lethal_response) else {
+        return 0;
+    };
+    if !resp.once {
+        return 0;
+    }
+    resp.effects
+        .iter()
+        .map(|e| match e {
+            Effect::MonsterHealFull => monster.max_hp as u32,
+            Effect::MonsterHeal(amount) => (*amount).min(monster.max_hp) as u32,
             _ => 0,
         })
         .sum()
@@ -7410,6 +7549,7 @@ mod batch0_tests {
             "BGAnger",
             "BGBerserk",
             "BGBurst",
+            "BGChampPhase2WarningPower",
             "BGCombust",
             "BGConfusion",
             "BGCorruption",
@@ -7420,6 +7560,7 @@ mod batch0_tests {
             "BGIntangible",
             "BGJuggernaut",
             "BGOneTurnRetain Cards",
+            "BGPainful Stabs",
             "BGSharpHide",
             "BGSplit",
             "BGSporeCloud",

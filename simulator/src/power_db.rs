@@ -439,6 +439,29 @@ static POWERS: &[PowerInfo] = &[
         stacking: StackingRule::KeepExisting,
         ..PowerInfo::DEFAULT
     },
+    // Act 2 elite & boss powers
+    PowerInfo {
+        // BGPainfulStabsPower (powers/BGPainfulStabsPower.java:14-38):
+        // unblocked non-thorns attack damage to the player adds 1 Dazed to the draw pile.
+        id: "BGPainful Stabs",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::MonsterDealtDamage,
+            effects: &[Effect::AddCardToPile { card_id: "Dazed", pile: crate::effects::Pile::Draw, count: 1 }],
+            front_effects: &[],
+        }],
+        modifiers: &[],
+        stacking: StackingRule::KeepExisting,
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        // BGChampPhase2WarningPower (powers/BGChampPhase2WarningPower.java:7-26):
+        // marker power indicating Champ is still in phase 1 (removed on phase 2 transition).
+        id: "BGChampPhase2WarningPower",
+        triggers: &[],
+        modifiers: &[],
+        stacking: StackingRule::KeepExisting,
+        ..PowerInfo::DEFAULT
+    },
     PowerInfo {
         id: "BGConfusion",
         triggers: &[TriggeredEffect {

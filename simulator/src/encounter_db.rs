@@ -14,10 +14,33 @@ pub struct EncounterMonster {
     pub x: Option<i16>,
 }
 
+/// Shared 8-gremlin pool (`BGExordium.pickTwoGremlins`, BGExordium.java:126-151).
+/// Used by Act 1 Gremlin Teams (`BGSpawnTwoGremlinsAction`) and Act 2 Gremlin Leader
+/// (`BGGremlinLeader` / `BGSpawnTwoGremlinsForGremlinLeaderAction`).
+pub const GREMLIN_POOL: &[(&str, u16)] = &[
+    ("BGGremlinAngry", 4),
+    ("BGGremlinAngry", 4),
+    ("BGGremlinSneaky", 2),
+    ("BGGremlinSneaky", 2),
+    ("BGGremlinFat", 3),
+    ("BGGremlinFat", 3),
+    ("BGGremlinWizard", 4),
+    ("BGGremlinWizard", 4),
+];
+
+/// Extra monsters randomly drawn without replacement from a shared pool when entering
+/// an encounter from the map (used by Act 1 Gremlin Teams).
+#[derive(Debug, Clone, Copy)]
+pub struct EncounterPoolSpawn {
+    pub pool: &'static [(&'static str, u16)],
+    pub xs: &'static [i16],
+}
+
 #[derive(Debug, Clone)]
 pub struct EncounterInfo {
     pub id: &'static str,
     pub monsters: &'static [EncounterMonster],
+    pub pool_spawn: Option<EncounterPoolSpawn>,
 }
 
 /// Which pool an encounter belongs to.
@@ -38,14 +61,17 @@ static ACT1_WEAK: &[EncounterInfo] = &[
             EncounterMonster { id: "BGSpikeSlime_S", hp: 3, move_index: 0, pattern: None, x: None },
             EncounterMonster { id: "BGAcidSlime_M", hp: 5, move_index: 0, pattern: None, x: None },
         ],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Jaw Worm (Easy)",
         monsters: &[EncounterMonster { id: "BGJawWorm", hp: 8, move_index: 0, pattern: Some(MovePattern::DieRoll3([2, 1, 0])), x: None }],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Cultist",
         monsters: &[EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None, x: None }],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:2 Louse",
@@ -53,6 +79,7 @@ static ACT1_WEAK: &[EncounterInfo] = &[
             EncounterMonster { id: "BGRedLouse", hp: 3, move_index: 0, pattern: Some(MovePattern::DieRoll3([1, 2, 0])), x: None },
             EncounterMonster { id: "BGGreenLouse", hp: 3, move_index: 0, pattern: None, x: None },
         ],
+        pool_spawn: None,
     },
 ];
 
@@ -63,6 +90,7 @@ static ACT1_STRONG: &[EncounterInfo] = &[
             EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None, x: None },
             EncounterMonster { id: "BGSpikeSlime_M", hp: 5, move_index: 0, pattern: None, x: None },
         ],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Cultist and Louse",
@@ -70,6 +98,7 @@ static ACT1_STRONG: &[EncounterInfo] = &[
             EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None, x: None },
             EncounterMonster { id: "BGGreenLouse", hp: 3, move_index: 0, pattern: None, x: None },
         ],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Fungi Beasts",
@@ -77,6 +106,7 @@ static ACT1_STRONG: &[EncounterInfo] = &[
             EncounterMonster { id: "BGFungiBeast", hp: 5, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 1, 2])), x: None },
             EncounterMonster { id: "BGFungiBeast", hp: 5, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 2, 1])), x: None },
         ],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Slime Trio",
@@ -85,6 +115,7 @@ static ACT1_STRONG: &[EncounterInfo] = &[
             EncounterMonster { id: "BGAcidSlime_M", hp: 5, move_index: 0, pattern: None, x: None },
             EncounterMonster { id: "BGSpikeSlime_M", hp: 5, move_index: 0, pattern: None, x: None },
         ],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:3 Louse (Hard)",
@@ -93,38 +124,48 @@ static ACT1_STRONG: &[EncounterInfo] = &[
             EncounterMonster { id: "BGGreenLouse", hp: 3, move_index: 0, pattern: None, x: None },
             EncounterMonster { id: "BGRedLouse", hp: 3, move_index: 0, pattern: Some(MovePattern::DieRoll3([2, 0, 1])), x: None },
         ],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Large Slime",
         // BoardGame.java:554: new BGAcidSlime_L(-480.0F, 0.0F, false)
         monsters: &[EncounterMonster { id: "BGAcidSlime_L", hp: 8, move_index: 0, pattern: None, x: Some(-480) }],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Sneaky Gremlin Team",
         // BoardGame.java:555: new BGGremlinSneaky(-220.0F, 0.0F, true)
+        // BGSpawnTwoGremlinsAction.POSX = { -160, -10, 200 }; spawns at POSX[1], POSX[2].
         monsters: &[EncounterMonster { id: "BGGremlinSneaky", hp: 2, move_index: 0, pattern: None, x: Some(-220) }],
+        pool_spawn: Some(EncounterPoolSpawn { pool: GREMLIN_POOL, xs: &[-10, 200] }),
     },
     EncounterInfo {
         id: "BoardGame:Angry Gremlin Team",
         // BoardGame.java:556: new BGGremlinAngry(-220.0F, 0.0F, true)
+        // BGSpawnTwoGremlinsAction.POSX = { -160, -10, 200 }; spawns at POSX[1], POSX[2].
         monsters: &[EncounterMonster { id: "BGGremlinAngry", hp: 4, move_index: 0, pattern: None, x: Some(-220) }],
+        pool_spawn: Some(EncounterPoolSpawn { pool: GREMLIN_POOL, xs: &[-10, 200] }),
     },
     EncounterInfo {
         id: "BoardGame:Blue Slaver",
         monsters: &[EncounterMonster { id: "BGBlueSlaver", hp: 10, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 1, 2])), x: None }],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Red Slaver",
         monsters: &[EncounterMonster { id: "BGRedSlaver", hp: 10, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 1, 2])), x: None }],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Looter",
         // BGLooter.java:59-61: non-hardmode Looter has 9 HP below A7 (7 HP at A7+).
         monsters: &[EncounterMonster { id: "BGLooter", hp: 9, move_index: 0, pattern: None, x: None }],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Jaw Worm (Medium)",
         monsters: &[EncounterMonster { id: "BGJawWorm", hp: 10, move_index: 0, pattern: Some(MovePattern::DieRoll3([4, 3, 2])), x: None }],
+        pool_spawn: None,
     },
 ];
 
@@ -132,10 +173,12 @@ static ACT1_ELITE: &[EncounterInfo] = &[
     EncounterInfo {
         id: "BoardGame:Gremlin Nob",
         monsters: &[EncounterMonster { id: "BGGremlinNob", hp: 14, move_index: 0, pattern: None, x: None }],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Lagavulin",
         monsters: &[EncounterMonster { id: "BGLagavulin", hp: 22, move_index: 0, pattern: None, x: None }],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:3 Sentries",
@@ -144,6 +187,7 @@ static ACT1_ELITE: &[EncounterInfo] = &[
             EncounterMonster { id: "BGSentry", hp: 7, move_index: 0, pattern: Some(MovePattern::DieRoll2([0, 2])), x: None },
             EncounterMonster { id: "BGSentry", hp: 7, move_index: 0, pattern: Some(MovePattern::DieRoll2([1, 0])), x: None },
         ],
+        pool_spawn: None,
     },
 ];
 
@@ -151,19 +195,22 @@ static ACT1_BOSS: &[EncounterInfo] = &[
     EncounterInfo {
         id: "BoardGame:TheGuardian",
         monsters: &[EncounterMonster { id: "BGTheGuardian", hp: 40, move_index: 0, pattern: None, x: None }],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Hexaghost",
         monsters: &[EncounterMonster { id: "BGHexaghost", hp: 36, move_index: 0, pattern: None, x: None }],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:SlimeBoss",
         // BGSlimeBoss.java:56: super(..., 0.0F, 28.0F)
         monsters: &[EncounterMonster { id: "BGSlimeBoss", hp: 22, move_index: 0, pattern: None, x: Some(0) }],
+        pool_spawn: None,
     },
 ];
 
-// ── Act 2 (The City) hallway encounters (`BGTheCity.generateStrongEnemies`, `BoardGame.java:581-635`) ──
+// ── Act 2 (The City) encounters (`BGTheCity.generateStrongEnemies/generateElites/initializeBoss`, `BoardGame.java:581-652`) ──
 
 static ACT2_STRONG: &[EncounterInfo] = &[
     EncounterInfo {
@@ -173,6 +220,7 @@ static ACT2_STRONG: &[EncounterInfo] = &[
             EncounterMonster { id: "BGCenturion", hp: 15, move_index: 0, pattern: Some(MovePattern::DieRoll2([1, 0])), x: None },
             EncounterMonster { id: "BGHealer", hp: 12, move_index: 0, pattern: None, x: None },
         ],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Centurion B",
@@ -181,6 +229,7 @@ static ACT2_STRONG: &[EncounterInfo] = &[
             EncounterMonster { id: "BGCenturion", hp: 15, move_index: 0, pattern: Some(MovePattern::DieRoll2([0, 1])), x: None },
             EncounterMonster { id: "BGHealer", hp: 12, move_index: 0, pattern: None, x: None },
         ],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Looter (Hard)",
@@ -189,6 +238,7 @@ static ACT2_STRONG: &[EncounterInfo] = &[
             EncounterMonster { id: "BGLooter", hp: 10, move_index: 0, pattern: None, x: None },
             EncounterMonster { id: "BGMugger", hp: 10, move_index: 0, pattern: None, x: None },
         ],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Another Looter (Hard)",
@@ -196,6 +246,7 @@ static ACT2_STRONG: &[EncounterInfo] = &[
             EncounterMonster { id: "BGLooter", hp: 10, move_index: 0, pattern: None, x: None },
             EncounterMonster { id: "BGMugger", hp: 10, move_index: 0, pattern: None, x: None },
         ],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Chosen and Cultist",
@@ -203,6 +254,7 @@ static ACT2_STRONG: &[EncounterInfo] = &[
             EncounterMonster { id: "BGChosen", hp: 14, move_index: 0, pattern: None, x: None },
             EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None, x: None },
         ],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Chosen and Byrd",
@@ -210,6 +262,7 @@ static ACT2_STRONG: &[EncounterInfo] = &[
             EncounterMonster { id: "BGChosen", hp: 16, move_index: 0, pattern: None, x: None },
             EncounterMonster { id: "BGByrd", hp: 4, move_index: 0, pattern: None, x: None },
         ],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Shelled Parasite",
@@ -217,6 +270,7 @@ static ACT2_STRONG: &[EncounterInfo] = &[
             // BGShelledParasite.java:70-73: 18 HP below A7 (16 HP at A7+).
             EncounterMonster { id: "BGShelled Parasite", hp: 18, move_index: 0, pattern: None, x: None },
         ],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:3 Cultists",
@@ -225,6 +279,7 @@ static ACT2_STRONG: &[EncounterInfo] = &[
             EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None, x: None },
             EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None, x: None },
         ],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:3 Byrds",
@@ -234,24 +289,76 @@ static ACT2_STRONG: &[EncounterInfo] = &[
             EncounterMonster { id: "BGByrd", hp: 4, move_index: 0, pattern: None, x: None },
             EncounterMonster { id: "BGByrd", hp: 4, move_index: 0, pattern: None, x: None },
         ],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:SphericGuardian",
         monsters: &[
             EncounterMonster { id: "BGSphericGuardian", hp: 5, move_index: 0, pattern: None, x: None },
         ],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:SnakePlant",
         monsters: &[
             EncounterMonster { id: "BGSnakePlant", hp: 17, move_index: 0, pattern: None, x: None },
         ],
+        pool_spawn: None,
     },
     EncounterInfo {
         id: "BoardGame:Snecko",
         monsters: &[
             EncounterMonster { id: "BGSnecko", hp: 23, move_index: 0, pattern: None, x: None },
         ],
+        pool_spawn: None,
+    },
+];
+
+static ACT2_ELITE: &[EncounterInfo] = &[
+    EncounterInfo {
+        id: "BoardGame:Book of Stabbing",
+        // BoardGame.java:636, BGBookOfStabbing.java:57-63 (A0: 30 HP).
+        monsters: &[EncounterMonster { id: "BGBookOfStabbing", hp: 30, move_index: 0, pattern: None, x: None }],
+        pool_spawn: None,
+    },
+    EncounterInfo {
+        id: "BoardGame:Gremlin Leader",
+        // BoardGame.java:637-641, BGGremlinLeader.java:67, 80-85, 102-105.
+        // The two dead BGGremlinPlaceholder entries are omitted because initial RallyPoolSlots
+        // always summons both initial gremlins at -366 and -170 before Leader at 35.
+        monsters: &[EncounterMonster { id: "BGGremlinLeader", hp: 30, move_index: 0, pattern: None, x: Some(35) }],
+        pool_spawn: None,
+    },
+    EncounterInfo {
+        id: "BoardGame:Taskmaster",
+        // BoardGame.java:642-646: BGBlueSlaver("W2d"), BGTaskmaster (13 HP A0), BGRedSlaver("DV3").
+        monsters: &[
+            EncounterMonster { id: "BGBlueSlaver", hp: 10, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 3, 4])), x: None },
+            EncounterMonster { id: "BGSlaverBoss", hp: 13, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGRedSlaver", hp: 10, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 1, 2])), x: None },
+        ],
+        pool_spawn: None,
+    },
+];
+
+static ACT2_BOSS: &[EncounterInfo] = &[
+    EncounterInfo {
+        id: "Automaton",
+        // BGTheCity.java:266, BoardGame.java:648, BGBronzeAutomaton.java:52, 64, 89 (spawns BGBronzeOrb at -300).
+        monsters: &[EncounterMonster { id: "BGBronzeAutomaton", hp: 55, move_index: 0, pattern: None, x: Some(-50) }],
+        pool_spawn: None,
+    },
+    EncounterInfo {
+        id: "Champ",
+        // BGTheCity.java:268, BoardGame.java:652, BGChamp.java:77 (A0: 40 HP).
+        monsters: &[EncounterMonster { id: "BGChamp", hp: 40, move_index: 0, pattern: None, x: None }],
+        pool_spawn: None,
+    },
+    EncounterInfo {
+        id: "Collector",
+        // BGTheCity.java:267, BoardGame.java:649-651, BGTheCollector.java:71, 78 (A0: 57 HP, x=60).
+        monsters: &[EncounterMonster { id: "BGTheCollector", hp: 57, move_index: 0, pattern: None, x: Some(60) }],
+        pool_spawn: None,
     },
 ];
 
@@ -317,13 +424,10 @@ pub fn rewards_for(id: &str) -> Option<EncounterRewards> {
 }
 
 pub fn is_elite(id: &str) -> bool {
-    ACT1_ELITE.iter().any(|e| e.id == id)
+    ACT1_ELITE.iter().chain(ACT2_ELITE.iter()).any(|e| e.id == id)
         || matches!(
             id,
             "UNKNOWN_ELITE"
-                | "BoardGame:Book of Stabbing"
-                | "BoardGame:Gremlin Leader"
-                | "BoardGame:Taskmaster"
                 | "BoardGame:Giant Head"
                 | "BoardGame:Nemesis"
                 | "BoardGame:Reptomancer"
@@ -333,16 +437,13 @@ pub fn is_elite(id: &str) -> bool {
 }
 
 pub fn is_boss(id: &str) -> bool {
-    ACT1_BOSS.iter().any(|e| e.id == id)
+    ACT1_BOSS.iter().chain(ACT2_BOSS.iter()).any(|e| e.id == id)
         || matches!(
             id,
             "UNKNOWN_BOSS"
                 | "The Guardian"
                 | "Hexaghost"
                 | "Slime Boss"
-                | "Automaton"
-                | "Champ"
-                | "Collector"
                 | "Time Eater"
                 | "Awakened One"
                 | "Donu and Deca"
@@ -357,6 +458,8 @@ pub fn lookup(id: &str) -> Option<&'static EncounterInfo> {
         .chain(ACT1_ELITE.iter())
         .chain(ACT1_BOSS.iter())
         .chain(ACT2_STRONG.iter())
+        .chain(ACT2_ELITE.iter())
+        .chain(ACT2_BOSS.iter())
         .find(|e| e.id == id)
 }
 
@@ -368,6 +471,8 @@ pub fn encounter_pool(act: u8, pool: EncounterPool) -> Vec<&'static str> {
         (1, EncounterPool::Elite) => ACT1_ELITE,
         (1, EncounterPool::Boss) => ACT1_BOSS,
         (2, EncounterPool::Strong) => ACT2_STRONG,
+        (2, EncounterPool::Elite) => ACT2_ELITE,
+        (2, EncounterPool::Boss) => ACT2_BOSS,
         _ => return vec![],
     };
     encounters.iter().map(|e| e.id).collect()

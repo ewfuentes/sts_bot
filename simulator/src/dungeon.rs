@@ -273,10 +273,10 @@ fn act1_boss_pool() -> Vec<&'static str> { encounter_db::encounter_pool(1, Encou
 fn act1_event_pool() -> Vec<&'static str> { crate::event_db::act1_event_ids() }
 
 fn act2_strong_pool() -> Vec<&'static str> { encounter_db::encounter_pool(2, EncounterPool::Strong) }
+fn act2_elite_pool() -> Vec<&'static str> { encounter_db::encounter_pool(2, EncounterPool::Elite) }
+fn act2_boss_pool() -> Vec<&'static str> { encounter_db::encounter_pool(2, EncounterPool::Boss) }
 
-// Stand-in pool functions for remaining Acts 2 and 3 pools (replaced in Batches 4-5 and 7-9).
-fn act2_standin_elite_pool() -> Vec<&'static str> { act1_elite_pool() }
-fn act2_standin_boss_pool() -> Vec<&'static str> { act1_boss_pool() }
+// Stand-in pool functions for remaining Act 2 event and Act 3 pools (replaced in Batches 5 and 7-9).
 fn act2_standin_event_pool() -> Vec<&'static str> { act1_event_pool() }
 
 fn act3_standin_strong_pool() -> Vec<&'static str> { act1_strong_pool() }
@@ -297,8 +297,8 @@ static ACT_SPECS: [(u8, ActMapSpec); 3] = [
         layouts: ACT2_LAYOUTS,
         weak_pool: no_weak_pool,
         strong_pool: act2_strong_pool,
-        elite_pool: act2_standin_elite_pool,
-        boss_pool: act2_standin_boss_pool,
+        elite_pool: act2_elite_pool,
+        boss_pool: act2_boss_pool,
         event_pool: act2_standin_event_pool,
     }),
     (3, ActMapSpec {
