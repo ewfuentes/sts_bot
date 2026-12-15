@@ -305,6 +305,9 @@ pub struct MonsterInfo {
     /// Effects queued (targeting this monster) at the end of each round it spends `HalfDead`,
     /// after the powers' `EndOfRound` effects (`BGDarkling.regrowthCheck`).
     pub half_dead_end_of_round: &'static [Effect],
+    /// Effects queued to the front (`addToTop`) when this monster dies from damage, not counting
+    /// a `lethal_response` (`BGAwakenedOne.damage`).
+    pub on_killed: &'static [Effect],
     /// Pairs of `(move_index, hits)` for moves whose intent shows a different number of hits
     /// than they deal. Anything that counts the intent's hits (Flame Barrier) uses these.
     pub intent_hits: &'static [(u8, u8)],
@@ -322,6 +325,7 @@ impl MonsterInfo {
         die_select_effects: &[],
         on_ally_death: &[],
         half_dead_end_of_round: &[],
+        on_killed: &[],
         intent_hits: &[],
     };
 }
@@ -1771,7 +1775,287 @@ static MONSTERS: &[MonsterInfo] = &[
         ],
         ..MonsterInfo::DEFAULT
     },
+    // ── Act 3 elites and bosses (Ascension 0) ──
+    MonsterInfo {
+        // BGGiantHead.java. `count` starts at 5, and getMove (in `init`) and usePreBattleAction
+        // each lower it before turn 1, so it waits three turns and attacks from turn 4.
+        id: "BGGiantHead",
+        act: 3,
+        moves: &[
+            // Move 0 (case 1)
+            MonsterMove { name: "Count", effects: &[] },
+            // Move 1 (case 2): 7 damage, then +1 Strength, so 7, 8, 9, ...
+            MonsterMove {
+                name: "It Is Time",
+                effects: &[
+                    Effect::Damage(7),
+                    Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 },
+                ],
+            },
+        ],
+        pattern: MovePattern::StateMachine {
+            states: &[
+                SmState { move_index: 0, next_state: 1, triggers: &[] },
+                SmState { move_index: 0, next_state: 2, triggers: &[] },
+                SmState { move_index: 0, next_state: 3, triggers: &[] },
+                SmState { move_index: 1, next_state: 3, triggers: &[] },
+            ],
+        },
+        starting_effects: &[
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGSlowPower", amount: 1 },
+        ],
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGNemesis.java. Every move ends with BGIntangiblePower: 2 ends of round if it is gone.
+        // If it is still there, this adds nothing (takeTurn checks for "Intangible", an ID
+        // nothing has, so it always applies it). So it is untouchable every other player turn,
+        // from turn 2.
+        id: "BGNemesis",
+        act: 3,
+        moves: &[
+            // Move 0 (case 0)
+            MonsterMove {
+                name: "Debuff",
+                effects: &[
+                    Effect::AddCardToPile { card_id: "BGBurn", pile: Pile::Discard, count: 4 },
+                    NEMESIS_INTANGIBLE,
+                ],
+            },
+            // Move 1 (case 1)
+            MonsterMove { name: "Scythe", effects: &[Effect::Damage(4), NEMESIS_INTANGIBLE] },
+            // Move 2 (case 2)
+            MonsterMove {
+                name: "Fire",
+                effects: &[
+                    Effect::Damage(2),
+                    Effect::Damage(2),
+                    Effect::AddCardToPile { card_id: "BGBurn", pile: Pile::Discard, count: 1 },
+                    NEMESIS_INTANGIBLE,
+                ],
+            },
+            // Move 3 (case 3)
+            MonsterMove { name: "Big Scythe", effects: &[Effect::Damage(7), NEMESIS_INTANGIBLE] },
+        ],
+        pattern: MovePattern::StateMachine {
+            states: &[
+                SmState { move_index: 0, next_state: 1, triggers: &[] },
+                SmState { move_index: 1, next_state: 2, triggers: &[] },
+                SmState { move_index: 2, next_state: 3, triggers: &[] },
+                SmState { move_index: 3, next_state: 2, triggers: &[] },
+            ],
+        },
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGReptomancer.java. The daggers keep fighting when it dies (`die` is commented out).
+        id: "BGReptomancer",
+        act: 3,
+        moves: &[
+            // Move 0 (case 0): daggers in the empty places of POSX, up to daggersPerSpawn.
+            MonsterMove {
+                name: "Summon",
+                effects: &[Effect::SummonIntoFreeSlots {
+                    id: "BGSnakeDagger",
+                    hp: 5,
+                    slots: &[210, -220],
+                    max: 2,
+                }],
+            },
+            // Move 1 (case 1): then move 2 if a dagger was alive when the turn started, else 0.
+            MonsterMove {
+                name: "Snake Strike",
+                effects: &[
+                    Effect::IfMonsterAlive {
+                        monster_id: "BGSnakeDagger",
+                        then: &[],
+                        otherwise: &[Effect::SetMonsterMove(0)],
+                    },
+                    Effect::Damage(3),
+                    Effect::Damage(3),
+                ],
+            },
+            // Move 2 (case 2)
+            MonsterMove { name: "Big Bite", effects: &[Effect::Damage(7)] },
+        ],
+        pattern: MovePattern::StateMachine {
+            states: &[
+                SmState { move_index: 0, next_state: 1, triggers: &[] },
+                SmState { move_index: 1, next_state: 2, triggers: &[] },
+                SmState { move_index: 2, next_state: 0, triggers: &[] },
+            ],
+        },
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGSnakeDagger.java.
+        id: "BGSnakeDagger",
+        act: 3,
+        moves: &[
+            // Move 0 (case 1)
+            MonsterMove { name: "Wound", effects: &[Effect::Damage(2)] },
+            // Move 1 (case 2): 5 damage, then it loses all its HP.
+            MonsterMove { name: "Explode", effects: &[Effect::Damage(5), Effect::MonsterSuicide] },
+        ],
+        pattern: MovePattern::FirstThenRepeat { first: 0, repeat: 1 },
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGTimeEater.java. The second life doesn't change its place in the cycle.
+        id: "BGTimeEater",
+        act: 3,
+        moves: &[
+            // Move 0 (case 0)
+            MonsterMove {
+                name: "Reverberate",
+                effects: &[
+                    Effect::Damage(2),
+                    Effect::Damage(2),
+                    Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGTimeWarpPower", amount: 4 },
+                ],
+            },
+            // Move 1 (case 1)
+            MonsterMove {
+                name: "Ripple",
+                effects: &[
+                    Effect::AddCardToPile { card_id: "BGSlimed", pile: Pile::Discard, count: 3 },
+                    Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGTimeWarpPower", amount: 3 },
+                ],
+            },
+            // Move 2 (case 2)
+            MonsterMove {
+                name: "Head Slam",
+                effects: &[
+                    Effect::Damage(6),
+                    Effect::AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 1 },
+                    Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 },
+                    Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGTimeWarpPower", amount: 5 },
+                ],
+            },
+        ],
+        pattern: MovePattern::Sequence(&[0, 1, 2]),
+        starting_effects: &[
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGTimeEaterPhase2WarningPower", amount: 1 },
+            Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGTimeWarpPower", amount: 5 },
+        ],
+        // BGTimeEater.die
+        lethal_response: Some(LethalResponse {
+            condition: LethalCondition::Always,
+            once: true,
+            mode: LethalMode::StillUp,
+            clears_powers: false,
+            counts_as_kill: true,
+            effects: &[
+                Effect::RemovePower { target: EffectTarget::_Self, power_id: "BGTimeEaterPhase2WarningPower" },
+                Effect::MonsterHeal(30),
+                Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 },
+                Effect::RemovePower { target: EffectTarget::_Self, power_id: "BGVulnerable" },
+                Effect::RemovePower { target: EffectTarget::_Self, power_id: "BGWeakened" },
+                Effect::ClearMonsterCannotLose,
+            ],
+        }),
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGAwakenedOne.java.
+        id: "BGAwakenedOne",
+        act: 3,
+        moves: &[
+            // Form 1: moves 0-2 (cases 0-2)
+            MonsterMove { name: "Slash", effects: &[Effect::Damage(3)] },
+            MonsterMove { name: "Big Slash", effects: &[Effect::Damage(5)] },
+            MonsterMove { name: "Soul Strike", effects: &[Effect::Damage(2), Effect::Damage(2)] },
+            // Move 3 (case 3, changeState "REBIRTH"): back with full HP, as form 2.
+            MonsterMove { name: "Rebirth", effects: &[Effect::ReviveMonster(u16::MAX), Effect::SetMonsterMove(4)] },
+            // Form 2: moves 4-6 (cases 4-6)
+            MonsterMove { name: "Dark Echo", effects: &[Effect::Damage(7)] },
+            MonsterMove {
+                name: "Sludge",
+                effects: &[
+                    Effect::Damage(4),
+                    Effect::AddCardToPile { card_id: "BGVoidCard", pile: Pile::Discard, count: 2 },
+                ],
+            },
+            MonsterMove {
+                name: "Tackle",
+                effects: &[
+                    Effect::Damage(3),
+                    Effect::Damage(3),
+                    Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 },
+                ],
+            },
+        ],
+        pattern: MovePattern::StateMachine {
+            states: &[
+                SmState { move_index: 0, next_state: 1, triggers: &[] },
+                SmState { move_index: 1, next_state: 2, triggers: &[] },
+                SmState { move_index: 2, next_state: 0, triggers: &[] },
+                SmState { move_index: 3, next_state: 4, triggers: &[] },
+                SmState { move_index: 4, next_state: 5, triggers: &[] },
+                SmState { move_index: 5, next_state: 6, triggers: &[] },
+                SmState { move_index: 6, next_state: 4, triggers: &[] },
+            ],
+        },
+        starting_effects: &[
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGCuriosityPower", amount: 1 },
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Unawakened", amount: 1 },
+        ],
+        // BGAwakenedOne.damage. Both deaths empty the card queue.
+        lethal_response: Some(LethalResponse {
+            condition: LethalCondition::Always,
+            once: true,
+            mode: LethalMode::HalfDead,
+            clears_powers: true,
+            counts_as_kill: true,
+            effects: &[Effect::ClearCardQueue, Effect::SetMonsterMove(3)],
+        }),
+        on_killed: &[Effect::ClearCardQueue],
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGDeca.java. Attacks first (`isAttacking = true`).
+        id: "BGDeca",
+        act: 3,
+        moves: &[
+            // Move 0 (case 0)
+            MonsterMove { name: "Beam", effects: &[Effect::Damage(3), Effect::Damage(3)] },
+            // Move 1 (case 2)
+            MonsterMove {
+                name: "Debuff",
+                effects: &[
+                    Effect::AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 1 },
+                    Effect::AddCardToPile { card_id: "BGSlimed", pile: Pile::Discard, count: 1 },
+                ],
+            },
+        ],
+        pattern: MovePattern::Sequence(&[0, 1]),
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGDonu.java. Buffs first.
+        id: "BGDonu",
+        act: 3,
+        moves: &[
+            // Move 0 (case 2)
+            MonsterMove {
+                name: "Circle of Power",
+                effects: &[Effect::ApplyPower { target: EffectTarget::AllEnemies, power_id: "Strength", amount: 1 }],
+            },
+            // Move 1 (case 0)
+            MonsterMove { name: "Beam", effects: &[Effect::Damage(3), Effect::Damage(3)] },
+        ],
+        pattern: MovePattern::Sequence(&[0, 1]),
+        ..MonsterInfo::DEFAULT
+    },
 ];
+
+/// The end of each of Nemesis's moves.
+const NEMESIS_INTANGIBLE: Effect = Effect::ApplyPowerOrStack {
+    target: EffectTarget::_Self,
+    power_id: "BGIntangiblePower",
+    amount: 2,
+    stack_amount: 0,
+};
 
 #[cfg(test)]
 static TEST_MONSTERS: &[MonsterInfo] = &[

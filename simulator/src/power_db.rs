@@ -57,6 +57,9 @@ pub enum Trigger {
     /// event value is the amount applied, not the stack's growth. Player powers only;
     /// `TargetEnemy` in its effects is the monster.
     PlayerAppliedPower { power_id: &'static str },
+    /// The player lost a Power card they had played: its power ended and the card was exhausted
+    /// (The Bomb going off). Player and monster powers.
+    PlayerLostPowerCard,
 }
 
 /// Condition on a triggered effect, checked when the trigger fires.
@@ -104,6 +107,15 @@ pub enum PowerModifier {
     /// The player's starter Strikes and Defends get this power's amount as extra base damage or
     /// Block (`BGApotheosisPower`).
     StarterCardBonus,
+    /// Adds this power's amount to the owner's NORMAL attack damage, like Strength
+    /// (`StrengthPower.atDamageGive` in `BGUncappedStrengthPower`).
+    AttackDamageDealtBonus,
+    /// Adds this power's amount to the NORMAL attack damage the owner takes, before Vulnerable
+    /// doubles it (`BGSlowPower.atDamageReceive`).
+    AttackDamageTakenBonus,
+    /// All damage to the owner becomes 0, before Block: attacks, fixed damage and HP loss
+    /// (`BGIntangiblePower`). The hits still count as hits.
+    TakesNoDamage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,7 +210,8 @@ macro_rules! countdown_above_one {
 }
 
 /// `BGTheBombPower.atEndOfTurnPreEndTurnCards`: count down; on the last turn also damage every
-/// enemy, and exhaust a copy of the card, which goes into the discard pile at once.
+/// enemy, and exhaust a copy of the card, which goes into the discard pile at once. That counts
+/// as losing a Power card (the Awakened One's Curiosity).
 macro_rules! bomb_power {
     ($id:literal, damage: $damage:literal, upgraded: $upgraded:literal) => {
         PowerInfo {
@@ -219,6 +232,7 @@ macro_rules! bomb_power {
                             upgraded: $upgraded,
                             pile: crate::effects::Pile::Discard,
                         },
+                        Effect::TriggerPlayerLostPowerCard,
                     ],
                     front_effects: &[Effect::PutCardAtBottom {
                         card_id: "BGThe Bomb",
@@ -693,12 +707,8 @@ static POWERS: &[PowerInfo] = &[
     },
     // BGTheBombPower: the mod numbers the IDs ("BGTheBomb0", "BGTheBomb1", ...), so bombs never
     // stack. The amount is the turns left. The damage and the card it returns depend only on
-    // whether the card was upgraded, so each has its own ID.
-    //
-    // Batch 8 (BGCuriosityPower, Awakened One): the turn it goes off also queues -1
-    // "BGUncappedStrengthPower" on each monster with BGCuriosityPower, after the exhaust, and
-    // lowers BGTheDieRelic.powersPlayedThisCombat by 1 (BGTheBombPower.java:58-69). Neither
-    // exists here yet.
+    // whether the card was upgraded, so each has its own ID. Going off also lowers
+    // BGTheDieRelic.powersPlayedThisCombat, which only matters from Ascension 10.
     bomb_power!("BGTheBomb", damage: 10, upgraded: false),
     bomb_power!("BGTheBomb+", damage: 12, upgraded: true),
     PowerInfo {
@@ -792,6 +802,78 @@ static POWERS: &[PowerInfo] = &[
         ..PowerInfo::DEFAULT
     },
     PowerInfo { id: "BGRegrowPower", ..PowerInfo::DEFAULT }, // shown only
+    // ── Act 3 elites and bosses ──
+    PowerInfo {
+        // Giant Head. The constructor ignores its argument: the amount is always 1.
+        id: "BGSlowPower",
+        modifiers: &[PowerModifier::AttackDamageTakenBonus],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        // BGIntangiblePower on Nemesis. Its ID in the mod is "BGIntangible", the same as the
+        // player's power (BGInvinciblePlayerPower), which works differently; this is its class's
+        // POWER_ID. The amount is the number of ends of round left: `atEndOfTurn` only clears
+        // `justApplied` the first time, and removes it the second time.
+        id: "BGIntangiblePower",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::EndOfRound,
+            effects: &[Effect::ApplyPower {
+                target: crate::effects::EffectTarget::_Self,
+                power_id: "BGIntangiblePower",
+                amount: -1,
+            }],
+            front_effects: &[],
+        }],
+        modifiers: &[PowerModifier::TakesNoDamage],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        // BGTimeWarpPower: the amount is the number of cards the player can still play.
+        // onAfterUseCard lowers it; stackPower replaces it; nothing removes it at 0.
+        id: "BGTimeWarpPower",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::PlayerAfterPlay,
+            effects: &[],
+            front_effects: &[Effect::ReducePowerInstance { power_id: "BGTimeWarpPower", amount: 0 }],
+        }],
+        modifiers: &[PowerModifier::PlayLimitFromAmount],
+        stacking: StackingRule::Replace,
+        keep_non_positive: true,
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo { id: "BGTimeEaterPhase2WarningPower", ..PowerInfo::DEFAULT }, // shown only
+    PowerInfo { id: "Unawakened", ..PowerInfo::DEFAULT }, // UnawakenedPower: shown only
+    PowerInfo {
+        id: "BGCuriosityPower",
+        triggers: &[
+            TriggeredEffect {
+                trigger: Trigger::PlayerOnPlay { card_type: crate::card_db::CardType::Power },
+                effects: &[Effect::ApplyPower {
+                    target: crate::effects::EffectTarget::_Self,
+                    power_id: "BGUncappedStrengthPower",
+                    amount: 0,
+                }],
+                front_effects: &[],
+            },
+            TriggeredEffect {
+                // Always 1, whatever Curiosity's amount.
+                trigger: Trigger::PlayerLostPowerCard,
+                effects: &[Effect::ApplyPower {
+                    target: crate::effects::EffectTarget::_Self,
+                    power_id: "BGUncappedStrengthPower",
+                    amount: -1,
+                }],
+                front_effects: &[],
+            },
+        ],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        // Adds up separately from Strength, and without its cap of 8.
+        id: "BGUncappedStrengthPower",
+        modifiers: &[PowerModifier::AttackDamageDealtBonus],
+        ..PowerInfo::DEFAULT
+    },
 ];
 
 #[cfg(test)]
@@ -1108,6 +1190,15 @@ pub fn starter_card_bonus(powers: &[crate::types::Power]) -> i16 {
         .iter()
         .filter(|p| lookup(&p.id).is_some_and(|i| i.modifiers.contains(&PowerModifier::StarterCardBonus)))
         .map(|p| p.amount as i16)
+        .sum()
+}
+
+/// Total amount of the powers with the given modifier.
+pub fn modifier_total(modifier: PowerModifier, powers: &[crate::types::Power]) -> i32 {
+    powers
+        .iter()
+        .filter(|p| lookup(&p.id).is_some_and(|info| info.modifiers.contains(&modifier)))
+        .map(|p| p.amount)
         .sum()
 }
 

@@ -838,6 +838,10 @@ impl GameState {
                 }
                 if !handled_by_response {
                     monsters[idx].state = MonsterState::Dead;
+                    let on_killed = monster_db::lookup(&monsters[idx].id).map_or(&[][..], |info| info.on_killed);
+                    for effect in on_killed.iter().rev() {
+                        self.effect_queue.push_front((effect.clone(), target));
+                    }
                     push_before_turn_barrier(&mut self.effect_queue, (Effect::MonsterDeath(monster_idx), target));
                     if cascade_same_id {
                         let id = monsters[idx].id.clone();
@@ -892,11 +896,17 @@ impl GameState {
             .filter(|m| m.state == MonsterState::HalfDead)
             .map(|m| pending_summon_hp(m, scale))
             .sum();
-        let second_life_total: u32 = monsters.iter().map(second_life_hp).sum();
+        // A second life is still to come until the monster has healed for it: before it first
+        // falls, and while it is down.
+        let second_life_total: u32 = monsters.iter().map(|m| second_life_hp(m, scale)).sum();
         let second_life_remaining: u32 = monsters
             .iter()
-            .filter(|m| !m.lethal_response_used && m.state != MonsterState::Dead)
-            .map(second_life_hp)
+            .filter(|m| match m.state {
+                MonsterState::Dead => false,
+                MonsterState::HalfDead => true,
+                MonsterState::Alive => !m.lethal_response_used || (m.cannot_lose && m.hp == 0),
+            })
+            .map(|m| second_life_hp(m, scale))
             .sum();
         let total: u32 = monsters.iter().map(|m| m.max_hp as u32).sum::<u32>()
             + pending_summons
@@ -2999,7 +3009,8 @@ impl GameState {
                 if let Some(Screen::Combat { player_powers, .. }) = find_combat_in(&mut self.screen) {
                     if let Some(i) = player_powers.iter().position(|p| p.id == *power_id && p.amount == *amount) {
                         player_powers[i].amount -= 1;
-                        if player_powers[i].amount <= 0 {
+                        let (_, keep_non_positive) = power_db::stacking_rule(power_id);
+                        if player_powers[i].amount <= 0 && !keep_non_positive {
                             player_powers.remove(i);
                         }
                     }
@@ -4338,6 +4349,32 @@ impl GameState {
                     }
                 }
             }
+            Effect::AttemptAutoplay { card } => {
+                let cost = card_db::lookup(&card.id).map_or(card.cost, |i| i.effective_cost(card.upgraded));
+                if let Some(Screen::Combat { hand, player_energy, .. }) = find_combat_in(&mut self.screen) {
+                    let in_hand = hand.iter().filter(|hc| hc.card == *card).count();
+                    if in_hand > 0 && cost > 0 && *player_energy >= cost as u8 {
+                        push_before_turn_barrier(
+                            &mut self.effect_queue,
+                            (Effect::SpendEnergy(cost as u8), ResolvedTarget::NoTarget),
+                        );
+                        // NewQueueCardAction.queueContains: not if it is queued already. Equal
+                        // cards are interchangeable, so count them.
+                        let queued = self.effect_queue.iter().filter(|(e, _)| is_queued_from_hand(e, card)).count();
+                        if in_hand > queued {
+                            let mode = crate::effects::QueuedCardMode::AutoPlay {
+                                exhaust: false,
+                                in_hand: true,
+                                then: Vec::new(),
+                            };
+                            self.effect_queue.push_front((
+                                Effect::EnqueueQueuedCard { card: card.clone(), mode },
+                                ResolvedTarget::NoTarget,
+                            ));
+                        }
+                    }
+                }
+            }
             Effect::DrawOneCard => {
                 let mut drawn_card_type = None;
                 if let Some(Screen::Combat { draw_pile, discard_pile, hand, player_powers, .. }) = find_combat_in(&mut self.screen) {
@@ -4352,6 +4389,10 @@ impl GameState {
                     }
                     if let Some(card) = draw_pile.pop() {
                         let card_type = card_type_of(&card);
+                        // AbstractPlayer.draw: triggerWhenDrawn comes before the powers.
+                        if card_db::lookup(&card.id).is_some_and(|i| i.autoplays_when_drawn) {
+                            push_autoplay_attempt(&mut self.effect_queue, card.clone());
+                        }
                         hand.push(HandCard { card, cost_override: None });
 
                         if let Some(ct) = card_type {
@@ -5467,7 +5508,8 @@ impl GameState {
                             },
                             ResolvedTarget::NoTarget,
                         ));
-                    } else {
+                    } else if card_type != card_db::CardType::Power {
+                        // A Power vanishes even unplayed (UseCardAction.update -> empower).
                         self.effect_queue.push_front((
                             Effect::DisposeCard {
                                 card: card.clone(),
@@ -5545,10 +5587,13 @@ impl GameState {
             Effect::MonsterHeal(amount) => {
                 if let ResolvedTarget::Monster(idx) = target {
                     let idx = idx as usize;
-                    if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
+                    let boss_hp_scale = self.boss_hp_scale;
+                    if let Some(Screen::Combat { monsters, encounter, .. }) = find_combat_in(&mut self.screen) {
+                        let scale = if encounter_db::is_boss(encounter) { boss_hp_scale } else { 1.0 };
+                        let amount = scale_hp(*amount, scale);
                         // HealAction works on a half-dead monster too.
                         if idx < monsters.len() && monsters[idx].state != MonsterState::Dead {
-                            monsters[idx].hp = monsters[idx].hp.saturating_add(*amount).min(monsters[idx].max_hp);
+                            monsters[idx].hp = monsters[idx].hp.saturating_add(amount).min(monsters[idx].max_hp);
                         }
                     }
                 }
@@ -5581,6 +5626,29 @@ impl GameState {
                             monsters[idx].hp = monsters[idx].hp.saturating_add(*hp).min(monsters[idx].max_hp);
                         }
                     }
+                }
+            }
+            Effect::IfMonsterAlive { monster_id, then, otherwise } => {
+                if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
+                    let alive = monsters.iter().any(|m| m.id == *monster_id && m.state == MonsterState::Alive);
+                    let effects = if alive { then } else { otherwise };
+                    for effect in effects.iter().rev() {
+                        self.effect_queue.push_front((effect.clone(), target));
+                    }
+                }
+            }
+            Effect::ClearCardQueue => {
+                self.effect_queue.retain(|(e, _)| !is_queued_card(e));
+            }
+            Effect::TriggerPlayerLostPowerCard => {
+                if let Some(Screen::Combat { player_powers, monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
+                    let triggered = power_db::collect_all_triggered_effects(
+                        power_db::Trigger::PlayerLostPowerCard,
+                        player_powers,
+                        monsters,
+                        turn_order,
+                    );
+                    queue_triggered(&mut self.effect_queue, triggered);
                 }
             }
             Effect::MonsterSuicide => {
@@ -7317,6 +7385,29 @@ fn is_queued_card(effect: &Effect) -> bool {
     matches!(effect, Effect::PlayQueuedCard { .. } | Effect::PlayEndOfTurnCard { .. })
 }
 
+/// Whether `effect` is `card` waiting in the card queue while it is still in hand.
+fn is_queued_from_hand(effect: &Effect, card: &Card) -> bool {
+    matches!(
+        effect,
+        Effect::PlayQueuedCard {
+            card: queued,
+            mode: crate::effects::QueuedCardMode::AutoPlay { in_hand: true, .. },
+            ..
+        } if queued == card
+    )
+}
+
+/// Queue `AttemptAutoplay` (`addToBot`). A card drawn by a power's `atEndOfTurn` comes after
+/// DiscardAtEndOfTurnAction, which `AbstractRoom.endTurn` has queued by then, so it finds the
+/// card gone.
+fn push_autoplay_attempt(queue: &mut std::collections::VecDeque<(Effect, ResolvedTarget)>, card: Card) {
+    let item = (Effect::AttemptAutoplay { card }, ResolvedTarget::NoTarget);
+    match queue.iter().position(|(e, _)| is_turn_barrier(e)) {
+        Some(pos) if matches!(queue[pos].0, Effect::DiscardHandAtEndOfTurn) => queue.insert(pos + 1, item),
+        _ => push_before_turn_barrier(queue, item),
+    }
+}
+
 /// A step of the turn that starts once no action or queued card is left.
 fn is_turn_barrier(effect: &Effect) -> bool {
     matches!(
@@ -7561,23 +7652,27 @@ fn pending_summon_hp(monster: &crate::types::Monster, scale: f32) -> u32 {
 }
 
 /// Extra HP a monster brings into the fight via a `once: true` healing lethal response
-/// (e.g. Champ's full heal for phase 2). Included in `fight_progress`'s total always and
-/// in remaining while unused, so progress does not drop when phase 2 begins.
-fn second_life_hp(monster: &crate::types::Monster) -> u32 {
-    let Some(resp) = monster_db::lookup(&monster.id).and_then(|info| info.lethal_response) else {
-        return 0;
+/// (e.g. Champ's full heal for phase 2), or the move the response sets (the Awakened One's
+/// Rebirth). Included in `fight_progress`'s total always and in remaining until the heal, so
+/// progress does not drop when phase 2 begins. `scale` as in `Effect::MonsterHeal`.
+fn second_life_hp(monster: &crate::types::Monster, scale: f32) -> u32 {
+    let Some(info) = monster_db::lookup(&monster.id) else { return 0 };
+    let Some(resp) = info.lethal_response.filter(|r| r.once) else { return 0 };
+    let heal = |e: &Effect| match e {
+        Effect::MonsterHealFull => monster.max_hp,
+        Effect::MonsterHeal(amount) => scale_hp(*amount, scale).min(monster.max_hp),
+        Effect::ReviveMonster(hp) => (*hp).min(monster.max_hp),
+        _ => 0,
     };
-    if !resp.once {
-        return 0;
-    }
-    resp.effects
-        .iter()
-        .map(|e| match e {
-            Effect::MonsterHealFull => monster.max_hp as u32,
-            Effect::MonsterHeal(amount) => (*amount).min(monster.max_hp) as u32,
-            _ => 0,
-        })
-        .sum()
+    let set_move = |e: &Effect| match e {
+        Effect::SetMonsterMove(state) => {
+            info.moves.get(monster_db::resolve_move_index(monster.pattern, *state) as usize)
+        }
+        _ => None,
+    };
+    let own = resp.effects.iter();
+    let from_move = resp.effects.iter().filter_map(set_move).flat_map(|m| m.effects);
+    own.chain(from_move).map(|e| heal(e) as u32).sum()
 }
 
 fn apply_damage_to_monster(monster: &mut crate::types::Monster, damage: u16) -> DamageResult {
@@ -7586,6 +7681,7 @@ fn apply_damage_to_monster(monster: &mut crate::types::Monster, damage: u16) -> 
     if monster.cannot_lose && monster.hp == 0 {
         return DamageResult::no_op();
     }
+    let damage = if power_db::has_modifier(power_db::PowerModifier::TakesNoDamage, &monster.powers) { 0 } else { damage };
     let hp_before = monster.hp;
     let had_block = monster.block > 0;
     let unblocked_damage = if damage <= monster.block {
@@ -7616,11 +7712,14 @@ fn get_power_amount(powers: &[crate::types::Power], power_id: &str) -> i32 {
 }
 
 /// Calculate damage after applying attacker and defender power modifiers.
-/// Order: atDamageGive (Strength) → atDamageReceive (Vulnerable ×2).
+/// Order: atDamageGive (Strength) → atDamageReceive (Slow +1, then Vulnerable ×2). The mod goes
+/// through the defender's powers in the order it got them, and Giant Head starts with Slow.
 fn calculate_damage(base: i16, attacker_powers: &[crate::types::Power], defender_powers: &[crate::types::Power]) -> u16 {
     let mut dmg = base as f32;
 
     dmg += get_power_amount(attacker_powers, "Strength") as f32;
+    dmg += power_db::modifier_total(power_db::PowerModifier::AttackDamageDealtBonus, attacker_powers) as f32;
+    dmg += power_db::modifier_total(power_db::PowerModifier::AttackDamageTakenBonus, defender_powers) as f32;
 
     let attacker_weak = get_power_amount(attacker_powers, "BGWeakened") > 0;
     let defender_vuln = get_power_amount(defender_powers, "BGVulnerable") > 0;
@@ -8042,6 +8141,9 @@ fn exhaust_card(
                 effect_queue.push_front((effect.clone(), ResolvedTarget::NoTarget));
             }
         }
+        if info.disappears_on_exhaust {
+            return;
+        }
     }
     exhaust_pile.push(card);
 }
@@ -8255,12 +8357,14 @@ mod batch0_tests {
             "BGCombust",
             "BGConfusion",
             "BGCorruption",
+            "BGCuriosityPower",
             "BGCurlUp",
             "BGDarkEmbrace",
             "BGDoubleAttack",
             "BGFlight",
             "BGFreeCardPower",
             "BGIntangible",
+            "BGIntangiblePower",
             "BGJuggernaut",
             "BGMayhemPower",
             "BGOneTurnRetain Cards",
@@ -8272,15 +8376,19 @@ mod batch0_tests {
             "BGSadisticPower",
             "BGSharpHide",
             "BGShiftingPower",
+            "BGSlowPower",
             "BGSpiker",
             "BGSpikerProcced",
             "BGSplit",
             "BGSporeCloud",
             "BGTheBomb",
             "BGTheBomb+",
+            "BGTimeEaterPhase2WarningPower",
+            "BGTimeWarpPower",
             "BGTrigger2DieAbilityPower",
             "BGTriggerAnyDieAbilityPower",
             "BGTriggerCharonsAshesPower",
+            "BGUncappedStrengthPower",
             "BGVulnerable",
             "BGWeakened",
             "Barricade",
@@ -8296,6 +8404,7 @@ mod batch0_tests {
             "NoDrawPower",
             "Ritual",
             "Strength",
+            "Unawakened",
         ];
         assert_eq!(power_db::all_power_ids(), expected);
     }
