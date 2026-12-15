@@ -393,6 +393,17 @@ fn main() {
             jobs.push(Job::RandomDeck { enc_id, seed });
         }
     }
+    let act2_encounters = encounter_db::encounter_pool(2, EncounterPool::Strong);
+    for &enc_id in &act2_encounters {
+        for seed in 0..games_per_kind {
+            jobs.push(Job::Encounter { enc_id, seed });
+        }
+    }
+    for &enc_id in &act2_encounters {
+        for seed in 0..games_per_kind {
+            jobs.push(Job::RandomDeck { enc_id, seed });
+        }
+    }
 
     // Parallel execution with deterministic output order (Rayon preserves input order on collect).
     let results: Vec<TraceResult> = jobs

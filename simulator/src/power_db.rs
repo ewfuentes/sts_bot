@@ -72,6 +72,9 @@ pub enum PowerModifier {
     CostOverrideFromAmount,
     /// While this power's amount <= 0, no card can be played (BGTimeWarpPower.canPlayCard).
     PlayLimitFromAmount,
+    /// Caps NORMAL attack damage received above 1 to 1 after Strength, Weak, and Vulnerable
+    /// and before Block (`BGFlightPower.atDamageFinalReceive`). Thorns and HP loss unaffected.
+    CapAttackDamageAtOne,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,6 +430,29 @@ static POWERS: &[PowerInfo] = &[
         modifiers: &[],
         stacking: StackingRule::AddCapped(MAX_STRENGTH),
         keep_non_positive: false,
+    },
+    // Act 2 hallway powers
+    PowerInfo {
+        id: "BGFlight",
+        triggers: &[],
+        modifiers: &[PowerModifier::CapAttackDamageAtOne],
+        stacking: StackingRule::KeepExisting,
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "BGConfusion",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::PlayerOnPlayAny,
+            effects: &[Effect::ApplyPower {
+                target: crate::effects::EffectTarget::_Self,
+                power_id: "BGConfusion",
+                amount: -1,
+            }],
+            front_effects: &[],
+        }],
+        modifiers: &[PowerModifier::CostOverrideFromAmount],
+        stacking: StackingRule::Replace,
+        keep_non_positive: true,
     },
 ];
 
