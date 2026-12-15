@@ -81,9 +81,10 @@ fn decode_order_3(s: &str) -> [u8; 3] {
 /// full decks.
 #[derive(Debug, Clone)]
 pub struct MoveOrderDecks {
-    /// One `Pool` per `(act, monster_id)` with a pool pattern. Sorted (`BTreeMap`) so
-    /// `determinize` iterates decks in a deterministic order.
-    decks: std::collections::BTreeMap<(u8, &'static str), crate::pool::Pool>,
+    /// One `Pool` per `(act, deck_order, monster_id)` with a pool pattern. Sorted (`BTreeMap`)
+    /// so `determinize` iterates decks in a deterministic order without later-added decks
+    /// perturbing earlier decks' RNG streams.
+    decks: std::collections::BTreeMap<(u8, u8, &'static str), crate::pool::Pool>,
     /// Per-act RNG used to shuffle and refill that act's decks; reseeded by `determinize`.
     rngs: std::collections::BTreeMap<u8, crate::rng::Rng>,
 }
@@ -104,7 +105,7 @@ impl MoveOrderDecks {
                 let rng = rngs
                     .entry(info.act)
                     .or_insert_with(|| crate::rng::Rng::from_seed(Self::act_rng_seed(seed, info.act)));
-                decks.insert((info.act, info.id), Self::build_full_pool_3(orders, rng));
+                decks.insert((info.act, info.deck_order, info.id), Self::build_full_pool_3(orders, rng));
             }
         }
         Self { decks, rngs }
@@ -120,7 +121,7 @@ impl MoveOrderDecks {
     /// Which cards remain is preserved (including duplicates); their order is hidden.
     pub fn determinize(&mut self, seed: u64) {
         self.rngs.clear();
-        for (&(act, _), pool) in &mut self.decks {
+        for (&(act, _, _), pool) in &mut self.decks {
             let rng = self
                 .rngs
                 .entry(act)
@@ -148,7 +149,7 @@ impl MoveOrderDecks {
                     .or_insert_with(|| crate::rng::Rng::from_seed(Self::act_rng_seed(0, info.act)));
                 let deck = self
                     .decks
-                    .entry((info.act, info.id))
+                    .entry((info.act, info.deck_order, info.id))
                     .or_insert_with(|| Self::build_full_pool_3(orders, rng));
                 let card = match deck.draw_without_replacement() {
                     Some(c) => c,
@@ -167,7 +168,7 @@ impl MoveOrderDecks {
     pub fn remaining_orders(&self, monster_id: &str) -> Option<Vec<[u8; 3]>> {
         self.decks
             .iter()
-            .find(|&(&(_, id), _)| id == monster_id)
+            .find(|&(&(_, _, id), _)| id == monster_id)
             .map(|(_, pool)| pool.contents().into_iter().map(decode_order_3).collect())
     }
 }
@@ -247,6 +248,9 @@ pub struct MonsterInfo {
     /// Act that owns this monster (and any move-order pool it draws from: 1 = BGExordium,
     /// 2 = BGTheCity, 3 = BGTheBeyond).
     pub act: u8,
+    /// Ordering tier within `act` for `MoveOrderDecks::determinize` so later-added decks
+    /// sort after earlier ones instead of shifting earlier decks' RNG streams.
+    pub deck_order: u8,
     pub moves: &'static [MonsterMove],
     pub pattern: MovePattern,
     /// Effects applied at the start of combat (pre-battle).
@@ -265,6 +269,7 @@ impl MonsterInfo {
     pub const DEFAULT: Self = Self {
         id: "",
         act: 1,
+        deck_order: 0,
         moves: &[],
         pattern: MovePattern::Fixed(0),
         starting_effects: &[],
@@ -488,9 +493,21 @@ static MONSTERS: &[MonsterInfo] = &[
                     Effect::AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 1 },
                 ],
             },
+            // Move 3 ('2', BGBlueSlaver.java:100-104, 167-168): used by Act 2 "W2d".
+            MonsterMove {
+                name: "Sweep",
+                effects: &[Effect::Damage(2)],
+            },
+            // Move 4 ('d', BGBlueSlaver.java:78-84, 161-162): used by Act 2 "W2d".
+            MonsterMove {
+                name: "Stab",
+                effects: &[
+                    Effect::Damage(2),
+                    Effect::AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 1 },
+                ],
+            },
         ],
-        // Behavior "W3D": Rake, Sweep (3), Stab (3 + Dazed). The mod's Act 2
-        // behavior "W2d" (Stab 2, Sweep 2) isn't simulated.
+        // Default "W3D" (Act 1); Act 2 Taskmaster overrides with "W2d" ([0, 3, 4]).
         pattern: MovePattern::DieRoll3([0, 1, 2]),
         starting_effects: &[],
         ..MonsterInfo::DEFAULT
@@ -1169,6 +1186,318 @@ static MONSTERS: &[MonsterInfo] = &[
         ],
         ..MonsterInfo::DEFAULT
     },
+    // ── Act 2: The City elites & bosses ──
+    MonsterInfo {
+        // BGBookOfStabbing.java:24-128.
+        // Skipped Ascension cases: A1-A11 has 35 HP and opens on move 1 (Big Stab);
+        // A12+ has 36 HP and Big Stab deals 4 damage.
+        id: "BGBookOfStabbing",
+        act: 2,
+        moves: &[
+            // Move 0 (case 1, BGBookOfStabbing.java:88-110): remove Painful Stabs, 1 dmg,
+            // regain Painful Stabs, 1 dmg, +1 Strength. Only hit 2 triggers Painful Stabs.
+            MonsterMove {
+                name: "Multi-Stab",
+                effects: &[
+                    Effect::RemovePower { target: EffectTarget::_Self, power_id: "BGPainful Stabs" },
+                    Effect::Damage(1),
+                    Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGPainful Stabs", amount: 1 },
+                    Effect::Damage(1),
+                    Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 },
+                ],
+            },
+            // Move 1 (case 2, BGBookOfStabbing.java:113-123): 3 dmg, +1 Strength.
+            MonsterMove {
+                name: "Single Stab",
+                effects: &[
+                    Effect::Damage(3),
+                    Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 },
+                ],
+            },
+        ],
+        pattern: MovePattern::Sequence(&[0, 1]),
+        starting_effects: &[
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGPainful Stabs", amount: 1 },
+        ],
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGGremlinLeader.java:32-166.
+        // Skipped Ascension cases: A1-A11 has 35 HP and Encourage deals 3 dmg;
+        // A12+ has 40 HP and Rally also queues BGBuffAllEnemiesAction.
+        id: "BGGremlinLeader",
+        act: 2,
+        moves: &[
+            // Move 0 (case 1, BGGremlinLeader.java:114-127): 2 dmg, then +1 Str and 1 Block
+            // to every living monster including itself.
+            MonsterMove {
+                name: "Encourage",
+                effects: &[
+                    Effect::Damage(2),
+                    Effect::ApplyPower { target: EffectTarget::AllEnemies, power_id: "Strength", amount: 1 },
+                    Effect::MonsterBlockAll(1),
+                ],
+            },
+            // Move 1 (case 2, BGGremlinLeader.java:131-137): 5 dmg.
+            MonsterMove {
+                name: "Stab",
+                effects: &[Effect::Damage(5)],
+            },
+            // Move 2 (case 3, BGGremlinLeader.java:139-146): Rally via BGSpawnTwoGremlinsForGremlinLeaderAction.
+            MonsterMove {
+                name: "Rally",
+                effects: &[Effect::RallyPoolSlots {
+                    pool: crate::encounter_db::GREMLIN_POOL,
+                    slots: &[-366, -170],
+                    initial: false,
+                }],
+            },
+        ],
+        pattern: MovePattern::Sequence(&[0, 1, 2]),
+        // usePreBattleAction (BGGremlinLeader.java:102-105): initial 2 gremlins at -366, -170.
+        starting_effects: &[Effect::RallyPoolSlots {
+            pool: crate::encounter_db::GREMLIN_POOL,
+            slots: &[-366, -170],
+            initial: true,
+        }],
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGTaskmaster.java:24-113 (ID = "BGSlaverBoss").
+        // Skipped Ascension cases: A1-A11 deals 1 dmg turn 1 then repeats 2 dmg + 1 Dazed + 1 Str
+        // (and 15 HP at A2+ via `ascensionLevel > 1`); A12+ has 16 HP and repeats 1 dmg + 1 Dazed + 1 Str.
+        id: "BGSlaverBoss",
+        act: 2,
+        moves: &[
+            // Move 0 (case 0, BGTaskmaster.java:74-81): 1 dmg, +1 Strength.
+            MonsterMove {
+                name: "Scouring Whip",
+                effects: &[
+                    Effect::Damage(1),
+                    Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 },
+                ],
+            },
+        ],
+        pattern: MovePattern::Fixed(0),
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGBronzeAutomaton.java:28-132.
+        // Skipped Ascension cases: A10+ has 60 HP, Hyper Beam deals 9 dmg, and Move 0 (Boost)
+        // also removes BGWeakened and BGVulnerable.
+        id: "BGBronzeAutomaton",
+        act: 2,
+        moves: &[
+            // Move 0 (case 1, BGBronzeAutomaton.java:95-102): +1 Strength.
+            MonsterMove {
+                name: "Boost",
+                effects: &[Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 }],
+            },
+            // Move 1 (case 2, BGBronzeAutomaton.java:103-110): 1 damage twice.
+            MonsterMove {
+                name: "Flail",
+                effects: &[Effect::Damage(1), Effect::Damage(1)],
+            },
+            // Move 2 (case 3, BGBronzeAutomaton.java:111-116): +1 Strength, remove own Weak & Vulnerable.
+            MonsterMove {
+                name: "Boost",
+                effects: &[
+                    Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 },
+                    Effect::RemovePower { target: EffectTarget::_Self, power_id: "BGWeakened" },
+                    Effect::RemovePower { target: EffectTarget::_Self, power_id: "BGVulnerable" },
+                ],
+            },
+            // Move 3 (case 4, BGBronzeAutomaton.java:118-123): 7 damage.
+            MonsterMove {
+                name: "HYPER BEAM",
+                effects: &[Effect::Damage(7)],
+            },
+        ],
+        pattern: MovePattern::Sequence(&[0, 1, 2, 3]),
+        // usePreBattleAction (BGBronzeAutomaton.java:89): spawns BGBronzeOrb at x = -300.
+        starting_effects: &[Effect::SpawnMonster {
+            id: "BGBronzeOrb",
+            hp: 19,
+            x: Some(-300),
+        }],
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGBronzeOrb.java:33-119; deck in BGTheCity.getSummonBronzeOrb (BGTheCity.java:119-130).
+        id: "BGBronzeOrb",
+        act: 2,
+        deck_order: 1,
+        moves: &[
+            // Move 0 ('3', case 1, BGBronzeOrb.java:65-71): 3 damage.
+            MonsterMove {
+                name: "Beam",
+                effects: &[Effect::Damage(3)],
+            },
+            // Move 1 ('D', case 2, BGBronzeOrb.java:72-79): 2 damage + 1 Dazed to draw pile.
+            MonsterMove {
+                name: "Daze Beam",
+                effects: &[
+                    Effect::Damage(2),
+                    Effect::AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 1 },
+                ],
+            },
+            // Move 2 ('B', case 3, BGBronzeOrb.java:80-84): Automaton gains 3 Block.
+            MonsterMove {
+                name: "Support Beam",
+                effects: &[Effect::MonsterBlockById {
+                    monster_id: "BGBronzeAutomaton",
+                    amount: 3,
+                }],
+            },
+        ],
+        pattern: MovePattern::DieRoll3Pool(BRONZE_ORB_ORDERS),
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGChamp.java:32-312.
+        // Skipped Ascension cases: A10+ has 45 HP, Move 2 deals 6 dmg, and Phase 2 Move 5 grants +2 Str.
+        id: "BGChamp",
+        act: 2,
+        moves: &[
+            // Move 0 (case 1, BGChamp.java:113-120): 4 damage.
+            MonsterMove {
+                name: "Heavy Slash",
+                effects: &[Effect::Damage(4)],
+            },
+            // Move 1 (case 2, BGChamp.java:122-129): 1 Weak, +1 Strength.
+            MonsterMove {
+                name: "Face Slap",
+                effects: &[
+                    Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGWeakened", amount: 1 },
+                    Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 },
+                ],
+            },
+            // Move 2 (case 3, BGChamp.java:130-139): 5 damage, 3 block (`this.blockAmt` on line 131 is 0).
+            MonsterMove {
+                name: "Defensive Stance",
+                effects: &[
+                    Effect::Damage(5),
+                    Effect::MonsterBlock(3),
+                ],
+            },
+            // Move 3 (case 4, BGChamp.java:140-149): Phase 2 opener — remove own Weak & Vulnerable.
+            MonsterMove {
+                name: "Anger",
+                effects: &[
+                    Effect::RemovePower { target: EffectTarget::_Self, power_id: "BGWeakened" },
+                    Effect::RemovePower { target: EffectTarget::_Self, power_id: "BGVulnerable" },
+                ],
+            },
+            // Move 4 (case 5, BGChamp.java:150-162): Execute — 4 damage twice.
+            MonsterMove {
+                name: "Execute",
+                effects: &[Effect::Damage(4), Effect::Damage(4)],
+            },
+            // Move 5 (case 6, BGChamp.java:163-166): Gloat — +1 Strength.
+            MonsterMove {
+                name: "Gloat",
+                effects: &[Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 }],
+            },
+        ],
+        pattern: MovePattern::StateMachine {
+            states: &[
+                // Phase 1 cycle: 0 -> 1 -> 2 -> 0
+                SmState { move_index: 0, next_state: 1, triggers: &[] },
+                SmState { move_index: 1, next_state: 2, triggers: &[] },
+                SmState { move_index: 2, next_state: 0, triggers: &[] },
+                // Phase 2: 3 (once) -> 4 <-> 5
+                SmState { move_index: 3, next_state: 4, triggers: &[] },
+                SmState { move_index: 4, next_state: 5, triggers: &[] },
+                SmState { move_index: 5, next_state: 4, triggers: &[] },
+            ],
+        },
+        // usePreBattleAction (BGChamp.java:94): BGChampPhase2WarningPower.
+        starting_effects: &[
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGChampPhase2WarningPower", amount: 1 },
+        ],
+        // BGChamp.die (BGChamp.java:298-310): StillUp once, remove warning, full heal, allow death, set move 3.
+        lethal_response: Some(LethalResponse {
+            condition: LethalCondition::Always,
+            once: true,
+            mode: LethalMode::StillUp,
+            clears_powers: false,
+            counts_as_kill: true,
+            effects: &[
+                Effect::RemovePower { target: EffectTarget::_Self, power_id: "BGChampPhase2WarningPower" },
+                Effect::MonsterHealFull,
+                Effect::ClearMonsterCannotLose,
+                Effect::SetMonsterMove(3),
+            ],
+        }),
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGTheCollector.java:42-180 (runtime ID in super() line 71 is "BGTheCollector").
+        // Skipped Ascension cases: A10+ has 60 HP, Move 2 deals 6 dmg, Move 3 adds 3 Burns.
+        id: "BGTheCollector",
+        act: 2,
+        moves: &[
+            // Move 0 (case 1, BGTheCollector.java:113-133): summon Torch Heads at -285, -470.
+            MonsterMove {
+                name: "Summon",
+                effects: &[Effect::SummonIntoFreeSlots {
+                    id: "BGTorchHead",
+                    hp: 9,
+                    slots: &[-285, -470],
+                    max: 2,
+                }],
+            },
+            // Move 1 (case 2, BGTheCollector.java:136-145): 3 damage, +1 Str to every living monster.
+            MonsterMove {
+                name: "Fireball Buff",
+                effects: &[
+                    Effect::Damage(3),
+                    Effect::ApplyPower { target: EffectTarget::AllEnemies, power_id: "Strength", amount: 1 },
+                ],
+            },
+            // Move 2 (case 3, BGTheCollector.java:146-154): 5 damage.
+            MonsterMove {
+                name: "Fireball",
+                effects: &[Effect::Damage(5)],
+            },
+            // Move 3 (case 4, BGTheCollector.java:156-166): once per fight — 2 Weak, 2 Dazed to draw, 2 Burn to discard.
+            MonsterMove {
+                name: "You Are Mine!",
+                effects: &[
+                    Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGWeakened", amount: 2 },
+                    Effect::AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 2 },
+                    Effect::AddCardToPile { card_id: "BGBurn", pile: Pile::Discard, count: 2 },
+                ],
+            },
+        ],
+        pattern: MovePattern::StateMachine {
+            states: &[
+                // First cycle includes Move 3 (Mega Debuff) once: 0 -> 1 -> 2 -> 3 -> 4
+                SmState { move_index: 0, next_state: 1, triggers: &[] },
+                SmState { move_index: 1, next_state: 2, triggers: &[] },
+                SmState { move_index: 2, next_state: 3, triggers: &[] },
+                SmState { move_index: 3, next_state: 4, triggers: &[] },
+                // Subsequent cycles skip Move 3: 4 (Summon) -> 5 (Buff) -> 6 (Fireball) -> 4
+                SmState { move_index: 0, next_state: 5, triggers: &[] },
+                SmState { move_index: 1, next_state: 6, triggers: &[] },
+                SmState { move_index: 2, next_state: 4, triggers: &[] },
+            ],
+        },
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // BGTorchHead.java:22-86: 9 HP, 1 damage every turn.
+        id: "BGTorchHead",
+        act: 2,
+        moves: &[
+            MonsterMove {
+                name: "Tackle",
+                effects: &[Effect::Damage(1)],
+            },
+        ],
+        pattern: MovePattern::Fixed(0),
+        ..MonsterInfo::DEFAULT
+    },
 ];
 
 #[cfg(test)]
@@ -1326,6 +1655,8 @@ pub const GREEN_LOUSE_ORDERS: &[[u8; 3]] = &[[0, 1, 2], [2, 0, 1]];
 pub const HEALER_ORDERS: &[[u8; 3]] = &[[1, 0, 2], [0, 2, 1]];
 /// Byrd (`BGTheCity.getSummonByrd`, BGTheCity.java:82-91): "S13", "S31", "31S" (1=Peck 0, 3=Swoop 1, S=Caw 2).
 pub const BYRD_ORDERS: &[[u8; 3]] = &[[2, 0, 1], [2, 1, 0], [1, 0, 2]];
+/// Bronze Orb (`BGTheCity.getSummonBronzeOrb`, BGTheCity.java:119-130): "3DB", "3BD", "DB3", "B3D" (3=Beam 0, D=Daze 1, B=Block 2).
+pub const BRONZE_ORB_ORDERS: &[[u8; 3]] = &[[0, 1, 2], [0, 2, 1], [1, 2, 0], [2, 0, 1]];
 
 pub fn lookup(id: &str) -> Option<&'static MonsterInfo> {
     if let Some(info) = MONSTERS.iter().find(|m| m.id == id) {

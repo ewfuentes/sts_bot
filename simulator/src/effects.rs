@@ -48,6 +48,8 @@ pub enum Effect {
     /// The first alive monster with `monster_id` gains `amount` block
     /// (`BGCenturion.takeTurn` Protect targeting `BGHealer`, `BGBronzeOrb` targeting `BGBronzeAutomaton`).
     MonsterBlockById { monster_id: &'static str, amount: u16 },
+    /// Every alive monster gains `amount` block in turn order (`BGGremlinLeader.takeTurn` case 1).
+    MonsterBlockAll(u16),
     /// Reset a monster's block to 0 (end of monster turn).
     DecayMonsterBlock,
     /// Damage from a monster to the player. Base damage is modified by the
@@ -73,6 +75,12 @@ pub enum Effect {
         target: EffectTarget,
         power_id: &'static str,
         amount: i16,
+    },
+    /// Remove a specific power from the target (`RemoveSpecificPowerAction`: Book of Stabbing,
+    /// Bronze Automaton, Champ).
+    RemovePower {
+        target: EffectTarget,
+        power_id: &'static str,
     },
     Draw(u8),
     GainEnergy(u8),
@@ -332,6 +340,18 @@ pub enum Effect {
     /// Walk `slots` in order and spawn `id` with `hp` at each `x` coordinate where no
     /// living monster (`MonsterState::Alive`) currently stands, up to `max` summons per use.
     SummonIntoFreeSlots { id: &'static str, hp: u16, slots: &'static [i16], max: u8 },
+    /// Spawn or rally monsters from a shared `(id, hp)` pool into fixed slot `x` coordinates
+    /// (`BGSpawnTwoGremlinsForGremlinLeaderAction`):
+    /// - `initial: true` (pre-battle): draw `slots.len()` distinct entries without replacement
+    ///   from `pool` and spawn them in reverse slot order (`addToTop`).
+    /// - `initial: false` (rally): check each slot `i` against `turn_order[i]` (matching the
+    ///   mod's index-into-monster-list bug, dead ones included), look up slot `i`'s type from
+    ///   any monster that has stood at `slots[i]`, and spawn all empty slots in reverse order.
+    RallyPoolSlots {
+        pool: &'static [(&'static str, u16)],
+        slots: &'static [i16],
+        initial: bool,
+    },
     /// Roll the die (1..=6), update monster moves, and immediately lock in if
     /// no die modifiers (Gambling Chip, The Abacus, Toolbox, Gambler's Brew) are available.
     RollDie,
@@ -430,6 +450,9 @@ pub enum Effect {
     SetMonsterPattern(crate::monster_db::MovePattern),
     /// Heal an alive monster by up to `amount`, capped at `max_hp`.
     MonsterHeal(u16),
+    /// Heal an alive monster to full `max_hp` (respects `boss_hp_scale`;
+    /// `BGChamp.die` -> `HealAction(this, this, this.maxHealth)`).
+    MonsterHealFull,
     /// Heal every alive monster by up to `amount`, capped at each monster's `max_hp`
     /// (`BGHealer.takeTurn` case 2).
     MonsterHealAll(u16),
