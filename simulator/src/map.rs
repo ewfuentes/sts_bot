@@ -38,6 +38,11 @@ impl ActMap {
     pub fn new(nodes: Vec<MapNode>) -> Self {
         Self { nodes: Arc::new(nodes) }
     }
+
+    /// Number of rows in this act's map grid (7 columns per row).
+    pub fn rows(&self) -> usize {
+        self.nodes.len() / crate::dungeon::COLS
+    }
 }
 
 impl serde::Serialize for ActMap {

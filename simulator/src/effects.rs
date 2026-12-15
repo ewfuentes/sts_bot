@@ -198,6 +198,13 @@ pub enum Effect {
     /// All monsters dead — queues end-of-combat relic effects, pops combat
     /// screen, and pushes reward screens.
     CombatOver,
+    /// Transition to the next act when leaving the boss rewards of an act before `final_act`:
+    /// increments act (and boss chest floor), shuffles `card_deck`, builds the next act's map,
+    /// replaces the `Map` screen at row 0, and queues the between-act heal.
+    AdvanceAct,
+    /// End the run in victory once the final act's map has no nodes left (or a combat-only
+    /// fight finishes).
+    WinRun,
     AddCardToPile {
         card_id: &'static str,
         pile: Pile,

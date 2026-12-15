@@ -38,10 +38,10 @@ struct App {
 
 impl App {
     fn new(
-        model_path: Option<&str>, seed: u64, boss_hp_scale: f32,
+        model_path: Option<&str>, seed: u64, final_act: u8, boss_hp_scale: f32,
         search_config: model_eval::SearchConfig,
     ) -> Self {
-        let mut state = make_initial_state(seed);
+        let mut state = make_initial_state(seed, final_act);
         state.boss_hp_scale = boss_hp_scale;
         let actions = state.available_actions();
         let view_screen = state.screen.len().saturating_sub(1);
@@ -51,7 +51,10 @@ impl App {
             model_eval::ModelEvaluator::load(path).expect("Failed to load model")
         });
 
-        let mut log = vec![format!("Run started. Seed {}. Boss HP scale {}.", seed, boss_hp_scale)];
+        let mut log = vec![format!(
+            "Run started. Seed {}. Final act {}. Boss HP scale {}.",
+            seed, final_act, boss_hp_scale
+        )];
         if let Some(e) = &evaluator {
             let search = if e.value_head != "outcome" || search_config.iterations == 0 {
                 "no search".to_string()
@@ -201,8 +204,9 @@ impl App {
     }
 }
 
-fn make_initial_state(seed: u64) -> GameState {
-    GameState::new_ironclad_game(seed)
+fn make_initial_state(seed: u64, final_act: u8) -> GameState {
+    GameState::new_ironclad_game_with_final_act(seed, final_act)
+        .expect("validated final_act")
 }
 
 fn parse_arg(args: &[String], flag: &str) -> Option<String> {
@@ -217,6 +221,16 @@ fn main() -> io::Result<()> {
     let seed: u64 = parse_arg(&args, "--seed")
         .and_then(|s| s.parse().ok())
         .unwrap_or(42);
+    let final_act: u8 = match parse_arg(&args, "--final-act") {
+        None => 1,
+        Some(s) => match s.parse() {
+            Ok(v) if (1..=3).contains(&v) => v,
+            _ => {
+                eprintln!("--final-act must be an integer in 1..=3, got {s:?}");
+                std::process::exit(2);
+            }
+        },
+    };
     // Multiplier on boss-fight monster HP, as in curriculum training (1.0 = real game).
     let boss_hp_scale: f32 = match parse_arg(&args, "--boss-hp-scale") {
         None => 1.0,
@@ -261,7 +275,7 @@ fn main() -> io::Result<()> {
 
     // Load the model (and print its progress) before switching to the
     // alternate screen, so nothing is written underneath the TUI.
-    let app = App::new(model_path.as_deref(), seed, boss_hp_scale, search_config);
+    let app = App::new(model_path.as_deref(), seed, final_act, boss_hp_scale, search_config);
     let mut terminal = ratatui::init();
     let result = run(&mut terminal, app);
     ratatui::restore();
@@ -450,8 +464,8 @@ fn build_status(state: &GameState, view_screen: usize) -> Vec<Line<'static>> {
                 Style::default().fg(Color::Red),
             ),
             Span::raw(format!(
-                "  Gold: {}  Floor: {}  Act: {}",
-                state.gold, state.floor, state.act
+                "  Gold: {}  Floor: {}  Act: {}/{}",
+                state.gold, state.floor, state.act, state.final_act
             )),
         ]),
         Line::from(format!(
@@ -479,7 +493,8 @@ fn build_status(state: &GameState, view_screen: usize) -> Vec<Line<'static>> {
         // Map visualization
         if let Some(map) = &state.map {
             let current = *current_node;
-            for row in (0..13).rev() {
+            let rows = map.rows();
+            for row in (0..rows).rev() {
                 let mut row_str = format!("{:>2} ", row);
                 for col in 0..7 {
                     let idx = row * 7 + col;

@@ -81,11 +81,25 @@ pub struct GameState {
     /// Out-of-combat RNG (used for `UpgradeRandomCards` / `BGNeowReward.upgradeTwoCards`).
     #[serde(skip)]
     pub misc_rng: crate::rng::Rng,
+    /// Last act of the run; beating this act's boss wins. Defaults to 1 so existing
+    /// training, checkpoints, and traces behave identically.
+    #[serde(default = "default_final_act")]
+    pub final_act: u8,
+    /// RNG stream used when transitioning to the next act (next map + reward deck shuffle).
+    /// Reseeded by `determinize` so search cannot see future acts ahead of time.
+    #[serde(skip)]
+    pub act_rng: crate::rng::Rng,
 }
 
 fn default_boss_hp_scale() -> f32 {
     1.0
 }
+
+fn default_final_act() -> u8 {
+    1
+}
+
+const ACT_RNG_SALT: u64 = 0x4143_5452_4E47_0001;
 
 /// `hp` scaled by `scale`, rounded, and at least 1.
 pub fn scale_hp(hp: u16, scale: f32) -> u16 {
@@ -363,12 +377,19 @@ impl GameState {
         Ok(state)
     }
 
-    /// Create a new Act 1 Ironclad game from a seed.
+    /// Create a new Act 1 Ironclad game from a seed (`final_act = 1`).
     pub fn new_ironclad_game(seed: u64) -> Self {
-        use crate::dungeon::generate_act1_map;
+        Self::new_ironclad_game_with_final_act(seed, 1).expect("final_act 1 is valid")
+    }
+
+    /// Create a new Ironclad game from a seed ending after `final_act` (1, 2, or 3).
+    pub fn new_ironclad_game_with_final_act(seed: u64, final_act: u8) -> Result<Self, String> {
+        if !(1..=3).contains(&final_act) {
+            return Err(format!("final_act must be in 1..=3, got {final_act}"));
+        }
 
         let mut rng = crate::rng::Rng::from_seed(seed);
-        let (map, start_node) = generate_act1_map(&mut rng);
+        let (map, start_node) = crate::dungeon::generate_act_map(1, &mut rng);
 
         fn card(id: &str, cost: i8, card_type: &str) -> Card {
             Card { id: id.to_string(), name: id.to_string(), cost, card_type: card_type.to_string(), upgraded: false }
@@ -422,6 +443,8 @@ impl GameState {
             death_fight_progress: 0.0,
             boss_hp_scale: 1.0,
             misc_rng: crate::rng::Rng::from_seed(seed.wrapping_add(0x5EED_CAFE)),
+            final_act,
+            act_rng: crate::rng::Rng::from_seed(seed.wrapping_add(ACT_RNG_SALT)),
         };
 
         state.reward_pools = Some(RewardPools::new(
@@ -435,7 +458,7 @@ impl GameState {
         state.screen.push(neow_screen);
         state.effect_queue.push_back((Effect::ChooseCardReward, ResolvedTarget::NoTarget));
         state.drain_effect_queue();
-        state
+        Ok(state)
     }
 
     /// Apply pre-battle starting effects for all monsters in combat.
@@ -743,9 +766,10 @@ impl GameState {
 
     /// This state as if the fight in progress had just ended with `hp` HP and
     /// nothing else changed: the fight and every screen above it are removed,
-    /// and rewards are ignored. If nothing is left to play (the act's last
-    /// fight, or a combat-only game), the result is `GameOver { victory: true }`,
-    /// as when a won fight pops back to an empty map. None outside a fight.
+    /// and rewards are ignored. If the act is over (empty map `available_nodes`),
+    /// uses the shared act-end decision: final act (or combat-only) ->
+    /// `GameOver { victory: true }`; earlier act -> `Effect::AdvanceAct` (start of
+    /// next act, healed). None outside a fight.
     pub fn post_combat_state(&self, hp: u16) -> Option<GameState> {
         self.active_combat()?;
         let idx = self.screen.iter().rposition(|s| matches!(s, Screen::Combat { .. }))?;
@@ -753,13 +777,16 @@ impl GameState {
         out.screen.truncate(idx);
         out.effect_queue.clear();
         out.hp = hp.min(out.max_hp);
-        let act_over = match out.screen.last() {
-            None | Some(Screen::Complete) => true,
-            Some(Screen::Map { available_nodes, .. }) => available_nodes.is_empty(),
-            _ => false,
-        };
-        if act_over {
-            out.set_screen(Screen::GameOver { victory: true });
+        match out.screen.last() {
+            None | Some(Screen::Complete) => {
+                out.effect_queue.push_back((Effect::WinRun, ResolvedTarget::NoTarget));
+            }
+            _ => {
+                out.queue_act_end_if_over();
+            }
+        }
+        if !out.effect_queue.is_empty() {
+            out.drain_effect_queue();
         }
         Some(out)
     }
@@ -771,7 +798,17 @@ impl GameState {
     pub fn post_combat_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.max_hp, self.gold, self.floor, self.act, self.boss_hp_scale.to_bits()).hash(&mut h);
+        (
+            self.max_hp,
+            self.gold,
+            self.floor,
+            self.act,
+            self.final_act,
+            self.ascension,
+            self.map.is_some(),
+            self.boss_hp_scale.to_bits(),
+        )
+            .hash(&mut h);
         (&self.deck, &self.relics, &self.potions).hash(&mut h);
         h.finish()
     }
@@ -824,18 +861,37 @@ impl GameState {
         }
     }
 
+    /// Decide what happens when the current act's map has no nodes left:
+    /// final act -> win the run; earlier act -> advance to the next act.
+    fn act_end_effect(&self) -> Effect {
+        if self.act >= self.final_act {
+            Effect::WinRun
+        } else {
+            Effect::AdvanceAct
+        }
+    }
+
+    /// If the current top screen is a `Map` with no available nodes left, queue the
+    /// act-end effect (`WinRun` or `AdvanceAct`) once without mutating state directly.
+    fn queue_act_end_if_over(&mut self) {
+        if let Screen::Map { available_nodes, .. } = self.current_screen() {
+            if available_nodes.is_empty()
+                && !self.effect_queue.iter().any(|(e, _)| matches!(e, Effect::AdvanceAct | Effect::WinRun))
+            {
+                let effect = self.act_end_effect();
+                self.effect_queue.push_back((effect, ResolvedTarget::NoTarget));
+            }
+        }
+    }
+
     pub fn pop_screen(&mut self) {
         if self.screen.len() > 1 {
             self.screen.pop();
         } else {
             self.set_screen(Screen::Complete);
         }
-        // If we've returned to a Map with no available nodes, the act is over
-        if let Screen::Map { available_nodes, .. } = self.current_screen() {
-            if available_nodes.is_empty() {
-                self.set_screen(Screen::GameOver { victory: true });
-            }
-        }
+        // If we've returned to a Map with no available nodes, queue act end (win or advance).
+        self.queue_act_end_if_over();
     }
 
     /// Determinize all unordered pools by shuffling with the given seed.
@@ -848,6 +904,7 @@ impl GameState {
             });
         }
         self.misc_rng = crate::rng::Rng::from_seed(seed.wrapping_add(0x5EED_CAFE));
+        self.act_rng = crate::rng::Rng::from_seed(seed.wrapping_add(ACT_RNG_SALT));
     }
 
     pub fn has_relic(&self, id: &str) -> bool {
@@ -994,10 +1051,20 @@ impl GameState {
         false
     }
 
+    /// True once the player has entered the current act's map (row 0 has been visited,
+    /// so `stored` points to row >= 1). Before the first step of any act (`firstRoomChosen == false`
+    /// / `currMapNode.y == -1`), `BGWingBoots.wingedIsConnectedToPatch` does not apply.
+    fn has_entered_current_map(&self, stored: &[crate::screen::MapChoice]) -> bool {
+        let (Some(map), Some(first)) = (&self.map, stored.first()) else {
+            return false;
+        };
+        map.nodes.get(first.node_index).is_some_and(|n| n.y > 0)
+    }
+
     /// Compute the reachable map nodes from the Map screen, expanding to every node on the
     /// next row when BGWingedGreaves has charges > 0 (BGWingBoots.wingedIsConnectedToPatch).
     fn effective_map_choices(&self, stored: &[crate::screen::MapChoice]) -> Vec<crate::screen::MapChoice> {
-        if self.floor == 0 || stored.is_empty() || !self.has_active_relic("BGWingedGreaves") {
+        if !self.has_entered_current_map(stored) || !self.has_active_relic("BGWingedGreaves") {
             return stored.to_vec();
         }
         let Some(map) = &self.map else {
@@ -1353,6 +1420,9 @@ impl GameState {
                         }
                         if taken {
                             self.remove_reward(idx);
+                            if !self.effect_queue.is_empty() {
+                                self.drain_effect_queue();
+                            }
                         }
                     }
                 }
@@ -1380,11 +1450,16 @@ impl GameState {
                 match self.current_screen() {
                     Screen::BossRelic { .. } => {
                         // Clear cards from boss relic screen, check if done
+                        let mut popped = false;
                         if let Screen::BossRelic { relics, cards } = self.current_screen_mut() {
                             cards.clear();
                             if relics.is_empty() {
                                 self.pop_screen();
+                                popped = true;
                             }
+                        }
+                        if popped && !self.effect_queue.is_empty() {
+                            self.drain_effect_queue();
                         }
                     }
                     Screen::CardReward { .. } => {
@@ -1401,10 +1476,12 @@ impl GameState {
                             });
                             if let Some(idx) = idx {
                                 self.remove_reward(idx);
-                                if !self.effect_queue.is_empty() {
-                                    self.drain_effect_queue();
-                                }
                             }
+                        }
+                        if !matches!(self.current_screen(), Screen::CombatRewards { .. })
+                            && !self.effect_queue.is_empty()
+                        {
+                            self.drain_effect_queue();
                         }
                     }
                     _ => {}
@@ -1414,15 +1491,25 @@ impl GameState {
                 match self.current_screen() {
                     Screen::BossRelic { .. } => {
                         // Clear cards, check if done
+                        let mut popped = false;
                         if let Screen::BossRelic { relics, cards } = self.current_screen_mut() {
                             cards.clear();
                             if relics.is_empty() {
                                 self.pop_screen();
+                                popped = true;
                             }
+                        }
+                        if popped && !self.effect_queue.is_empty() {
+                            self.drain_effect_queue();
                         }
                     }
                     _ => {
                         self.pop_screen();
+                        if !matches!(self.current_screen(), Screen::CombatRewards { .. })
+                            && !self.effect_queue.is_empty()
+                        {
+                            self.drain_effect_queue();
+                        }
                     }
                 }
             }
@@ -1514,6 +1601,9 @@ impl GameState {
             }
             Action::LeaveShop => {
                 self.pop_screen();
+                if !self.effect_queue.is_empty() {
+                    self.drain_effect_queue();
+                }
             }
             Action::PickBossRelic { choice_index, .. } => {
                 if let Screen::BossRelic { relics, .. } = self.current_screen() {
@@ -1539,6 +1629,9 @@ impl GameState {
             Action::SkipBossRelic => {
                 // AbstractBGRelic.drawFromBossRelicDeck already cycled offered relics to the back.
                 self.pop_screen();
+                if !self.effect_queue.is_empty() {
+                    self.drain_effect_queue();
+                }
             }
             Action::OpenChest { .. } => {
                 // Draw a relic from the relic pool, pop Treasure, then run GainRelic
@@ -1546,10 +1639,11 @@ impl GameState {
                 self.pop_screen();
                 if let Some(id) = drawn {
                     self.gain_relic(id);
+                } else if !self.effect_queue.is_empty() {
+                    self.drain_effect_queue();
                 }
             }
             Action::TravelTo { kind, choice_index, .. } => {
-                let prev_floor = self.floor;
                 let kind = *kind;
                 let choice_idx = *choice_index as usize;
 
@@ -1560,7 +1654,7 @@ impl GameState {
                         let effective = self.effective_map_choices(available_nodes);
                         if choice_idx < effective.len() {
                             let ni = effective[choice_idx].node_index;
-                            let is_normal_edge = prev_floor == 0
+                            let is_normal_edge = !self.has_entered_current_map(available_nodes)
                                 || available_nodes.iter().any(|c| c.node_index == ni);
                             let winged = !is_normal_edge && self.has_active_relic("BGWingedGreaves");
                             if let Some(node) = self.map.as_ref().and_then(|m| m.nodes.get(ni)) {
@@ -2085,6 +2179,9 @@ impl GameState {
             Action::Skip => {
                 if matches!(self.current_screen(), Screen::Combat { .. }) {
                     self.finish_combat();
+                    if !self.effect_queue.is_empty() {
+                        self.drain_effect_queue();
+                    }
                 } else if matches!(self.current_screen(), Screen::HandSelect { .. }) {
                     self.resolve_hand_select();
                     self.drain_effect_queue();
@@ -2191,8 +2288,9 @@ impl GameState {
                         // Stay on game over
                     }
                     Screen::CombatRewards { curse_on_close: true, .. } => {
-                        self.pop_screen();
+                        // Queue GainRandomCurse before pop_screen so it resolves before any AdvanceAct.
                         self.effect_queue.push_back((Effect::GainRandomCurse, ResolvedTarget::NoTarget));
+                        self.pop_screen();
                         self.drain_effect_queue();
                     }
                     Screen::ScrySelect { .. } => {
@@ -2208,6 +2306,9 @@ impl GameState {
                     }
                     _ => {
                         self.pop_screen();
+                        if !self.effect_queue.is_empty() {
+                            self.drain_effect_queue();
+                        }
                     }
                 }
             }
@@ -2249,10 +2350,13 @@ impl GameState {
             let curse_on_close = *curse_on_close;
             new_rewards.remove(idx);
             if new_rewards.is_empty() {
-                self.pop_screen();
+                // Queue curse_on_close BEFORE pop_screen so GainRandomCurse resolves before
+                // any AdvanceAct queued by pop_screen (and still after any GainRelic pushed
+                // to front by TakeReward, so BGOmamori blocks it).
                 if curse_on_close {
                     self.effect_queue.push_back((Effect::GainRandomCurse, ResolvedTarget::NoTarget));
                 }
+                self.pop_screen();
             } else {
                 self.set_screen(Screen::CombatRewards { rewards: new_rewards, from_elite, curse_on_close });
             }
@@ -4910,6 +5014,45 @@ impl GameState {
                 // so the finalization check won't re-trigger CombatOver.
                 self.finish_combat();
             }
+            Effect::AdvanceAct => {
+                // Only advance once all post-boss screens (rewards, boss relic modals, etc.)
+                // have closed and revealed the exhausted Map screen.
+                if matches!(
+                    self.current_screen(),
+                    Screen::Map { available_nodes, .. } if available_nodes.is_empty()
+                ) {
+                    // 1. Advance act (and boss chest floor, matching base game ProceedButton ->
+                    //    nextRoomTransition entering TreasureRoomBoss before dungeonTransitionSetup).
+                    self.act += 1;
+                    self.floor += 1;
+
+                    // 2. Shuffle the card reward deck (`BGTheCity.java:154`, `BGTheBeyond.java:101`).
+                    //    Rare, relic, boss relic, potion, curse and colorless decks carry over as-is.
+                    if let Some(pools) = &mut self.reward_pools {
+                        let rng = &mut self.act_rng;
+                        pools.card_deck.shuffle(&mut |items| rng.shuffle(items));
+                    }
+
+                    // 3. Generate the next act's map from the determinized act RNG and replace Map.
+                    let (map, start_node) = crate::dungeon::generate_act_map(self.act, &mut self.act_rng);
+                    self.set_screen(Screen::new_map(&map, start_node));
+                    self.map = Some(map);
+
+                    // 4. Heal (`patches/Ascension259Patch.java`, `MaxHPPatch`: lines 45-51):
+                    //    to full below A6, else 4, routed through `Effect::Heal`.
+                    let heal_amount = if self.ascension >= 6 { 4 } else { self.max_hp };
+                    self.effect_queue.push_front((Effect::Heal(heal_amount), ResolvedTarget::NoTarget));
+                }
+            }
+            Effect::WinRun => {
+                if matches!(
+                    self.current_screen(),
+                    Screen::Map { available_nodes, .. } if available_nodes.is_empty()
+                ) || matches!(self.current_screen(), Screen::Complete)
+                {
+                    self.set_screen(Screen::GameOver { victory: true });
+                }
+            }
             Effect::Custom(_id) => {
                 // Not yet implemented
             }
@@ -5295,17 +5438,30 @@ impl GameState {
             let encounter = encounter.clone();
             let mut rewards = self.generate_combat_rewards(&encounter);
             rewards.extend(carried_potions);
-            self.pop_screen();
+            if self.screen.len() > 1 {
+                self.screen.pop();
+            } else {
+                self.set_screen(Screen::Complete);
+            }
             // If there's no map underneath (combat-only), victory
             if matches!(self.current_screen(), Screen::Complete) {
-                self.set_screen(Screen::GameOver { victory: true });
+                self.effect_queue.push_back((Effect::WinRun, ResolvedTarget::NoTarget));
                 return;
             }
             if encounter_db::is_boss(&encounter) {
-                let boss_relic_screen = self.generate_boss_relic_screen();
-                self.push_screen(boss_relic_screen);
-                if !rewards.is_empty() {
+                if self.act < 3 {
+                    let boss_relic_screen = self.generate_boss_relic_screen();
+                    self.push_screen(boss_relic_screen);
+                    if !rewards.is_empty() {
+                        self.push_screen(Screen::CombatRewards { rewards, from_elite: false, curse_on_close: false });
+                    }
+                } else if !rewards.is_empty() {
+                    // Act 3 boss has no TreasureRoomBoss (no boss relic or rare card),
+                    // but still opens CombatRewards when White Beast Statue (or carried
+                    // Courier potions) produced a potion reward.
                     self.push_screen(Screen::CombatRewards { rewards, from_elite: false, curse_on_close: false });
+                } else {
+                    self.queue_act_end_if_over();
                 }
             } else {
                 let from_elite = encounter_db::is_elite(&encounter);
@@ -5319,6 +5475,22 @@ impl GameState {
         let mut rewards = Vec::new();
         let is_elite = encounter_db::is_elite(encounter);
         let is_boss = encounter_db::is_boss(encounter);
+
+        if is_boss && self.act >= 3 {
+            // Act 3 boss (`BGDeca.java:102-104`, `BGTimeEater.java:93-95`,
+            // `BGAwakenedOne.java:138-140`, `MonsterGroupRewardsList.java:99-101`,
+            // `AbstractBGDungeon.java:327-330`): no gold, cards, or boss relic.
+            // `BGWhite Beast Statue` keeps `rewardAllowed = true` and adds 1 potion
+            // (`AbstractBGDungeon.java:640-645`).
+            if self.act == 3 && self.has_relic("BGWhite Beast Statue") {
+                if let Some(pools) = &mut self.reward_pools {
+                    if let Some(id) = pools.potion_deck.draw() {
+                        rewards.push(Reward::potion(Potion { id: id.clone(), name: id }));
+                    }
+                }
+            }
+            return rewards;
+        }
 
         match encounter {
             "UNKNOWN_MONSTER" => {
