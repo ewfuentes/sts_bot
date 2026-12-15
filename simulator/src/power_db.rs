@@ -834,11 +834,12 @@ pub struct TriggeredEffects {
 }
 
 /// Collect all effects that should fire for the given trigger,
-/// scanning both player powers and all living monsters' powers.
+/// scanning both player powers and all living monsters' powers in turn order.
 pub fn collect_all_triggered_effects(
     trigger: Trigger,
     player_powers: &[crate::types::Power],
     monsters: &[crate::types::Monster],
+    turn_order: &[usize],
 ) -> TriggeredEffects {
     use crate::effects::ResolvedTarget;
     let mut result = TriggeredEffects { back: Vec::new(), front: Vec::new() };
@@ -846,8 +847,9 @@ pub fn collect_all_triggered_effects(
     // Player powers
     collect_from_powers(trigger, player_powers, ResolvedTarget::Player, 0, &mut result);
 
-    // Monster powers
-    for (i, monster) in monsters.iter().enumerate() {
+    // Monster powers in turn order
+    for i in crate::screen::monster_turn_order(monsters, turn_order) {
+        let monster = &monsters[i];
         if monster.state == crate::types::MonsterState::Alive {
             collect_from_powers(trigger, &monster.powers, ResolvedTarget::Monster(i as u8), 0, &mut result);
         }

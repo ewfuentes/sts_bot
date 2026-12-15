@@ -40,11 +40,75 @@ impl fmt::Write for Fnv1a64 {
     }
 }
 
+fn strip_some_x(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find(", x: Some(") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + ", x: Some(".len()..];
+        let mut chars = after.as_bytes();
+        let mut consumed = 0;
+        if chars.first() == Some(&b'-') {
+            consumed += 1;
+            chars = &chars[1..];
+        }
+        let digits = chars.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 && after.as_bytes().get(consumed + digits) == Some(&b')') {
+            rest = &after[consumed + digits + 1..];
+        } else {
+            out.push_str(", x: Some(");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn normalize_vuln_indices(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find("vuln_indices: [") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + "vuln_indices: [".len()..];
+        let Some(end) = after.find(']') else {
+            out.push_str("vuln_indices: [");
+            rest = after;
+            break;
+        };
+        let body = &after[..end];
+        let mut mask: u8 = 0;
+        let mut ok = true;
+        if !body.is_empty() {
+            for part in body.split(", ") {
+                match part.parse::<usize>() {
+                    Ok(idx) if idx < 8 => mask |= 1 << idx,
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok {
+            let _ = write!(out, "vuln_mask: {}", mask);
+        } else {
+            out.push_str("vuln_indices: [");
+            out.push_str(body);
+            out.push(']');
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn normalize_trace_text(raw: &str) -> String {
     let s = raw
         .replace("DeadPendingSummon", "HalfDead")
         .replace(", lethal_response_used: false", "")
         .replace(", cannot_lose: false", "")
+        .replace(", turn_order: []", "")
+        .replace(", x: None", "")
         .replace(", fixed_cost: None", "")
         .replace("TriggerPlayerOnPlayAny, ", "")
         .replace(", TriggerPlayerOnPlayAny", "")
@@ -52,6 +116,8 @@ fn normalize_trace_text(raw: &str) -> String {
         .replace("TriggerPlayerAfterPlay, ", "")
         .replace(", TriggerPlayerAfterPlay", "")
         .replace("TriggerPlayerAfterPlay", "");
+    let s = strip_some_x(&s);
+    let s = normalize_vuln_indices(&s);
 
     // Strip `move_index: <n>, ` right after `state: HalfDead, ` or `state: Dead, `
     // (Slime Boss's lethal response changes its move_index to the Split move when it
@@ -212,6 +278,7 @@ fn make_encounter_state(
                 }))
                 .expect("valid monster json");
                 m.pattern = em.pattern.unwrap_or_default();
+                m.x = em.x;
                 monsters.push(m);
             }
         }

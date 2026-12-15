@@ -52,6 +52,7 @@ pub fn make_combat_state(seed: u64, encounter_id: &str) -> StsGameState {
                     pattern: em.pattern.unwrap_or_default(),
                     lethal_response_used: false,
                     cannot_lose: false,
+                    x: em.x,
                 });
             }
         }

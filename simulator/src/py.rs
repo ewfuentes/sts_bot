@@ -1196,7 +1196,8 @@ struct TokenData {
     /// Monster ID indices: (batch, max_monsters). Padded with 0.
     #[pyo3(get)]
     monster_id_indices: Vec<Vec<u32>>,
-    /// Monster position indices (0-3): (batch, max_monsters). Padded with 0.
+    /// Monster position indices (0..MAX_ENCODED_MONSTERS, rank in encoded turn order):
+    /// (batch, max_monsters). Padded with 0.
     #[pyo3(get)]
     monster_position_indices: Vec<Vec<u32>>,
     /// Monster scalars: (batch, max_monsters, 5) — [hp, max_hp, block, damage, hits]. Padded with 0.
@@ -1332,17 +1333,13 @@ fn extract_action_features(
         .map_or((ActionObject::NoObject, 0), |&i| (ActionObject::Relic, i));
     let label = |l: &str| (ActionObject::Label, label_bucket(l));
 
-    // Monster index -> 1 + position among encoded monsters (the network's monster tokens).
-    let mut target_ptr_of = [0u32; 4];
-    if let Some(Screen::Combat { monsters, .. }) = s.active_combat() {
-        let mut j = 0;
-        for (m_idx, m) in monsters.iter().enumerate().take(4) {
-            if is_encoded_monster(m) {
-                j += 1;
-                target_ptr_of[m_idx] = j;
-            }
+    // Monster storage index -> 1 + rank among encoded monsters in turn order (0 if dead or past MAX_ENCODED_MONSTERS).
+    let target_ptr_of = match s.active_combat() {
+        Some(Screen::Combat { monsters, turn_order, .. }) => {
+            crate::screen::monster_target_ptrs(monsters, turn_order)
         }
-    }
+        _ => Vec::new(),
+    };
     let target_ptr = |idx: u8| target_ptr_of.get(idx as usize).copied().unwrap_or(0);
     // Potion slot -> 1 + position among held potions (the network's potion tokens).
     let potion_ptr = |slot: u8| {
@@ -1403,12 +1400,6 @@ fn extract_action_features(
     }).collect()
 }
 
-/// Monsters the network sees: living ones, plus half-dead ones (Slime Boss
-/// waiting to split, Awakened One rebirth, Darklings), which are still part of the fight.
-fn is_encoded_monster(m: &crate::types::Monster) -> bool {
-    matches!(m.state, crate::types::MonsterState::Alive | crate::types::MonsterState::HalfDead)
-}
-
 /// Extract token data from a batch of GameStates.
 /// card_ids, monster_ids, power_ids, potion_ids, and relic_ids define the index
 /// mappings (must match the embedding tables).
@@ -1441,7 +1432,6 @@ fn extract_token_data(
         .map(|(i, s)| (s.as_str(), i as u32)).collect();
 
     let batch = states.len();
-    let max_monsters = 4usize;
 
     let mut player_scalars = Vec::with_capacity(batch);
     let mut in_combat = Vec::with_capacity(batch);
@@ -1512,7 +1502,7 @@ fn extract_token_data(
         if let Some(Screen::Combat {
             player_block, player_energy, die_roll, turn,
             hand, draw_pile, discard_pile, exhaust_pile,
-            monsters, player_powers, ..
+            monsters, turn_order, player_powers, ..
         }) = s.active_combat() {
             in_combat.push(true);
             combat_scalars.push(vec![
@@ -1541,19 +1531,19 @@ fn extract_token_data(
             pile_cards.push(pc);
             pile_types.push(pt);
 
-            // Monsters
-            let mut m_ids = Vec::new();
-            let mut m_pos = Vec::new();
-            let mut m_scalars = Vec::new();
-            let mut m_intents = Vec::new();
-            for (m_idx, m) in monsters.iter().enumerate().take(max_monsters) {
-                if !is_encoded_monster(m) {
-                    continue;
-                }
+            // Monsters: living and half-dead monsters in turn order, capped at MAX_ENCODED_MONSTERS,
+            // with position being the rank in that encoded order.
+            let encoded = crate::screen::encoded_monster_order(monsters, turn_order);
+            let mut m_ids = Vec::with_capacity(encoded.len());
+            let mut m_pos = Vec::with_capacity(encoded.len());
+            let mut m_scalars = Vec::with_capacity(encoded.len());
+            let mut m_intents = Vec::with_capacity(encoded.len());
+            for &(m_idx, rank) in &encoded {
+                let m = &monsters[m_idx];
                 let mid = monster_id_map.get(m.id.as_str()).copied()
                     .ok_or_else(|| PyValueError::new_err(format!("Unknown monster ID: {}", m.id)))?;
                 m_ids.push(mid);
-                m_pos.push(m_idx as u32);
+                m_pos.push(rank);
                 m_scalars.push(vec![
                     m.hp as f32,
                     m.max_hp as f32,
@@ -1569,19 +1559,17 @@ fn extract_token_data(
             monster_scalar_out.push(m_scalars);
             monster_intents.push(m_intents);
 
-            // Monster powers: sparse (id, amount, position) per power
+            // Monster powers: sparse (id, amount, rank) per power
             let mut mp_ids = Vec::new();
             let mut mp_amts = Vec::new();
             let mut mp_pos = Vec::new();
-            for (m_idx, m) in monsters.iter().enumerate().take(max_monsters) {
-                if !is_encoded_monster(m) {
-                    continue;
-                }
+            for &(m_idx, rank) in &encoded {
+                let m = &monsters[m_idx];
                 for p in &m.powers {
                     if let Some(&idx) = power_id_map.get(p.id.as_str()) {
                         mp_ids.push(idx);
                         mp_amts.push(p.amount as f32);
-                        mp_pos.push(m_idx as u32);
+                        mp_pos.push(rank);
                     }
                 }
             }
@@ -1744,6 +1732,7 @@ pub fn sts_simulator(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(extract_token_data, m)?)?;
     m.add_function(wrap_pyfunction!(action_vocab_sizes, m)?)?;
     m.add("MAX_FLOOR", MAX_FLOOR)?;
+    m.add("MAX_MONSTERS", crate::MAX_ENCODED_MONSTERS)?;
     m.add("DEFAULT_PROGRESS_WEIGHT", DEFAULT_PROGRESS_WEIGHT)?;
     Ok(())
 }

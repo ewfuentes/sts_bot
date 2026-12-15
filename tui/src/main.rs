@@ -521,6 +521,7 @@ fn build_status(state: &GameState, view_screen: usize) -> Vec<Line<'static>> {
     } else if let Some(combat) = find_combat(&state.screen) {
         if let Screen::Combat {
             monsters,
+            turn_order,
             hand,
             draw_pile,
             discard_pile,
@@ -561,8 +562,9 @@ fn build_status(state: &GameState, view_screen: usize) -> Vec<Line<'static>> {
 
             lines.push(Line::from(""));
 
-            // Monsters
-            for (mi, m) in monsters.iter().enumerate() {
+            // Monsters (listed in turn order; #mi is the storage index matching "→ #i" actions)
+            for mi in sts_simulator::monster_turn_order(monsters, turn_order) {
+                let m = &monsters[mi];
                 // Show half-dead monsters (e.g. Slime Boss waiting to split) too.
                 if !matches!(m.state, sts_simulator::MonsterState::Alive | sts_simulator::MonsterState::HalfDead) {
                     continue;

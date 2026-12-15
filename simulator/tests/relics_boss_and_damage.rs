@@ -31,6 +31,7 @@ fn make_monster(id: &str, hp: u16) -> Monster {
         pattern: Default::default(),
         lethal_response_used: false,
         cannot_lose: false,
+        x: None,
     }
 }
 

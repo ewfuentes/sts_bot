@@ -187,7 +187,7 @@ class StateEncoder(nn.Module):
         self.combat_scalar_fields = COMBAT_SCALAR_FIELDS
         MONSTER_SCALAR_FIELDS = ["monster_hp", "monster_max_hp", "monster_block", "monster_damage", "monster_hits"]
         self.monster_scalar_fields = MONSTER_SCALAR_FIELDS
-        MAX_MONSTERS = 4
+        MAX_MONSTERS = sts.MAX_MONSTERS
         self.max_monsters = MAX_MONSTERS
         TOKEN_TYPES = (PLAYER_FIELDS
                        + ["deck", "hand", "draw", "discard", "exhaust"]

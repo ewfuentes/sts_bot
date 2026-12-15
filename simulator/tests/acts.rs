@@ -70,6 +70,7 @@ fn enter_boss_fight(state: &mut GameState) {
                     pattern: em.pattern.unwrap_or_default(),
                     lethal_response_used: false,
                     cannot_lose: false,
+                    x: em.x,
                 });
             }
         }

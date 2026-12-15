@@ -515,9 +515,9 @@ impl GameState {
         self.effect_queue.push_back((Effect::RechargeEnergy, ResolvedTarget::NoTarget));
 
         // 1. Monsters' starting powers (usePreBattleAction)
-        if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
-            for (i, monster) in monsters.iter().enumerate() {
-                if let Some(info) = monster_db::lookup(&monster.id) {
+        if let Some(Screen::Combat { monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
+            for i in crate::screen::monster_turn_order(monsters, turn_order) {
+                if let Some(info) = monster_db::lookup(&monsters[i].id) {
                     for effect in info.starting_effects {
                         self.effect_queue.push_back((effect.clone(), ResolvedTarget::Monster(i as u8)));
                     }
@@ -552,7 +552,7 @@ impl GameState {
         if !result.hit {
             return;
         }
-        if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
+        if let Some(Screen::Combat { monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
             let idx = monster_idx as usize;
             if idx >= monsters.len() {
                 return;
@@ -670,9 +670,9 @@ impl GameState {
                     push_before_turn_barrier(&mut self.effect_queue, (Effect::MonsterDeath(monster_idx), target));
                     if cascade_same_id {
                         let id = monsters[idx].id.clone();
-                        for (j, other) in monsters.iter_mut().enumerate() {
-                            if j != idx && other.id == id && other.state == MonsterState::HalfDead {
-                                other.state = MonsterState::Dead;
+                        for j in crate::screen::monster_turn_order(monsters, turn_order) {
+                            if j != idx && monsters[j].id == id && monsters[j].state == MonsterState::HalfDead {
+                                monsters[j].state = MonsterState::Dead;
                                 push_before_turn_barrier(
                                     &mut self.effect_queue,
                                     (Effect::MonsterDeath(j as u8), ResolvedTarget::Monster(j as u8)),
@@ -1755,11 +1755,14 @@ impl GameState {
                                         pattern,
                                         lethal_response_used: false,
                                         cannot_lose: false,
+                                        x: em.x,
                                     });
                                 }
 
                                 // Gremlin Team encounters: spawn 2 random gremlins
+                                // (BGSpawnTwoGremlinsAction.POSX = { -160, -10, 200 }; spawns at POSX[1], POSX[2]).
                                 if enc_id == "BoardGame:Sneaky Gremlin Team" || enc_id == "BoardGame:Angry Gremlin Team" {
+                                    const GREMLIN_SPAWN_X: [i16; 2] = [-10, 200];
                                     let gremlin_pool: &[(&str, u16)] = &[
                                         ("BGGremlinAngry", 4),
                                         ("BGGremlinAngry", 4),
@@ -1772,7 +1775,7 @@ impl GameState {
                                     ];
                                     let mut pool_indices: Vec<usize> = (0..gremlin_pool.len()).collect();
                                     rng.shuffle(&mut pool_indices);
-                                    for &pick in &pool_indices[..2] {
+                                    for (slot, &pick) in pool_indices[..2].iter().enumerate() {
                                         let (gid, ghp) = gremlin_pool[pick];
                                         let pattern = if let Some(info) = monster_db::lookup(gid) {
                                             self.move_order_decks.draw(info)
@@ -1794,6 +1797,7 @@ impl GameState {
                                             pattern,
                                             lethal_response_used: false,
                                             cannot_lose: false,
+                                            x: Some(GREMLIN_SPAWN_X[slot]),
                                         });
                                     }
                                 }
@@ -2610,11 +2614,13 @@ impl GameState {
                 self.apply_fixed_damage_to_player(*amount as u16);
             }
             Effect::DamageAll(amount) => {
-                let num_monsters = match find_combat_in(&mut self.screen) {
-                    Some(Screen::Combat { monsters, .. }) => monsters.len(),
-                    _ => 0,
+                let order = match find_combat_in(&mut self.screen) {
+                    Some(Screen::Combat { monsters, turn_order, .. }) => {
+                        crate::screen::monster_turn_order(monsters, turn_order)
+                    }
+                    _ => Vec::new(),
                 };
-                for i in 0..num_monsters {
+                for i in order {
                     let mut result = DamageResult::no_op();
                     if let Some(Screen::Combat { monsters, player_powers, .. }) = find_combat_in(&mut self.screen) {
                         if i < monsters.len() && monsters[i].state == MonsterState::Alive {
@@ -2688,12 +2694,13 @@ impl GameState {
                 }
             }
             Effect::MonsterBlockById { monster_id, amount } => {
-                if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
-                    if let Some(m) = monsters
-                        .iter_mut()
-                        .find(|m| m.state == MonsterState::Alive && m.id == *monster_id)
+                if let Some(Screen::Combat { monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
+                    let order = crate::screen::monster_turn_order(monsters, turn_order);
+                    if let Some(i) = order
+                        .into_iter()
+                        .find(|&i| monsters[i].state == MonsterState::Alive && monsters[i].id == *monster_id)
                     {
-                        m.block = m.block.saturating_add(*amount);
+                        monsters[i].block = monsters[i].block.saturating_add(*amount);
                     }
                 }
             }
@@ -2745,7 +2752,7 @@ impl GameState {
                 }
             }
             Effect::ApplyPower { target: effect_target, power_id, amount } => {
-                if let Some(Screen::Combat { player_powers, monsters, took_damage_this_turn, .. }) = find_combat_in(&mut self.screen) {
+                if let Some(Screen::Combat { player_powers, monsters, turn_order, took_damage_this_turn, .. }) = find_combat_in(&mut self.screen) {
                     let took_dmg = *took_damage_this_turn;
                     let apply_to_player = |powers: &mut Vec<crate::types::Power>| {
                         // BGInvinciblePlayerPower constructor: starting amount is 0 if player
@@ -2783,9 +2790,9 @@ impl GameState {
                             }
                         }
                         EffectTarget::AllEnemies => {
-                            for monster in monsters.iter_mut() {
-                                if monster.state == MonsterState::Alive {
-                                    apply_power(&mut monster.powers, power_id, *amount as i32);
+                            for i in crate::screen::monster_turn_order(monsters, turn_order) {
+                                if monsters[i].state == MonsterState::Alive {
+                                    apply_power(&mut monsters[i].powers, power_id, *amount as i32);
                                 }
                             }
                         }
@@ -3724,8 +3731,9 @@ impl GameState {
                 }
             }
             Effect::FlameBarrier(thorns_damage) => {
-                if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
-                    for (i, monster) in monsters.iter().enumerate() {
+                if let Some(Screen::Combat { monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
+                    for i in crate::screen::monster_turn_order(monsters, turn_order) {
+                        let monster = &monsters[i];
                         if monster.state != MonsterState::Alive {
                             continue;
                         }
@@ -3879,20 +3887,26 @@ impl GameState {
                     exhaust_card(card.clone(), exhaust_pile, player_powers, &mut self.effect_queue);
                 }
             }
-            Effect::TickDownAttackPowers { had_weak, vuln_mask } => {
-                if let Some(Screen::Combat { monsters, player_powers, .. }) = find_combat_in(&mut self.screen) {
+            Effect::TickDownAttackPowers { had_weak, vuln_indices } => {
+                if let Some(Screen::Combat { monsters, turn_order, player_powers, .. }) = find_combat_in(&mut self.screen) {
                     if *had_weak {
                         apply_power(player_powers, "BGWeakened", -1);
                     }
                     // For single-target attacks, only tick the targeted monster.
-                    // For AoE (no specific target), tick all monsters in the mask.
-                    let effective_mask = match target {
-                        ResolvedTarget::Monster(idx) => vuln_mask & (1 << idx),
-                        _ => *vuln_mask,
-                    };
-                    for (i, monster) in monsters.iter_mut().enumerate() {
-                        if effective_mask & (1 << i) != 0 {
-                            apply_power(&mut monster.powers, "BGVulnerable", -1);
+                    // For AoE (no specific target), tick all snapshotted monsters in turn order.
+                    match target {
+                        ResolvedTarget::Monster(idx) => {
+                            let idx = idx as usize;
+                            if idx < monsters.len() && vuln_indices.contains(&idx) {
+                                apply_power(&mut monsters[idx].powers, "BGVulnerable", -1);
+                            }
+                        }
+                        _ => {
+                            for i in crate::screen::monster_turn_order(monsters, turn_order) {
+                                if vuln_indices.contains(&i) {
+                                    apply_power(&mut monsters[i].powers, "BGVulnerable", -1);
+                                }
+                            }
                         }
                     }
                 }
@@ -3972,11 +3986,13 @@ impl GameState {
                 }
             }
             Effect::DamageFixedAll(amount) => {
-                let num_monsters = match find_combat_in(&mut self.screen) {
-                    Some(Screen::Combat { monsters, .. }) => monsters.len(),
-                    _ => 0,
+                let order = match find_combat_in(&mut self.screen) {
+                    Some(Screen::Combat { monsters, turn_order, .. }) => {
+                        crate::screen::monster_turn_order(monsters, turn_order)
+                    }
+                    _ => Vec::new(),
                 };
-                for i in 0..num_monsters {
+                for i in order {
                     let mut result = DamageResult::no_op();
                     if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
                         if i < monsters.len() && monsters[i].state == MonsterState::Alive {
@@ -4036,11 +4052,12 @@ impl GameState {
                 // 1. Monster onUseCard powers (BGSharpHide -> addToBot ThornsToPlayer).
                 // 2. Player onUseCard powers (BGAkabekoPower -> addToBot -Strength & Remove("BGAkabeko"),
                 //    landing BEHIND any already-queued subsequent Shivs from Ninja Scroll / Cunning Potion).
-                if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                if let Some(Screen::Combat { player_powers, monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
                     let triggered = power_db::collect_all_triggered_effects(
                         power_db::Trigger::PlayerOnPlay { card_type: card_db::CardType::Attack },
                         player_powers,
                         monsters,
+                        turn_order,
                     );
                     queue_triggered(&mut self.effect_queue, triggered);
                     if let Some(akabeko) = player_powers.iter().find(|p| p.id == "BGAkabeko") {
@@ -4111,76 +4128,39 @@ impl GameState {
             Effect::StealGold(amount) => {
                 self.gold = self.gold.saturating_sub(*amount);
             }
-            Effect::SpawnMonster { id, hp, max_alive } => {
-                // The spawned monster gets its per-instance pattern like an encounter monster.
-                let mut pattern = monster_db::MovePattern::default();
-                let mut roll = 1;
-                let hp = match self.screen.iter().rev().find(|s| matches!(s, Screen::Combat { .. })) {
-                    Some(Screen::Combat { encounter, .. }) => scale_hp(*hp, self.hp_scale_for(encounter)),
-                    _ => *hp,
-                };
-                if let Some(Screen::Combat { monsters, die_roll, .. }) = find_combat_in(&mut self.screen) {
-                    let alive = monsters.iter()
-                        .filter(|m| m.id == *id && m.state == MonsterState::Alive)
-                        .count();
-                    if *max_alive > 0 && alive >= *max_alive as usize {
-                        return EffectResult::Continue; // no free slot
+            Effect::SpawnMonster { id, hp, x } => {
+                self.spawn_monster_in_combat(id, *hp, *x);
+            }
+            Effect::SummonIntoFreeSlots { id, hp, slots, max } => {
+                let mut spawned = 0u8;
+                for &slot_x in *slots {
+                    if spawned >= *max {
+                        break;
                     }
-                    if let Some(info) = monster_db::lookup(id) {
-                        pattern = self.move_order_decks.draw(info);
+                    let occupied = match find_combat_in(&mut self.screen) {
+                        Some(Screen::Combat { monsters, .. }) => monsters
+                            .iter()
+                            .any(|m| m.state == MonsterState::Alive && m.x == Some(slot_x)),
+                        _ => true,
+                    };
+                    if !occupied {
+                        self.spawn_monster_in_combat(id, *hp, Some(slot_x));
+                        spawned += 1;
                     }
-                    roll = die_roll.unwrap_or(1);
-                }
-                let mut monster = Monster {
-                    id: id.to_string(),
-                    name: id.to_string(),
-                    hp,
-                    max_hp: hp,
-                    block: 0,
-                    intent: "UNKNOWN".to_string(),
-                    damage: None,
-                    hits: 1,
-                    powers: vec![],
-                    state: MonsterState::Alive,
-                    move_index: 0,
-                    pattern: monster_db::MovePattern::default(),
-                    lethal_response_used: false,
-                    cannot_lose: false,
-                };
-                if let Some(info) = monster_db::lookup(id) {
-                    monster.pattern = pattern;
-                    // Die-roll monsters show the move for the current roll, like the others.
-                    if matches!(pattern, monster_db::MovePattern::DieRoll2(_) | monster_db::MovePattern::DieRoll3(_)) {
-                        monster.move_index = monster_db::next_move(pattern, roll, 1, 0);
-                    }
-                    let actual_move = monster_db::resolve_move_index(monster.pattern, monster.move_index);
-                    update_monster_display(&mut monster, info, actual_move);
-                }
-                if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
-                    let spawn_idx = monsters.len() as u8;
-                    if let Some(info) = monster_db::lookup(id) {
-                        for effect in info.starting_effects {
-                            push_before_turn_barrier(
-                                &mut self.effect_queue,
-                                (effect.clone(), ResolvedTarget::Monster(spawn_idx)),
-                            );
-                        }
-                    }
-                    monsters.push(monster);
                 }
             }
             Effect::RollDie => {
                 let mut rolled = None;
                 let mut die_select = Vec::new();
                 if let Some(Screen::Combat {
-                    die_roll, initial_die_roll, die_locked, rng, monsters, ..
+                    die_roll, initial_die_roll, die_locked, rng, monsters, turn_order, ..
                 }) = find_combat_in(&mut self.screen)
                 {
                     let roll = rng.roll_die(6);
                     *die_roll = Some(roll);
                     *initial_die_roll = Some(roll);
                     *die_locked = false;
-                    die_select = set_die_roll_moves(monsters, roll);
+                    die_select = set_die_roll_moves(monsters, turn_order, roll);
                     rolled = Some(roll);
                 }
                 if let Some(roll) = rolled {
@@ -4211,7 +4191,7 @@ impl GameState {
             Effect::LockInDieRoll { roll, forced } => {
                 let mut die_select = Vec::new();
                 let (already_locked, initial) = if let Some(Screen::Combat {
-                    die_locked, die_roll, initial_die_roll, monsters, ..
+                    die_locked, die_roll, initial_die_roll, monsters, turn_order, ..
                 }) = find_combat_in(&mut self.screen)
                 {
                     if *die_locked {
@@ -4220,7 +4200,7 @@ impl GameState {
                         let initial = initial_die_roll.or(*die_roll).unwrap_or(*roll);
                         if *die_roll != Some(*roll) {
                             *die_roll = Some(*roll);
-                            die_select = set_die_roll_moves(monsters, *roll);
+                            die_select = set_die_roll_moves(monsters, turn_order, *roll);
                         }
                         *die_locked = true;
                         (false, initial)
@@ -4433,11 +4413,12 @@ impl GameState {
                     );
                 }
                 // 2. Pre-card power triggers (Metallicize).
-                if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                if let Some(Screen::Combat { player_powers, monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
                     let triggered = power_db::collect_all_triggered_effects(
                         power_db::Trigger::PlayerEndOfTurnPreCards,
                         player_powers,
                         monsters,
+                        turn_order,
                     );
                     queue_triggered(&mut self.effect_queue, triggered);
                 }
@@ -4446,11 +4427,12 @@ impl GameState {
                     push_before_turn_barrier(&mut self.effect_queue, item);
                 }
                 // 4. Post-card end-of-turn power triggers (Combust, wildcard fallbacks, LoseStrength, etc.).
-                if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                if let Some(Screen::Combat { player_powers, monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
                     let triggered = power_db::collect_all_triggered_effects(
                         power_db::Trigger::PlayerEndOfTurn,
                         player_powers,
                         monsters,
+                        turn_order,
                     );
                     queue_triggered(&mut self.effect_queue, triggered);
                 }
@@ -4629,11 +4611,12 @@ impl GameState {
                     push_before_turn_barrier(&mut self.effect_queue, (Effect::GainEnergy(1), ResolvedTarget::NoTarget));
                 }
 
-                if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                if let Some(Screen::Combat { player_powers, monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
                     let triggered = power_db::collect_all_triggered_effects(
                         power_db::Trigger::PlayerStartOfTurn,
                         player_powers,
                         monsters,
+                        turn_order,
                     );
                     queue_triggered(&mut self.effect_queue, triggered);
                 }
@@ -4676,9 +4659,9 @@ impl GameState {
             }
             Effect::SetDieRoll(value) => {
                 let mut die_select = Vec::new();
-                if let Some(Screen::Combat { die_roll, monsters, .. }) = find_combat_in(&mut self.screen) {
+                if let Some(Screen::Combat { die_roll, monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
                     *die_roll = Some(*value);
-                    die_select = set_die_roll_moves(monsters, *value);
+                    die_select = set_die_roll_moves(monsters, turn_order, *value);
                 }
                 for item in die_select.into_iter().rev() {
                     self.effect_queue.push_front(item);
@@ -4743,11 +4726,12 @@ impl GameState {
                 }
             }
             Effect::TriggerPlayerOnPlay { card_type } => {
-                if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                if let Some(Screen::Combat { player_powers, monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
                     let triggered = power_db::collect_all_triggered_effects(
                         power_db::Trigger::PlayerOnPlay { card_type: *card_type },
                         player_powers,
                         monsters,
+                        turn_order,
                     );
                     // UseCardAction.<init>: `onUseCard` runs before the card's effects execute;
                     // `addToBot` effects (e.g. SharpHidePower, BGCuriosityPower) land after
@@ -4762,11 +4746,12 @@ impl GameState {
                 }
             }
             Effect::TriggerPlayerAfterPlay => {
-                if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                if let Some(Screen::Combat { player_powers, monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
                     let triggered = power_db::collect_all_triggered_effects(
                         power_db::Trigger::PlayerAfterPlay,
                         player_powers,
                         monsters,
+                        turn_order,
                     );
                     // Runs in UseCardAction.update() immediately after this card/copy's effects
                     // (before any repeated copy or DisposeCard).
@@ -4779,11 +4764,12 @@ impl GameState {
                 }
             }
             Effect::TriggerPlayerAfterResolve { card_type } => {
-                if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                if let Some(Screen::Combat { player_powers, monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
                     let triggered = power_db::collect_all_triggered_effects(
                         power_db::Trigger::PlayerAfterResolve { card_type: *card_type },
                         player_powers,
                         monsters,
+                        turn_order,
                     );
                     // BGAngerPower.AfterCompletelyResolveCardPatch: runs in UseCardAction.update()
                     // after `if (purgeOnUse) return;`, once per card (never on purged repeat copies).
@@ -4942,11 +4928,12 @@ impl GameState {
                 }
             }
             Effect::EndOfRound => {
-                if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                if let Some(Screen::Combat { player_powers, monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
                     let triggered = power_db::collect_all_triggered_effects(
                         power_db::Trigger::EndOfRound,
                         player_powers,
                         monsters,
+                        turn_order,
                     );
                     queue_triggered(&mut self.effect_queue, triggered);
                 }
@@ -4998,10 +4985,10 @@ impl GameState {
                 }
             }
             Effect::MonsterHealAll(amount) => {
-                if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
-                    for m in monsters.iter_mut() {
-                        if m.state == MonsterState::Alive {
-                            m.hp = m.hp.saturating_add(*amount).min(m.max_hp);
+                if let Some(Screen::Combat { monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
+                    for i in crate::screen::monster_turn_order(monsters, turn_order) {
+                        if monsters[i].state == MonsterState::Alive {
+                            monsters[i].hp = monsters[i].hp.saturating_add(*amount).min(monsters[i].max_hp);
                         }
                     }
                 }
@@ -5029,12 +5016,13 @@ impl GameState {
             }
             Effect::MonsterDeath(monster_idx) => {
                 let idx = *monster_idx as usize;
-                if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
+                if let Some(Screen::Combat { monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
                     if idx < monsters.len() && monsters[idx].state == MonsterState::Dead {
                         // Fire ally-death responses first (`BGHealer.die` calls
                         // `BGCenturion.furyBuff` before `super.die()`).
                         let dead_id = monsters[idx].id.as_str();
-                        for (j, m) in monsters.iter().enumerate() {
+                        for j in crate::screen::monster_turn_order(monsters, turn_order) {
+                            let m = &monsters[j];
                             if j == idx || m.state != MonsterState::Alive {
                                 continue;
                             }
@@ -5396,35 +5384,114 @@ impl GameState {
         }
     }
 
+    /// Spawn one monster into the active combat at horizontal position `x`, inserting its
+    /// storage index into `turn_order` per base-game `SpawnMonsterAction(m, false)`:
+    /// `position = count of existing monsters (including dead) with new_x > existing_x`,
+    /// `turn_order.insert(position, spawn_idx)`.
+    fn spawn_monster_in_combat(&mut self, id: &'static str, base_hp: u16, x: Option<i16>) {
+        let mut pattern = monster_db::MovePattern::default();
+        let mut roll = 1;
+        let hp = match self.screen.iter().rev().find(|s| matches!(s, Screen::Combat { .. })) {
+            Some(Screen::Combat { encounter, .. }) => scale_hp(base_hp, self.hp_scale_for(encounter)),
+            _ => base_hp,
+        };
+        if let Some(Screen::Combat { die_roll, .. }) = find_combat_in(&mut self.screen) {
+            if let Some(info) = monster_db::lookup(id) {
+                pattern = self.move_order_decks.draw(info);
+            }
+            roll = die_roll.unwrap_or(1);
+        }
+        let mut monster = Monster {
+            id: id.to_string(),
+            name: id.to_string(),
+            hp,
+            max_hp: hp,
+            block: 0,
+            intent: "UNKNOWN".to_string(),
+            damage: None,
+            hits: 1,
+            powers: vec![],
+            state: MonsterState::Alive,
+            move_index: 0,
+            pattern: monster_db::MovePattern::default(),
+            lethal_response_used: false,
+            cannot_lose: false,
+            x,
+        };
+        if let Some(info) = monster_db::lookup(id) {
+            monster.pattern = pattern;
+            // Die-roll monsters show the move for the current roll, like the others.
+            if matches!(pattern, monster_db::MovePattern::DieRoll2(_) | monster_db::MovePattern::DieRoll3(_)) {
+                monster.move_index = monster_db::next_move(pattern, roll, 1, 0);
+            }
+            let actual_move = monster_db::resolve_move_index(monster.pattern, monster.move_index);
+            update_monster_display(&mut monster, info, actual_move);
+        }
+        if let Some(Screen::Combat { monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
+            let spawn_idx = monsters.len();
+            let mut order = crate::screen::monster_turn_order(monsters, turn_order);
+            let position = match x {
+                Some(nx) => order
+                    .iter()
+                    .filter(|&&idx| match monsters[idx].x {
+                        Some(ex) => nx > ex,
+                        // Live-game states from CommunicationMod omit `x`. Treating an unknown
+                        // position as strictly before any positioned summon appends the summon
+                        // after existing live monsters without reordering them or panicking.
+                        None => true,
+                    })
+                    .count(),
+                None => order.len(),
+            };
+            order.insert(position, spawn_idx);
+            if order.iter().enumerate().all(|(i, &idx)| i == idx) {
+                turn_order.clear();
+            } else {
+                *turn_order = order;
+            }
+            if let Some(info) = monster_db::lookup(id) {
+                for effect in info.starting_effects {
+                    push_before_turn_barrier(
+                        &mut self.effect_queue,
+                        (effect.clone(), ResolvedTarget::Monster(spawn_idx as u8)),
+                    );
+                }
+            }
+            monsters.push(monster);
+        }
+    }
+
     fn queue_monster_turns(&mut self) {
-        if let Some(Screen::Combat { monsters, player_powers, die_roll, turn, .. }) = find_combat_in(&mut self.screen) {
+        if let Some(Screen::Combat { monsters, turn_order, player_powers, die_roll, turn, .. }) = find_combat_in(&mut self.screen) {
             let roll = die_roll.expect("die_roll must be set before EndTurn");
             let current_turn = *turn;
+            let order = crate::screen::monster_turn_order(monsters, turn_order);
 
             // 1. `MonsterGroup.applyPreTurnLogic` runs for every living monster before
             // `MonsterGroup.takeTurn`: immediate `loseBlock` (respecting Barricade) for
             // all alive monsters, then `applyStartOfTurnPowers` (`MonsterStartOfTurn`)
-            // in monster order.
-            for (i, monster) in monsters.iter().enumerate() {
-                if monster.state == MonsterState::Alive {
+            // in monster turn order.
+            for &i in &order {
+                if monsters[i].state == MonsterState::Alive {
                     push_before_turn_barrier(
                         &mut self.effect_queue,
                         (Effect::DecayMonsterBlock, ResolvedTarget::Monster(i as u8)),
                     );
                 }
             }
-            for (i, monster) in monsters.iter().enumerate() {
-                if monster.state == MonsterState::Alive {
+            for &i in &order {
+                if monsters[i].state == MonsterState::Alive {
                     let start_triggered = power_db::collect_triggered_effects(
                         power_db::Trigger::MonsterStartOfTurn,
-                        &monster.powers,
+                        &monsters[i].powers,
                         ResolvedTarget::Monster(i as u8),
                     );
                     queue_triggered(&mut self.effect_queue, start_triggered);
                 }
             }
 
-            for (i, monster) in monsters.iter_mut().enumerate() {
+            for &i in &order {
+                let monster = &mut monsters[i];
                 if !matches!(monster.state, MonsterState::Alive | MonsterState::HalfDead) {
                     continue;
                 }
@@ -5858,9 +5925,9 @@ impl GameState {
                 shop_actions(cards, relics, potions, *purge_cost, self.gold, can_buy_potion)
             }
             Screen::BossRelic { relics, cards } => boss_relic_actions(relics, cards),
-            Screen::Combat { hand, monsters, player_energy, draw_pile, player_powers, .. } => {
+            Screen::Combat { hand, monsters, turn_order, player_energy, draw_pile, player_powers, .. } => {
                 assert!(self.effect_queue.is_empty(), "Effect queue should be empty when generating actions");
-                combat_actions(hand, monsters, *player_energy, draw_pile, player_powers)
+                combat_actions(hand, monsters, turn_order, *player_energy, draw_pile, player_powers)
             }
             Screen::HandSelect { cards, picked_indices, min_cards, max_cards, .. } => {
                 hand_select_actions(cards, picked_indices.len() as u8, *min_cards, *max_cards)
@@ -5883,16 +5950,17 @@ impl GameState {
                 acts
             }
             Screen::TargetSelect { reason, .. } => {
-                // Generate one PickTarget per live monster
-                if let Some(Screen::Combat { monsters, .. }) = self.screen.iter().rev()
+                // Generate one PickTarget per live monster in turn order (keeping storage index).
+                if let Some(Screen::Combat { monsters, turn_order, .. }) = self.screen.iter().rev()
                     .find(|s| matches!(s, Screen::Combat { .. }))
                 {
-                    monsters.iter().enumerate()
-                        .filter(|(_, m)| m.state == MonsterState::Alive)
-                        .map(|(i, m)| Action::PickTarget {
+                    crate::screen::monster_turn_order(monsters, turn_order)
+                        .into_iter()
+                        .filter(|&i| monsters[i].state == MonsterState::Alive)
+                        .map(|i| Action::PickTarget {
                             reason: reason.clone(),
                             target_index: i as u8,
-                            target_name: m.name.clone(),
+                            target_name: monsters[i].name.clone(),
                         })
                         .collect()
                 } else {
@@ -6462,17 +6530,23 @@ fn can_use_card(
     }
 }
 
-fn combat_actions(hand: &[HandCard], monsters: &[Monster], energy: u8, draw_pile: &[Card], player_powers: &[crate::types::Power]) -> Vec<Action> {
+fn combat_actions(
+    hand: &[HandCard],
+    monsters: &[Monster],
+    turn_order: &[usize],
+    energy: u8,
+    draw_pile: &[Card],
+    player_powers: &[crate::types::Power],
+) -> Vec<Action> {
     let mut actions = Vec::new();
     if !power_db::can_play_cards(player_powers) {
         actions.push(Action::EndTurn);
         return actions;
     }
-    let live_monsters: Vec<(u8, &Monster)> = monsters
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| m.state == MonsterState::Alive)
-        .map(|(i, m)| (i as u8, m))
+    let live_monsters: Vec<(u8, &Monster)> = crate::screen::monster_turn_order(monsters, turn_order)
+        .into_iter()
+        .filter(|&i| monsters[i].state == MonsterState::Alive)
+        .map(|i| (i as u8, &monsters[i]))
         .collect();
 
     for (i, hc) in hand.iter().enumerate() {
@@ -6621,9 +6695,14 @@ fn queue_triggered(
 /// or changed (the mod's `TheDie.setMonsterMoves` -> `DieMoveAction` -> `dieMove`).
 /// Returns any `die_select_effects` declared on `MonsterInfo` for the selected moves, to be
 /// queued to the front (`addToTop`, matching `BGSnecko.dieMove`).
-fn set_die_roll_moves(monsters: &mut [crate::types::Monster], roll: u8) -> Vec<(Effect, ResolvedTarget)> {
+fn set_die_roll_moves(
+    monsters: &mut [crate::types::Monster],
+    turn_order: &[usize],
+    roll: u8,
+) -> Vec<(Effect, ResolvedTarget)> {
     let mut die_select = Vec::new();
-    for (i, monster) in monsters.iter_mut().enumerate() {
+    for i in crate::screen::monster_turn_order(monsters, turn_order) {
+        let monster = &mut monsters[i];
         if monster.state != MonsterState::Alive {
             continue;
         }
@@ -7110,13 +7189,13 @@ fn make_tick_down_attack_powers_effect(
     monsters: &[crate::types::Monster],
 ) -> Effect {
     let had_weak = player_powers.iter().any(|p| p.id == "BGWeakened");
-    let mut vuln_mask: u8 = 0;
-    for (i, m) in monsters.iter().enumerate() {
-        if m.powers.iter().any(|p| p.id == "BGVulnerable") {
-            vuln_mask |= 1 << i;
-        }
-    }
-    Effect::TickDownAttackPowers { had_weak, vuln_mask }
+    let vuln_indices: Vec<usize> = monsters
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.powers.iter().any(|p| p.id == "BGVulnerable"))
+        .map(|(i, _)| i)
+        .collect();
+    Effect::TickDownAttackPowers { had_weak, vuln_indices }
 }
 
 /// Move a card to the exhaust pile and queue any on-exhaust effects.
@@ -7810,6 +7889,7 @@ mod batch1_tests {
             pattern,
             lethal_response_used: false,
             cannot_lose: false,
+            x: None,
         }
     }
 
@@ -8812,6 +8892,7 @@ mod card_play_fixes_tests {
             pattern,
             lethal_response_used: false,
             cannot_lose: false,
+            x: None,
         }
     }
 

@@ -314,9 +314,9 @@ pub enum Effect {
     ShivOnUseCard,
     /// After an Attack card resolves: tick down player's BGWeakened and
     /// monsters' BGVulnerable. Only ticks powers that were present before
-    /// the card was played. `vuln_mask` is a bitmask of monster indices
-    /// that had Vulnerable at queue time.
-    TickDownAttackPowers { had_weak: bool, vuln_mask: u8 },
+    /// the card was played. `vuln_indices` holds the storage indices of
+    /// monsters that had Vulnerable at queue time (no fixed monster-count cap).
+    TickDownAttackPowers { had_weak: bool, vuln_indices: Vec<usize> },
     /// After a monster attacks the player: tick down the monster's BGWeakened
     /// and the player's BGVulnerable.
     TickDownMonsterAttackPowers { monster_had_weak: bool, player_had_vuln: bool },
@@ -324,12 +324,14 @@ pub enum Effect {
     MonsterEscape,
     /// Monster steals gold from the player.
     StealGold(u16),
-    /// Spawn a new monster into the current combat. It gets its move pattern the same way
-    /// as a monster created for an encounter (drawing from `GameState.move_order_decks`
-    /// when its `MonsterInfo.pattern` is a pool).
-    /// `max_alive`: if non-zero, spawn only while fewer than this many monsters with this
-    /// id are alive (e.g. Acid Slime L summons into 4 slots).
-    SpawnMonster { id: &'static str, hp: u16, max_alive: u8 },
+    /// Spawn a new monster into the current combat at horizontal position `x`, always
+    /// summoning and inserting it into `turn_order` per `SpawnMonsterAction(m, false)`.
+    /// Gets its move pattern the same way as an encounter monster (drawing from
+    /// `GameState.move_order_decks` when its `MonsterInfo.pattern` is a pool).
+    SpawnMonster { id: &'static str, hp: u16, x: Option<i16> },
+    /// Walk `slots` in order and spawn `id` with `hp` at each `x` coordinate where no
+    /// living monster (`MonsterState::Alive`) currently stands, up to `max` summons per use.
+    SummonIntoFreeSlots { id: &'static str, hp: u16, slots: &'static [i16], max: u8 },
     /// Roll the die (1..=6), update monster moves, and immediately lock in if
     /// no die modifiers (Gambling Chip, The Abacus, Toolbox, Gambler's Brew) are available.
     RollDie,
