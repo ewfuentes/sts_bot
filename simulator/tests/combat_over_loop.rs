@@ -40,6 +40,8 @@ fn distilled_chaos_kill_does_not_loop() {
             state: sts_simulator::MonsterState::Alive,
             move_index: 0,
             pattern: sts_simulator::monster_db::MovePattern::default(),
+            lethal_response_used: false,
+            cannot_lose: false,
         });
         monsters.push(sts_simulator::Monster {
             id: "BGGremlinSneaky".to_string(),
@@ -51,6 +53,8 @@ fn distilled_chaos_kill_does_not_loop() {
             state: sts_simulator::MonsterState::Alive,
             move_index: 0,
             pattern: sts_simulator::monster_db::MovePattern::default(),
+            lethal_response_used: false,
+            cannot_lose: false,
         });
     }
 

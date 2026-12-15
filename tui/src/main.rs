@@ -548,8 +548,8 @@ fn build_status(state: &GameState, view_screen: usize) -> Vec<Line<'static>> {
 
             // Monsters
             for (mi, m) in monsters.iter().enumerate() {
-                // Show a monster about to summon (Slime Boss waiting to split) too.
-                if !matches!(m.state, sts_simulator::MonsterState::Alive | sts_simulator::MonsterState::DeadPendingSummon) {
+                // Show half-dead monsters (e.g. Slime Boss waiting to split) too.
+                if !matches!(m.state, sts_simulator::MonsterState::Alive | sts_simulator::MonsterState::HalfDead) {
                     continue;
                 }
                 let mut parts: Vec<Span> = vec![

@@ -235,10 +235,13 @@ pub enum Effect {
     },
     /// X-cost: present choices for spending 0..=current_energy. Per-energy effects are
     /// repeated (energy_spent + bonus) times. Energy is deducted.
+    /// `fixed_cost` is captured at card-play time from `CostOverrideFromAmount`
+    /// (e.g. `BGConfusionPower`), before `PlayerOnPlayAny` resets it (`BGXCostCardAction`).
     XCost {
         per_energy: &'static [Effect],
         bonus: i16,
         card_type: crate::card_db::CardType,
+        fixed_cost: Option<u8>,
     },
     /// If the current die roll is within [min, max] (inclusive), push effects to the queue.
     ConditionalOnDieRoll {
@@ -346,7 +349,27 @@ pub enum Effect {
     /// Pull the last 3 drawn cards from hand into an AutoPlaySelect screen.
     /// Queued after DrawOneCard effects by DistilledChaos.
     CollectForAutoPlay,
-    /// Fire a monster's on-death triggers (e.g. SporeCloud, Split) and
+    /// Fire `Trigger::PlayerOnPlayAny` on player powers (matching `AbstractPower.onAfterCardPlayed`,
+    /// called from `CardGroup.triggerOnOtherCardPlayed` inside `AbstractPlayer.useCard`).
+    /// Runs before the card's own queued effects.
+    TriggerPlayerOnPlayAny,
+    /// Fire `Trigger::PlayerAfterPlay` on player and alive monster powers (matching
+    /// `AbstractPower.onAfterUseCard` in `UseCardAction.update`). Runs after the card's effects.
+    TriggerPlayerAfterPlay,
+    /// Fire `Trigger::EndOfRound` on player and alive monster powers (matching `atEndOfRound`
+    /// in `MonsterGroup.applyEndOfTurnPowers`). Runs after all monsters act, before the player's
+    /// next turn.
+    EndOfRound,
+    /// Set a monster's move (or state-machine state) index and update its displayed intent.
+    SetMonsterMove(u8),
+    /// Heal an alive monster by up to `amount`, capped at `max_hp`.
+    MonsterHeal(u16),
+    /// Revive a `HalfDead` monster back to `Alive` at `hp` (capped at `max_hp`).
+    ReviveMonster(u16),
+    /// End a monster's "still up" lethal-response window (`cannot_lose = false`, matching
+    /// `CanLoseAction`).
+    ClearMonsterCannotLose,
+    /// Fire a monster's on-death triggers (e.g. SporeCloud) and
     /// transition it to Dead. Queued when any monster reaches 0 HP.
     MonsterDeath(u8),
     Custom(&'static str),

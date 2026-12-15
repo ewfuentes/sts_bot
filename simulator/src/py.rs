@@ -1385,10 +1385,10 @@ fn extract_action_features(
     }).collect()
 }
 
-/// Monsters the network sees: living ones, plus those about to summon (Slime Boss
-/// waiting to split), which are still part of the fight.
+/// Monsters the network sees: living ones, plus half-dead ones (Slime Boss
+/// waiting to split, Awakened One rebirth, Darklings), which are still part of the fight.
 fn is_encoded_monster(m: &crate::types::Monster) -> bool {
-    matches!(m.state, crate::types::MonsterState::Alive | crate::types::MonsterState::DeadPendingSummon)
+    matches!(m.state, crate::types::MonsterState::Alive | crate::types::MonsterState::HalfDead)
 }
 
 /// Extract token data from a batch of GameStates.

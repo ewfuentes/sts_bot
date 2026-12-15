@@ -514,11 +514,14 @@ impl GameState {
         self.drain_effect_queue();
     }
 
-    /// Queue reactive power triggers after a monster takes damage or dies.
-    /// `is_attack` indicates the damage came from an Attack effect (triggers Angry)
-    /// vs a non-attack Damage effect (only triggers CurlUp).
-    fn queue_monster_reactive_triggers(&mut self, monster_idx: u8, result: &DamageResult, kind: DamageKind) {
-        if !result.took_damage && !result.died {
+    /// Queue reactive power triggers and resolve lethal responses after a monster is
+    /// hit by a damage effect (`Damage`, `DamageFixed`, `DamageAll`, `DamageFixedAll`,
+    /// `DamageBasedOn`).
+    ///
+    /// Runs reactive triggers BEFORE any lethal power-clearing (matching Java
+    /// `AbstractMonster.damage`, where `onAttacked` runs before `die()` / `powers.clear()`).
+    fn handle_monster_damage(&mut self, monster_idx: u8, result: &DamageResult, kind: DamageKind) {
+        if !result.hit {
             return;
         }
         if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
@@ -528,30 +531,132 @@ impl GameState {
             }
 
             let target = ResolvedTarget::Monster(monster_idx);
+            let event_val = result.unblocked_damage as i32;
 
-            if result.took_damage {
-                let triggered = power_db::collect_triggered_effects(
+            // 1. Reactive triggers while monster.powers is still intact.
+            if matches!(kind, DamageKind::Attack) {
+                let triggered = power_db::collect_triggered_effects_with_value(
+                    power_db::Trigger::MonsterOnHit,
+                    &monsters[idx].powers,
+                    target,
+                    event_val,
+                );
+                queue_triggered(&mut self.effect_queue, triggered);
+            }
+
+            if result.hp_lost > 0 {
+                let triggered = power_db::collect_triggered_effects_with_value(
                     power_db::Trigger::MonsterOnDamaged,
                     &monsters[idx].powers,
                     target,
+                    event_val,
                 );
                 queue_triggered(&mut self.effect_queue, triggered);
             }
 
-            if matches!(kind, DamageKind::Attack) && result.took_damage {
-                let triggered = power_db::collect_triggered_effects(
+            if matches!(kind, DamageKind::Attack) && result.hp_lost > 0 {
+                let triggered = power_db::collect_triggered_effects_with_value(
                     power_db::Trigger::MonsterOnAttacked,
                     &monsters[idx].powers,
                     target,
+                    event_val,
                 );
                 queue_triggered(&mut self.effect_queue, triggered);
             }
 
-            if result.died {
-                push_before_turn_barrier(&mut self.effect_queue, (Effect::MonsterDeath(monster_idx), target));
+            if matches!(kind, DamageKind::Attack) && result.hp_lost > 0 && result.survived {
+                let triggered = power_db::collect_triggered_effects_with_value(
+                    power_db::Trigger::MonsterOnAttackedSurvived,
+                    &monsters[idx].powers,
+                    target,
+                    event_val,
+                );
+                queue_triggered(&mut self.effect_queue, triggered);
             }
 
-            if result.block_broken {
+            // 2. Lethal transition / response when monster reached 0 HP.
+            if result.reached_zero {
+                let lethal = monster_db::lookup(&monsters[idx].id)
+                    .and_then(|info| info.lethal_response);
+                let mut handled_by_response = false;
+                let mut cascade_same_id = false;
+                if let Some(resp) = lethal {
+                    if !(resp.once && monsters[idx].lethal_response_used) {
+                        let condition_met = match resp.condition {
+                            monster_db::LethalCondition::Always => true,
+                            monster_db::LethalCondition::WhileOtherAliveSameId => {
+                                let id = &monsters[idx].id;
+                                monsters.iter().enumerate().any(|(j, other)| {
+                                    j != idx && other.id == *id && other.state == MonsterState::Alive
+                                })
+                            }
+                        };
+                        if condition_met {
+                            handled_by_response = true;
+                            if resp.once {
+                                monsters[idx].lethal_response_used = true;
+                            }
+                            match resp.mode {
+                                monster_db::LethalMode::HalfDead => {
+                                    monsters[idx].state = MonsterState::HalfDead;
+                                }
+                                monster_db::LethalMode::StillUp => {
+                                    monsters[idx].cannot_lose = true;
+                                }
+                            }
+                            if resp.clears_powers {
+                                // BGAwakenedOne.damage / BGDarkling.damage fire p.onDeath()
+                                // before clearing powers.
+                                let on_death = power_db::collect_triggered_effects(
+                                    power_db::Trigger::MonsterOnDeath,
+                                    &monsters[idx].powers,
+                                    target,
+                                );
+                                queue_triggered(&mut self.effect_queue, on_death);
+                                monsters[idx].powers.clear();
+                            }
+                            match resp.mode {
+                                monster_db::LethalMode::HalfDead => {
+                                    // Half-dead monsters are immediately untargetable; run their
+                                    // response effects (e.g. SetMonsterMove) immediately so their
+                                    // displayed intent updates right away (BGSlimeBoss/BGAwakenedOne).
+                                    for effect in resp.effects.iter().rev() {
+                                        self.effect_queue.push_front((effect.clone(), target));
+                                    }
+                                }
+                                monster_db::LethalMode::StillUp => {
+                                    // Still-up responses queue behind remaining hits of the current
+                                    // card (BGChamp.die / BGTimeEater.die addToBottom).
+                                    for effect in resp.effects {
+                                        push_before_turn_barrier(&mut self.effect_queue, (effect.clone(), target));
+                                    }
+                                }
+                            }
+                        } else if matches!(resp.condition, monster_db::LethalCondition::WhileOtherAliveSameId) {
+                            cascade_same_id = true;
+                        }
+                    }
+                }
+                if !handled_by_response {
+                    monsters[idx].state = MonsterState::Dead;
+                    push_before_turn_barrier(&mut self.effect_queue, (Effect::MonsterDeath(monster_idx), target));
+                    if cascade_same_id {
+                        let id = monsters[idx].id.clone();
+                        for (j, other) in monsters.iter_mut().enumerate() {
+                            if j != idx && other.id == id && other.state == MonsterState::HalfDead {
+                                other.state = MonsterState::Dead;
+                                push_before_turn_barrier(
+                                    &mut self.effect_queue,
+                                    (Effect::MonsterDeath(j as u8), ResolvedTarget::Monster(j as u8)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Block break transition (e.g. Guardian).
+            if result.block_broken && (result.hp_lost > 0 || result.reached_zero) {
                 if let Some(new_state) = monsters[idx].pattern.on_block_broken(monsters[idx].move_index) {
                     monsters[idx].move_index = new_state;
                     if let Some(info) = monster_db::lookup(&monsters[idx].id) {
@@ -585,8 +690,8 @@ impl GameState {
         let scale = self.hp_scale_for(encounter);
         let pending: u32 = monsters
             .iter()
-            .filter(|m| m.state == MonsterState::DeadPendingSummon)
-            .map(|m| pending_summon_hp(&m.powers, scale))
+            .filter(|m| m.state == MonsterState::HalfDead)
+            .map(|m| pending_summon_hp(m, scale))
             .sum();
         let total: u32 = monsters.iter().map(|m| m.max_hp as u32).sum::<u32>() + pending;
         if total == 0 {
@@ -1548,6 +1653,8 @@ impl GameState {
                                         state: MonsterState::Alive,
                                         move_index: em.move_index,
                                         pattern,
+                                        lethal_response_used: false,
+                                        cannot_lose: false,
                                     });
                                 }
 
@@ -1585,6 +1692,8 @@ impl GameState {
                                             state: MonsterState::Alive,
                                             move_index: 0,
                                             pattern,
+                                            lethal_response_used: false,
+                                            cannot_lose: false,
                                         });
                                     }
                                 }
@@ -1709,7 +1818,7 @@ impl GameState {
                         .iter()
                         .map(|e| apply_attack_relic_bonus(e, attack_bonus))
                         .collect();
-                    play_card_effects(&modified_effects, info.card_type, target, player_powers, monsters, &mut self.effect_queue);
+                    play_card_effects(&modified_effects, info.card_type, target, player_powers, monsters, &mut self.effect_queue, CardPlayMode::FromHand);
 
                     // Queue disposition as the final effect (after all card effects).
                     // Powers are consumed — no disposition needed.
@@ -1865,7 +1974,7 @@ impl GameState {
                         // Play the resolved effects through play_card_effects, preceded by
                         // SpendEnergy and any addToTop relic PlayerOnPlay triggers.
                         if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
-                            play_card_effects(&resolved_effects, card_type, target, player_powers, monsters, &mut self.effect_queue);
+                            play_card_effects(&resolved_effects, card_type, target, player_powers, monsters, &mut self.effect_queue, CardPlayMode::XCostResolution);
                         }
                         for (effect, eff_target) in crate::relic_db::collect_relic_triggered_effects(
                             power_db::Trigger::PlayerOnPlay { card_type },
@@ -1896,57 +2005,7 @@ impl GameState {
                             }
                         }
 
-                        // Build effects for playing this card for free
-                        let info = card_db::lookup(&card.id);
-                        let has_target = info.map(|i| i.target.has_target()).unwrap_or(false);
-                        let is_power = info.map(|i| i.card_type == card_db::CardType::Power).unwrap_or(false);
-                        let card_type = info.map(|i| i.card_type).unwrap_or(card_db::CardType::Skill);
-
-                        // BGBirdFacedUrn.onUseCard uses addToTop, resolving BEFORE card.use().
-                        let mut all_effects: Vec<Effect> = crate::relic_db::collect_relic_triggered_effects(
-                            power_db::Trigger::PlayerOnPlay { card_type },
-                            &self.relics,
-                        )
-                        .into_iter()
-                        .map(|(effect, _)| effect)
-                        .collect();
-
-                        // Distilled Chaos uses NewQueueCardAction(..., true), which does NOT set
-                        // freeToPlayOnce in vanilla StS — so BGWristBlade only applies if the card
-                        // itself has costForTurn == 0 (free_to_play = false).
-                        let base_cost = info.map_or(card.cost, |i| i.effective_cost(card.upgraded));
-                        let attack_bonus = attack_relic_bonus(&self.relics, &card, base_cost, false);
-                        if let Some(card_effects) = info.map(|i| i.effective_effects(card.upgraded)) {
-                            all_effects.extend(
-                                card_effects.iter().map(|e| apply_attack_relic_bonus(e, attack_bonus)),
-                            );
-                        }
-
-                        if card_type == card_db::CardType::Attack {
-                            if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
-                                all_effects.push(make_tick_down_attack_powers_effect(player_powers, monsters));
-                            }
-                            all_effects.push(Effect::ConsumeAkabeko);
-                        }
-
-                        if !is_power {
-                            all_effects.push(Effect::DisposeCard {
-                                card: card.clone(),
-                                exhaust: false,
-                                rebound: false,
-                            });
-                        }
-
-                        if has_target {
-                            if !self.push_target_select_or_resolve(TargetReason::Card(card), all_effects) {
-                                self.drain_effect_queue();
-                            }
-                        } else {
-                            if let Some(Screen::Combat { .. }) = find_combat_in(&mut self.screen) {
-                                for effect in all_effects.into_iter().rev() {
-                                    self.effect_queue.push_front((effect, ResolvedTarget::NoTarget));
-                                }
-                            }
+                        if !self.play_autoplay_card(card, false) {
                             self.drain_effect_queue();
                         }
                     }
@@ -2184,11 +2243,77 @@ impl GameState {
         }
     }
 
+    /// Play an autoplayed card (Havoc / Distilled Chaos). Builds the card's full effect
+    /// list once via `play_card_effects`, then either queues it directly (no target needed)
+    /// or routes it through `push_target_select_or_resolve` (returns true if paused).
+    fn play_autoplay_card(&mut self, card: Card, force_exhaust: bool) -> bool {
+        let info = card_db::lookup(&card.id);
+        let has_target = info.map(|i| i.target.has_target()).unwrap_or(false);
+        let is_power = info.map(|i| i.card_type == card_db::CardType::Power).unwrap_or(false);
+        let card_type = info.map(|i| i.card_type).unwrap_or(card_db::CardType::Skill);
+
+        // BGBirdFacedUrn.onUseCard uses addToTop, resolving BEFORE card.use().
+        let mut all_effects: Vec<Effect> = crate::relic_db::collect_relic_triggered_effects(
+            power_db::Trigger::PlayerOnPlay { card_type },
+            &self.relics,
+        )
+        .into_iter()
+        .map(|(effect, _)| effect)
+        .collect();
+
+        // Havoc (BGPlayDrawnCardAction) & Distilled Chaos use NewQueueCardAction(..., true),
+        // which does NOT set freeToPlayOnce in vanilla StS — so BGWristBlade only applies
+        // if the card itself has costForTurn == 0 (free_to_play = false).
+        let base_cost = info.map_or(card.cost, |i| i.effective_cost(card.upgraded));
+        let attack_bonus = attack_relic_bonus(&self.relics, &card, base_cost, false);
+        let modified_effects: Vec<Effect> = info
+            .map(|i| {
+                i.effective_effects(card.upgraded)
+                    .iter()
+                    .map(|e| apply_attack_relic_bonus(e, attack_bonus))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+            let mut sub_queue = std::collections::VecDeque::new();
+            play_card_effects(
+                &modified_effects,
+                card_type,
+                ResolvedTarget::NoTarget,
+                player_powers,
+                monsters,
+                &mut sub_queue,
+                CardPlayMode::AutoPlay,
+            );
+            all_effects.extend(sub_queue.into_iter().map(|(e, _)| e));
+        }
+
+        if !is_power {
+            all_effects.push(Effect::DisposeCard {
+                card: card.clone(),
+                exhaust: force_exhaust,
+                rebound: false,
+            });
+        }
+
+        if has_target {
+            self.push_target_select_or_resolve(TargetReason::Card(card), all_effects)
+        } else {
+            if let Some(Screen::Combat { .. }) = find_combat_in(&mut self.screen) {
+                for effect in all_effects.into_iter().rev() {
+                    self.effect_queue.push_front((effect, ResolvedTarget::NoTarget));
+                }
+            }
+            false
+        }
+    }
+
     /// Resolve `DamageBasedOn` / `DamageBasedOnWithBonus` against a single monster target.
     fn execute_damage_based_on(&mut self, source: DamageSource, bonus: i16, target: ResolvedTarget) {
         if let ResolvedTarget::Monster(idx) = target {
             let idx = idx as usize;
-            let mut result = DamageResult { took_damage: false, died: false, block_broken: false };
+            let mut result = DamageResult::no_op();
             if let Some(Screen::Combat { monsters, player_block, exhaust_pile, hand, player_powers, .. }) = find_combat_in(&mut self.screen) {
                 let base_amount = match source {
                     DamageSource::ExhaustPileSize => exhaust_pile.len() as i16,
@@ -2212,7 +2337,7 @@ impl GameState {
                     result = apply_damage_to_monster(&mut monsters[idx], dmg);
                 }
             }
-            self.queue_monster_reactive_triggers(idx as u8, &result, DamageKind::Attack);
+            self.handle_monster_damage(idx as u8, &result, DamageKind::Attack);
         }
     }
 
@@ -2316,6 +2441,7 @@ impl GameState {
         match effect {
             Effect::DamageToPlayer { base, monster_index } => {
                 let idx = *monster_index as usize;
+                let mut dealt_unblocked: u16 = 0;
                 if let Some(Screen::Combat { monsters, player_powers, player_block, took_damage_this_turn, relic_states, .. }) = find_combat_in(&mut self.screen) {
                     if idx < monsters.len() {
                         let dmg = calculate_damage(*base, &monsters[idx].powers, player_powers);
@@ -2332,6 +2458,7 @@ impl GameState {
                                 }
                                 intangible.amount -= remaining as i32;
                             }
+                            dealt_unblocked = remaining;
                             let before = self.hp;
                             self.hp = self.hp.saturating_sub(remaining);
                             if self.hp < before {
@@ -2343,31 +2470,45 @@ impl GameState {
                         }
                     }
                 }
+                // BGPainfulStabsPower.onInflictDamage: unblocked, non-thorns damage > 0.
+                if dealt_unblocked > 0 {
+                    if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
+                        if idx < monsters.len() {
+                            let triggered = power_db::collect_triggered_effects_with_value(
+                                power_db::Trigger::MonsterDealtDamage,
+                                &monsters[idx].powers,
+                                ResolvedTarget::Monster(*monster_index),
+                                dealt_unblocked as i32,
+                            );
+                            queue_triggered(&mut self.effect_queue, triggered);
+                        }
+                    }
+                }
             }
             Effect::Damage(amount) => {
                 if let ResolvedTarget::Monster(idx) = target {
                     let idx = idx as usize;
-                    let mut result = DamageResult { took_damage: false, died: false, block_broken: false };
+                    let mut result = DamageResult::no_op();
                     if let Some(Screen::Combat { monsters, player_powers, .. }) = find_combat_in(&mut self.screen) {
                         if idx < monsters.len() && monsters[idx].state == MonsterState::Alive {
                             let dmg = calculate_damage(*amount, player_powers, &monsters[idx].powers);
                             result = apply_damage_to_monster(&mut monsters[idx], dmg);
                         }
                     }
-                    self.queue_monster_reactive_triggers(idx as u8, &result, DamageKind::Attack);
+                    self.handle_monster_damage(idx as u8, &result, DamageKind::Attack);
                 }
             }
             Effect::DamageFixed(amount) => {
                 match target {
                     ResolvedTarget::Monster(idx) => {
                         let idx = idx as usize;
-                        let mut result = DamageResult { took_damage: false, died: false, block_broken: false };
+                        let mut result = DamageResult::no_op();
                         if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
                             if idx < monsters.len() && monsters[idx].state == MonsterState::Alive {
                                 result = apply_damage_to_monster(&mut monsters[idx], *amount as u16);
                             }
                         }
-                        self.queue_monster_reactive_triggers(idx as u8, &result, DamageKind::NonAttack);
+                        self.handle_monster_damage(idx as u8, &result, DamageKind::NonAttack);
                     }
                     ResolvedTarget::Player | ResolvedTarget::NoTarget => {
                         self.apply_fixed_damage_to_player(*amount as u16);
@@ -2378,18 +2519,19 @@ impl GameState {
                 self.apply_fixed_damage_to_player(*amount as u16);
             }
             Effect::DamageAll(amount) => {
-                let mut triggers: Vec<(u8, DamageResult)> = Vec::new();
-                if let Some(Screen::Combat { monsters, player_powers, .. }) = find_combat_in(&mut self.screen) {
-                    for (i, monster) in monsters.iter_mut().enumerate() {
-                        if monster.state == MonsterState::Alive {
-                            let dmg = calculate_damage(*amount, player_powers, &monster.powers);
-                            let result = apply_damage_to_monster(monster, dmg);
-                            triggers.push((i as u8, result));
+                let num_monsters = match find_combat_in(&mut self.screen) {
+                    Some(Screen::Combat { monsters, .. }) => monsters.len(),
+                    _ => 0,
+                };
+                for i in 0..num_monsters {
+                    let mut result = DamageResult::no_op();
+                    if let Some(Screen::Combat { monsters, player_powers, .. }) = find_combat_in(&mut self.screen) {
+                        if i < monsters.len() && monsters[i].state == MonsterState::Alive {
+                            let dmg = calculate_damage(*amount, player_powers, &monsters[i].powers);
+                            result = apply_damage_to_monster(&mut monsters[i], dmg);
                         }
                     }
-                }
-                for (idx, result) in &triggers {
-                    self.queue_monster_reactive_triggers(*idx, result, DamageKind::Attack);
+                    self.handle_monster_damage(i as u8, &result, DamageKind::Attack);
                 }
             }
             Effect::DamageBasedOn(source) => {
@@ -2402,10 +2544,24 @@ impl GameState {
                 if let ResolvedTarget::Monster(idx) = target {
                     let idx = idx as usize;
                     if let Some(Screen::Combat { monsters, player_powers, .. }) = find_combat_in(&mut self.screen) {
-                        // Only a real kill counts: in the mod, a half-dead monster (e.g. Slime
-                        // Boss waiting to split, DeadPendingSummon here) doesn't trigger Feed.
-                        if idx < monsters.len() && monsters[idx].state == MonsterState::Dead {
-                            apply_power(player_powers, "Strength", *amount as i32);
+                        if idx < monsters.len() {
+                            let m = &monsters[idx];
+                            // BGFeedAction: Dead always counts; HalfDead or 0-HP StillUp
+                            // counts iff the monster's LethalResponse declares counts_as_kill
+                            // (true for Darkling, Awakened One, Champ, Time Eater; false for Slime Boss).
+                            let counts_as_kill = match m.state {
+                                MonsterState::Dead => true,
+                                MonsterState::HalfDead => monster_db::lookup(&m.id)
+                                    .and_then(|info| info.lethal_response)
+                                    .is_some_and(|r| r.counts_as_kill),
+                                MonsterState::Alive => m.hp == 0
+                                    && monster_db::lookup(&m.id)
+                                        .and_then(|info| info.lethal_response)
+                                        .is_some_and(|r| r.counts_as_kill),
+                            };
+                            if counts_as_kill {
+                                apply_power(player_powers, "Strength", *amount as i32);
+                            }
                         }
                     }
                 }
@@ -3546,18 +3702,11 @@ impl GameState {
                 });
                 return EffectResult::Paused;
             }
-            Effect::XCost { per_energy, bonus, card_type } => {
-                let fixed_cost = match self.screen.last() {
-                    Some(Screen::Combat { player_powers, .. }) => power_db::cost_override(player_powers),
-                    _ => None,
-                };
-                if let Some(fixed) = fixed_cost {
+            Effect::XCost { per_energy, bonus, card_type, fixed_cost } => {
+                if let Some(spend) = *fixed_cost {
                     // BGXCostCardAction constructor (lines 82-88) & update() (lines 120-154):
-                    // while a CostOverrideFromAmount power (BGConfusionPower) is active
-                    // (amount > -1), exactEnergyCost = minEnergy = maxEnergy = amount and
-                    // dontExpendResources = false; the single choice executes immediately
-                    // without opening XCostSelect.
-                    let spend = fixed.max(0) as u8;
+                    // fixed_cost was captured at play time from CostOverrideFromAmount
+                    // (BGConfusionPower), before PlayerOnPlayAny reset it.
                     let reps = (spend as i16 + bonus).max(0);
                     let mut resolved_effects = Vec::new();
                     for _ in 0..reps {
@@ -3567,7 +3716,7 @@ impl GameState {
                     }
                     let mut sub_queue = std::collections::VecDeque::new();
                     if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
-                        play_card_effects(&resolved_effects, *card_type, target, player_powers, monsters, &mut sub_queue);
+                        play_card_effects(&resolved_effects, *card_type, target, player_powers, monsters, &mut sub_queue, CardPlayMode::XCostResolution);
                     }
                     for item in sub_queue.into_iter().rev() {
                         self.effect_queue.push_front(item);
@@ -3711,81 +3860,29 @@ impl GameState {
                 }
             }
             Effect::DamageFixedAll(amount) => {
-                let mut triggers: Vec<(u8, DamageResult)> = Vec::new();
-                if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
-                    for (i, monster) in monsters.iter_mut().enumerate() {
-                        if monster.state == MonsterState::Alive {
-                            let result = apply_damage_to_monster(monster, *amount as u16);
-                            // Not from an Attack card, so was_attacked stays false
-                            triggers.push((i as u8, result));
+                let num_monsters = match find_combat_in(&mut self.screen) {
+                    Some(Screen::Combat { monsters, .. }) => monsters.len(),
+                    _ => 0,
+                };
+                for i in 0..num_monsters {
+                    let mut result = DamageResult::no_op();
+                    if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
+                        if i < monsters.len() && monsters[i].state == MonsterState::Alive {
+                            result = apply_damage_to_monster(&mut monsters[i], *amount as u16);
                         }
                     }
-                }
-                for (idx, result) in &triggers {
-                    self.queue_monster_reactive_triggers(*idx, result, DamageKind::NonAttack);
+                    self.handle_monster_damage(i as u8, &result, DamageKind::NonAttack);
                 }
             }
             Effect::PlayLastDrawnFromHand => {
-                if let Some(Screen::Combat { hand, player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
-                    let card = if let Some(hc) = hand.pop() {
-                        hc.card
-                    } else {
-                        return EffectResult::Continue;
-                    };
-                    let info = card_db::lookup(&card.id);
-                    let has_target = info.map(|i| i.target.has_target()).unwrap_or(false);
-                    let is_power = info
-                        .map(|i| i.card_type == card_db::CardType::Power)
-                        .unwrap_or(false);
-                    let is_attack = info
-                        .map(|i| i.card_type == card_db::CardType::Attack)
-                        .unwrap_or(false);
-
-                    // BGBirdFacedUrn.onUseCard uses addToTop, resolving BEFORE card.use().
-                    let mut all_effects: Vec<Effect> = info
-                        .map(|i| {
-                            crate::relic_db::collect_relic_triggered_effects(
-                                power_db::Trigger::PlayerOnPlay { card_type: i.card_type },
-                                &self.relics,
-                            )
-                            .into_iter()
-                            .map(|(effect, _)| effect)
-                            .collect()
-                        })
-                        .unwrap_or_default();
-
-                    // Havoc (BGPlayDrawnCardAction) uses NewQueueCardAction(..., true), which does
-                    // NOT set freeToPlayOnce in vanilla StS — so BGWristBlade only applies if the
-                    // card itself has costForTurn == 0 (free_to_play = false).
-                    let base_cost = info.map_or(card.cost, |i| i.effective_cost(card.upgraded));
-                    let attack_bonus = attack_relic_bonus(&self.relics, &card, base_cost, false);
-                    if let Some(card_effects) = info.map(|i| i.effective_effects(card.upgraded)) {
-                        all_effects.extend(
-                            card_effects.iter().map(|e| apply_attack_relic_bonus(e, attack_bonus)),
-                        );
-                    }
-
-                    if is_attack {
-                        all_effects.push(make_tick_down_attack_powers_effect(player_powers, monsters));
-                        all_effects.push(Effect::ConsumeAkabeko);
-                    }
-
-                    if !is_power {
-                        all_effects.push(Effect::DisposeCard {
-                            card: card.clone(),
-                            exhaust: true,
-                            rebound: false,
-                        });
-                    }
-
-                    if has_target {
-                        if self.push_target_select_or_resolve(TargetReason::Card(card.clone()), all_effects) {
-                            return EffectResult::Paused;
-                        }
-                    } else {
-                        for effect in all_effects.into_iter().rev() {
-                            self.effect_queue.push_front((effect, ResolvedTarget::NoTarget));
-                        }
+                let card = if let Some(Screen::Combat { hand, .. }) = find_combat_in(&mut self.screen) {
+                    hand.pop().map(|hc| hc.card)
+                } else {
+                    None
+                };
+                if let Some(card) = card {
+                    if self.play_autoplay_card(card, true) {
+                        return EffectResult::Paused;
                     }
                 }
             }
@@ -3877,7 +3974,10 @@ impl GameState {
                 if let ResolvedTarget::Monster(idx) = target {
                     let idx = idx as usize;
                     if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
-                        if idx < monsters.len() && monsters[idx].state == MonsterState::Alive {
+                        if idx < monsters.len()
+                            && monsters[idx].state == MonsterState::Alive
+                            && !power_db::has_modifier(power_db::PowerModifier::PreventBlockDecay, &monsters[idx].powers)
+                        {
                             monsters[idx].block = 0;
                         }
                     }
@@ -3929,6 +4029,8 @@ impl GameState {
                     state: MonsterState::Alive,
                     move_index: 0,
                     pattern: monster_db::MovePattern::default(),
+                    lethal_response_used: false,
+                    cannot_lose: false,
                 };
                 if let Some(info) = monster_db::lookup(id) {
                     monster.pattern = pattern;
@@ -3954,6 +4056,7 @@ impl GameState {
             }
             Effect::RollDie => {
                 let mut rolled = None;
+                let mut die_select = Vec::new();
                 if let Some(Screen::Combat {
                     die_roll, initial_die_roll, die_locked, rng, monsters, ..
                 }) = find_combat_in(&mut self.screen)
@@ -3962,7 +4065,7 @@ impl GameState {
                     *die_roll = Some(roll);
                     *initial_die_roll = Some(roll);
                     *die_locked = false;
-                    set_die_roll_moves(monsters, roll);
+                    die_select = set_die_roll_moves(monsters, roll);
                     rolled = Some(roll);
                 }
                 if let Some(roll) = rolled {
@@ -3973,6 +4076,10 @@ impl GameState {
                             ResolvedTarget::NoTarget,
                         ));
                     }
+                }
+                // BGSnecko.dieMove uses addToTop, resolving before BGLockInRollAction.
+                for item in die_select.into_iter().rev() {
+                    self.effect_queue.push_front(item);
                 }
             }
             Effect::RerollDie => {
@@ -3987,6 +4094,7 @@ impl GameState {
                 self.effect_queue.push_front((Effect::RollDie, ResolvedTarget::NoTarget));
             }
             Effect::LockInDieRoll { roll, forced } => {
+                let mut die_select = Vec::new();
                 let (already_locked, initial) = if let Some(Screen::Combat {
                     die_locked, die_roll, initial_die_roll, monsters, ..
                 }) = find_combat_in(&mut self.screen)
@@ -3997,7 +4105,7 @@ impl GameState {
                         let initial = initial_die_roll.or(*die_roll).unwrap_or(*roll);
                         if *die_roll != Some(*roll) {
                             *die_roll = Some(*roll);
-                            set_die_roll_moves(monsters, *roll);
+                            die_select = set_die_roll_moves(monsters, *roll);
                         }
                         *die_locked = true;
                         (false, initial)
@@ -4084,6 +4192,11 @@ impl GameState {
                 }
 
                 for item in to_front.into_iter().rev() {
+                    self.effect_queue.push_front(item);
+                }
+                // Die-select effects from changing the die (TheDie.tentativeRoll -> DieMoveAction)
+                // resolve before die-relic activation (BGLockInRollAction).
+                for item in die_select.into_iter().rev() {
                     self.effect_queue.push_front(item);
                 }
             }
@@ -4447,9 +4560,13 @@ impl GameState {
                 return EffectResult::Paused;
             }
             Effect::SetDieRoll(value) => {
+                let mut die_select = Vec::new();
                 if let Some(Screen::Combat { die_roll, monsters, .. }) = find_combat_in(&mut self.screen) {
                     *die_roll = Some(*value);
-                    set_die_roll_moves(monsters, *value);
+                    die_select = set_die_roll_moves(monsters, *value);
+                }
+                for item in die_select.into_iter().rev() {
+                    self.effect_queue.push_front(item);
                 }
                 // Consume the Gambler's Brew
                 if let Some(slot) = self.potions.iter().position(|p| {
@@ -4493,11 +4610,100 @@ impl GameState {
                 }
                 return EffectResult::Paused;
             }
+            Effect::TriggerPlayerOnPlayAny => {
+                if let Some(Screen::Combat { player_powers, .. }) = find_combat_in(&mut self.screen) {
+                    let triggered = power_db::collect_triggered_effects(
+                        power_db::Trigger::PlayerOnPlayAny,
+                        player_powers,
+                        ResolvedTarget::Player,
+                    );
+                    // Runs synchronously inside AbstractPlayer.useCard (triggerOnOtherCardPlayed)
+                    // BEFORE the card's own queued effects.
+                    for entry in triggered.back.into_iter().rev() {
+                        self.effect_queue.push_front(entry);
+                    }
+                    for entry in triggered.front.into_iter().rev() {
+                        self.effect_queue.push_front(entry);
+                    }
+                }
+            }
+            Effect::TriggerPlayerAfterPlay => {
+                if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                    let triggered = power_db::collect_all_triggered_effects(
+                        power_db::Trigger::PlayerAfterPlay,
+                        player_powers,
+                        monsters,
+                    );
+                    // Runs in UseCardAction.update() immediately after this card/copy's effects
+                    // (before any repeated copy or DisposeCard).
+                    for entry in triggered.back.into_iter().rev() {
+                        self.effect_queue.push_front(entry);
+                    }
+                    for entry in triggered.front.into_iter().rev() {
+                        self.effect_queue.push_front(entry);
+                    }
+                }
+            }
+            Effect::EndOfRound => {
+                if let Some(Screen::Combat { player_powers, monsters, .. }) = find_combat_in(&mut self.screen) {
+                    let triggered = power_db::collect_all_triggered_effects(
+                        power_db::Trigger::EndOfRound,
+                        player_powers,
+                        monsters,
+                    );
+                    queue_triggered(&mut self.effect_queue, triggered);
+                }
+            }
+            Effect::SetMonsterMove(move_idx) => {
+                if let ResolvedTarget::Monster(idx) = target {
+                    let idx = idx as usize;
+                    if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
+                        if idx < monsters.len()
+                            && matches!(monsters[idx].state, MonsterState::Alive | MonsterState::HalfDead)
+                        {
+                            monsters[idx].move_index = *move_idx;
+                            if let Some(info) = monster_db::lookup(&monsters[idx].id) {
+                                let actual_move = monster_db::resolve_move_index(monsters[idx].pattern, *move_idx);
+                                update_monster_display(&mut monsters[idx], info, actual_move);
+                            }
+                        }
+                    }
+                }
+            }
+            Effect::MonsterHeal(amount) => {
+                if let ResolvedTarget::Monster(idx) = target {
+                    let idx = idx as usize;
+                    if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
+                        if idx < monsters.len() && monsters[idx].state == MonsterState::Alive {
+                            monsters[idx].hp = monsters[idx].hp.saturating_add(*amount).min(monsters[idx].max_hp);
+                        }
+                    }
+                }
+            }
+            Effect::ReviveMonster(hp) => {
+                if let ResolvedTarget::Monster(idx) = target {
+                    let idx = idx as usize;
+                    if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
+                        if idx < monsters.len() && monsters[idx].state == MonsterState::HalfDead {
+                            monsters[idx].state = MonsterState::Alive;
+                            monsters[idx].hp = (*hp).min(monsters[idx].max_hp);
+                        }
+                    }
+                }
+            }
+            Effect::ClearMonsterCannotLose => {
+                if let ResolvedTarget::Monster(idx) = target {
+                    let idx = idx as usize;
+                    if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
+                        if idx < monsters.len() {
+                            monsters[idx].cannot_lose = false;
+                        }
+                    }
+                }
+            }
             Effect::MonsterDeath(monster_idx) => {
                 let idx = *monster_idx as usize;
                 if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
-                    // DeadPendingSummon monsters resolve their death triggers on the
-                    // next monster turn (see execute_monster_turns).
                     if idx < monsters.len() && monsters[idx].state == MonsterState::Dead {
                         // Fire on-death triggers (e.g. SporeCloud)
                         let triggered = power_db::collect_triggered_effects(
@@ -4506,7 +4712,6 @@ impl GameState {
                             ResolvedTarget::Monster(*monster_idx),
                         );
                         queue_triggered(&mut self.effect_queue, triggered);
-                        monsters[idx].state = MonsterState::Dead;
                     }
                 }
             }
@@ -4806,40 +5011,37 @@ impl GameState {
     }
 
     fn queue_monster_turns(&mut self) {
-        // A DeadPendingSummon monster's move this turn is its summon (Slime Boss's split):
-        // queue its on-death triggers (spawns, then MonsterEscape → Dead). Spawned monsters
-        // join after this turn's moves are queued, so they first act next turn. A monster
-        // that dies during this monster turn summons on the following one.
-        if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
-            for (i, monster) in monsters.iter().enumerate() {
-                if monster.state == MonsterState::DeadPendingSummon {
-                    let triggered = power_db::collect_triggered_effects(
-                        power_db::Trigger::MonsterOnDeath,
-                        &monster.powers,
-                        ResolvedTarget::Monster(i as u8),
-                    );
-                    queue_triggered(&mut self.effect_queue, triggered);
-                }
-            }
-        }
-
         if let Some(Screen::Combat { monsters, player_powers, die_roll, turn, .. }) = find_combat_in(&mut self.screen) {
             let roll = die_roll.expect("die_roll must be set before EndTurn");
             let current_turn = *turn;
 
             for (i, monster) in monsters.iter_mut().enumerate() {
-                if monster.state != MonsterState::Alive {
+                if !matches!(monster.state, MonsterState::Alive | MonsterState::HalfDead) {
                     continue;
                 }
 
                 let monster_idx = i as u8;
+                let is_alive = monster.state == MonsterState::Alive;
 
                 if let Some(info) = monster_db::lookup(&monster.id) {
                     // 1. Decay monster block at start of turn
-                    push_before_turn_barrier(&mut self.effect_queue, (Effect::DecayMonsterBlock, ResolvedTarget::Monster(monster_idx)));
+                    if is_alive {
+                        push_before_turn_barrier(&mut self.effect_queue, (Effect::DecayMonsterBlock, ResolvedTarget::Monster(monster_idx)));
 
-                    // 2. Queue current move effects
-                    let move_idx = monster_db::resolve_move_index(info.pattern, monster.move_index) as usize;
+                        // 2. Monster start-of-turn power triggers (e.g., BGBeatOfDeathPower.atStartOfTurn)
+                        let start_triggered = power_db::collect_triggered_effects(
+                            power_db::Trigger::MonsterStartOfTurn,
+                            &monster.powers,
+                            ResolvedTarget::Monster(monster_idx),
+                        );
+                        queue_triggered(&mut self.effect_queue, start_triggered);
+                    }
+
+                    // 3. Queue current move effects (both Alive and HalfDead monsters execute
+                    // their set move, matching the mod: Slime Boss split, Awakened One rebirth,
+                    // Darkling regrow). Every move effect routes generically with the acting
+                    // monster as target, except Damage which becomes DamageToPlayer.
+                    let move_idx = monster_db::resolve_move_index(monster.pattern, monster.move_index) as usize;
                     if let Some(monster_move) = info.moves.get(move_idx) {
                         let is_attack = monster_move.effects.iter().any(|e| matches!(e, Effect::Damage(_)));
 
@@ -4855,20 +5057,11 @@ impl GameState {
                                         (Effect::DamageToPlayer { base: *base, monster_index: monster_idx }, ResolvedTarget::Player),
                                     );
                                 }
-                                Effect::MonsterBlock(_) | Effect::ApplyPower { .. } => {
-                                    push_before_turn_barrier(&mut self.effect_queue, (effect.clone(), ResolvedTarget::Monster(monster_idx)));
-                                }
-                                Effect::AddCardToPile { .. } => {
-                                    push_before_turn_barrier(&mut self.effect_queue, (effect.clone(), ResolvedTarget::NoTarget));
-                                }
-                                Effect::MonsterEscape => {
-                                    push_before_turn_barrier(&mut self.effect_queue, (effect.clone(), ResolvedTarget::Monster(monster_idx)));
-                                }
-                                Effect::StealGold(_) | Effect::SpawnMonster { .. } => {
-                                    push_before_turn_barrier(&mut self.effect_queue, (effect.clone(), ResolvedTarget::NoTarget));
-                                }
-                                _ => {
-                                    panic!("Unexpected effect in monster move: {:?}", effect);
+                                other => {
+                                    push_before_turn_barrier(
+                                        &mut self.effect_queue,
+                                        (other.clone(), ResolvedTarget::Monster(monster_idx)),
+                                    );
                                 }
                             }
                         }
@@ -4882,22 +5075,27 @@ impl GameState {
                         }
                     }
 
-                    // 3. Queue monster EndOfTurn power triggers (e.g., Ritual → Strength)
-                    let triggered = power_db::collect_triggered_effects(
-                        power_db::Trigger::MonsterEndOfTurn,
-                        &monster.powers,
-                        ResolvedTarget::Monster(monster_idx),
-                    );
-                    queue_triggered(&mut self.effect_queue, triggered);
+                    if is_alive {
+                        // 4. Queue monster EndOfTurn power triggers (e.g., Ritual → Strength)
+                        let triggered = power_db::collect_triggered_effects(
+                            power_db::Trigger::MonsterEndOfTurn,
+                            &monster.powers,
+                            ResolvedTarget::Monster(monster_idx),
+                        );
+                        queue_triggered(&mut self.effect_queue, triggered);
 
-                    // 4. Determine next move
-                    let next_idx = monster_db::next_move(monster.pattern, roll, current_turn + 1, monster.move_index);
-                    monster.move_index = next_idx;
-                    let actual_move = monster_db::resolve_move_index(monster.pattern, next_idx);
-                    update_monster_display(monster, info, actual_move);
+                        // 5. Determine next move
+                        let next_idx = monster_db::next_move(monster.pattern, roll, current_turn + 1, monster.move_index);
+                        monster.move_index = next_idx;
+                        let actual_move = monster_db::resolve_move_index(monster.pattern, next_idx);
+                        update_monster_display(monster, info, actual_move);
+                    }
                 }
             }
         }
+
+        // 6. EndOfRound triggers (after all monsters act, before the player's next turn).
+        push_before_turn_barrier(&mut self.effect_queue, (Effect::EndOfRound, ResolvedTarget::NoTarget));
     }
 
     fn finish_combat(&mut self) {
@@ -5868,17 +6066,32 @@ fn queue_triggered(
 }
 
 /// Die-controlled monsters take the move for the turn's roll, as soon as the die is rolled
-/// or changed (the mod's `TheDie.setMonsterMoves`).
-fn set_die_roll_moves(monsters: &mut [crate::types::Monster], roll: u8) {
-    for monster in monsters.iter_mut().filter(|m| m.state == MonsterState::Alive) {
+/// or changed (the mod's `TheDie.setMonsterMoves` -> `DieMoveAction` -> `dieMove`).
+/// Returns any `die_select_effects` declared on `MonsterInfo` for the selected moves, to be
+/// queued to the front (`addToTop`, matching `BGSnecko.dieMove`).
+fn set_die_roll_moves(monsters: &mut [crate::types::Monster], roll: u8) -> Vec<(Effect, ResolvedTarget)> {
+    let mut die_select = Vec::new();
+    for (i, monster) in monsters.iter_mut().enumerate() {
+        if monster.state != MonsterState::Alive {
+            continue;
+        }
         if !matches!(monster.pattern, monster_db::MovePattern::DieRoll2(_) | monster_db::MovePattern::DieRoll3(_)) {
             continue;
         }
         if let Some(info) = monster_db::lookup(&monster.id) {
-            monster.move_index = monster_db::next_move(monster.pattern, roll, 0, 0);
-            update_monster_display(monster, info, monster.move_index);
+            let move_idx = monster_db::next_move(monster.pattern, roll, 0, 0);
+            monster.move_index = move_idx;
+            update_monster_display(monster, info, move_idx);
+            for &(target_move, effects) in info.die_select_effects {
+                if target_move == move_idx {
+                    for effect in effects {
+                        die_select.push((effect.clone(), ResolvedTarget::Monster(i as u8)));
+                    }
+                }
+            }
         }
     }
+    die_select
 }
 
 /// Give each monster without a move pattern (unset, or not serialized) its default: the
@@ -5924,48 +6137,57 @@ fn update_monster_display(monster: &mut crate::types::Monster, info: &monster_db
 }
 
 struct DamageResult {
-    /// Monster lost HP (from any source).
-    took_damage: bool,
-    /// Monster reached 0 HP and is now gone.
-    died: bool,
+    /// Monster was hit by a damage effect (even if damage was 0 or fully blocked).
+    /// False if the target was already gone or ignored by an active `cannot_lose` window at 0 HP.
+    hit: bool,
+    /// Damage remaining after Block (passed to `onAttacked` / `MonsterOnDamaged` event value).
+    unblocked_damage: u16,
+    /// Actual HP lost (`hp_before - hp_after`).
+    hp_lost: u16,
+    /// Monster still has > 0 HP after the hit.
+    survived: bool,
+    /// Monster reached 0 HP and was not protected by `cannot_lose` (triggers lethal response or death).
+    reached_zero: bool,
     /// Monster's block was reduced to 0 by this damage.
     block_broken: bool,
 }
 
+impl DamageResult {
+    fn no_op() -> Self {
+        Self {
+            hit: false,
+            unblocked_damage: 0,
+            hp_lost: 0,
+            survived: false,
+            reached_zero: false,
+            block_broken: false,
+        }
+    }
+}
+
 /// Whether damage came from an Attack card or a non-attack source.
 /// Attack damage goes through the damage pipeline (Strength, Weak, Vulnerable)
-/// and triggers MonsterOnAttacked powers (e.g. Angry).
-/// Non-attack damage (from powers, status effects) only triggers MonsterOnDamaged (e.g. CurlUp).
+/// and triggers MonsterOnHit / MonsterOnAttacked / MonsterOnAttackedSurvived powers.
+/// Non-attack damage (from powers, status effects) only triggers MonsterOnDamaged (e.g. CurlUp, Shifting).
 enum DamageKind {
     Attack,
     NonAttack,
 }
 
-/// Whether a dying monster summons others (e.g. Slime Boss's BGSplit). Such a monster
-/// becomes DeadPendingSummon and performs the summon as its move on the next monster
-/// turn, as in the mod (the boss goes half-dead with a SPLIT intent). Other on-death
-/// triggers (e.g. BGSporeCloud) fire immediately via Effect::MonsterDeath.
-fn has_summon_on_death(powers: &[crate::types::Power]) -> bool {
-    powers.iter().any(|p| {
-        power_db::lookup(&p.id)
-            .map(|info| info.triggers.iter().any(|te| {
-                te.trigger == power_db::Trigger::MonsterOnDeath
-                    && te.effects.iter().chain(te.front_effects.iter())
-                        .any(|e| matches!(e, Effect::SpawnMonster { .. }))
-            }))
-            .unwrap_or(false)
-    })
-}
-
-/// Total HP of the monsters these powers summon on death (e.g. BGSplit), each
-/// scaled by `scale` as `Effect::SpawnMonster` will scale it.
-fn pending_summon_hp(powers: &[crate::types::Power], scale: f32) -> u32 {
-    powers
+/// Total HP of the monsters a half-dead monster's current move will summon
+/// (e.g. Slime Boss's Split move), each scaled by `scale` as `Effect::SpawnMonster`
+/// will scale it.
+fn pending_summon_hp(monster: &crate::types::Monster, scale: f32) -> u32 {
+    let Some(info) = monster_db::lookup(&monster.id) else {
+        return 0;
+    };
+    let move_idx = monster_db::resolve_move_index(monster.pattern, monster.move_index) as usize;
+    let Some(monster_move) = info.moves.get(move_idx) else {
+        return 0;
+    };
+    monster_move
+        .effects
         .iter()
-        .filter_map(|p| power_db::lookup(&p.id))
-        .flat_map(|info| info.triggers.iter())
-        .filter(|te| te.trigger == power_db::Trigger::MonsterOnDeath)
-        .flat_map(|te| te.effects.iter().chain(te.front_effects.iter()))
         .map(|e| match e {
             Effect::SpawnMonster { hp, .. } => scale_hp(*hp, scale) as u32,
             _ => 0,
@@ -5974,30 +6196,34 @@ fn pending_summon_hp(powers: &[crate::types::Power], scale: f32) -> u32 {
 }
 
 fn apply_damage_to_monster(monster: &mut crate::types::Monster, damage: u16) -> DamageResult {
+    // Champ / Time Eater "still up" window: while at 0 HP with cannot_lose active,
+    // further hits before their queued heal resolves do nothing and must not kill them.
+    if monster.cannot_lose && monster.hp == 0 {
+        return DamageResult::no_op();
+    }
     let hp_before = monster.hp;
     let had_block = monster.block > 0;
-    if damage <= monster.block {
+    let unblocked_damage = if damage <= monster.block {
         monster.block -= damage;
+        0
     } else {
         let remaining = damage - monster.block;
         monster.block = 0;
         monster.hp = monster.hp.saturating_sub(remaining);
-    }
-    let took_damage = monster.hp < hp_before;
+        remaining
+    };
+    let hp_lost = hp_before - monster.hp;
     let block_broken = had_block && monster.block == 0;
-    let died = monster.hp == 0 && monster.state == MonsterState::Alive;
-    if died {
-        if has_summon_on_death(&monster.powers) {
-            monster.state = MonsterState::DeadPendingSummon;
-            // Its next move is the summon (the mod's SPLIT, Intent.UNKNOWN), not its old move.
-            monster.intent = "UNKNOWN".to_string();
-            monster.damage = None;
-            monster.hits = 1;
-        } else {
-            monster.state = MonsterState::Dead;
-        }
+    let survived = monster.hp > 0;
+    let reached_zero = monster.hp == 0 && monster.state == MonsterState::Alive && !monster.cannot_lose;
+    DamageResult {
+        hit: true,
+        unblocked_damage,
+        hp_lost,
+        survived,
+        reached_zero,
+        block_broken,
     }
-    DamageResult { took_damage, died, block_broken }
 }
 
 fn get_power_amount(powers: &[crate::types::Power], power_id: &str) -> i32 {
@@ -6110,11 +6336,30 @@ fn apply_hand_select_action(
     }
 }
 
-/// Snapshot the current Weak/Vulnerable state and produce a TickDownAttackPowers
-/// effect for queuing after an attack resolves.
-/// Queue a card's effects, tick-down attack powers, and handle RepeatAttack.
-/// Used by both PlayCard (for normal cards) and XCostSelect resolution (for
-/// XCost cards once the energy spend is known).
+/// How a card is being queued into `play_card_effects`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardPlayMode {
+    /// Played directly from hand (`Action::PlayCard`): consumes RepeatAttack/RepeatSkill
+    /// and fires `TriggerPlayerOnPlayAny` before each copy.
+    FromHand,
+    /// Played for free by Havoc or Distilled Chaos: does not consume repeat powers,
+    /// fires `TriggerPlayerOnPlayAny` and `TriggerPlayerAfterPlay`.
+    AutoPlay,
+    /// Resolving an X-cost card after its energy spend is known (`Effect::XCost` with
+    /// `fixed_cost` or `Screen::XCostSelect`): consumes repeat powers, skips
+    /// `TriggerPlayerOnPlayAny` on the first copy (already fired when the card was played).
+    XCostResolution,
+}
+
+/// Shared card-play queue builder used by every way of playing a card:
+/// - `Action::PlayCard` (from hand, including X-cost)
+/// - `Effect::XCost` / `Screen::XCostSelect` (post-energy-selection resolution)
+/// - `Effect::PlayLastDrawnFromHand` (Havoc) & `Action::PickAutoPlay` (Distilled Chaos)
+///
+/// Fires `TriggerPlayerOnPlayAny` before each copy's effects and `TriggerPlayerAfterPlay`
+/// after each copy's effects (matching `BGDoubleAttackPower` / `BGBurstPower` playing a
+/// purged copy followed by the original card, both of which invoke `UseCardAction.update()`'s
+/// `onAfterUseCard` before `purgeOnUse` returns).
 fn play_card_effects(
     effects: &[Effect],
     card_type: card_db::CardType,
@@ -6122,22 +6367,40 @@ fn play_card_effects(
     player_powers: &mut Vec<crate::types::Power>,
     monsters: &[crate::types::Monster],
     effect_queue: &mut std::collections::VecDeque<(Effect, ResolvedTarget)>,
+    mode: CardPlayMode,
 ) {
+    let allow_repeat = matches!(mode, CardPlayMode::FromHand | CardPlayMode::XCostResolution);
+    let skip_first_on_play_any = matches!(mode, CardPlayMode::XCostResolution);
     let has_xcost = effects.iter().any(|e| matches!(e, Effect::XCost { .. }));
 
     if has_xcost {
-        // XCost effects need energy selection before they can resolve.
-        // Queue the raw effects; tick-down and RepeatAttack will be handled
-        // when play_card_effects is called again with resolved effects.
+        // Capture CostOverrideFromAmount (BGConfusionPower) at play time BEFORE
+        // TriggerPlayerOnPlayAny resets Confusion to -1 (`BGXCostCardAction` constructor).
+        let captured_fixed_cost = power_db::cost_override(player_powers).map(|c| c.max(0) as u8);
+        if !skip_first_on_play_any {
+            effect_queue.push_back((Effect::TriggerPlayerOnPlayAny, ResolvedTarget::NoTarget));
+        }
+        // Queue the raw effects with captured fixed_cost; repeat, tick-down, and
+        // TriggerPlayerAfterPlay are handled when play_card_effects is called again
+        // with the resolved effects.
         for effect in effects {
-            effect_queue.push_back((effect.clone(), target));
+            let mapped = match effect {
+                Effect::XCost { per_energy, bonus, card_type, .. } => Effect::XCost {
+                    per_energy,
+                    bonus: *bonus,
+                    card_type: *card_type,
+                    fixed_cost: captured_fixed_cost,
+                },
+                other => other.clone(),
+            };
+            effect_queue.push_back((mapped, target));
         }
         return;
     }
 
     let is_attack = card_type == card_db::CardType::Attack;
     let is_skill = card_type == card_db::CardType::Skill;
-    let repeat_count = if is_attack {
+    let repeat_count = if allow_repeat && is_attack {
         if let Some(repeat_power_id) = power_db::find_active_modifier(
             power_db::PowerModifier::RepeatAttack,
             player_powers,
@@ -6147,7 +6410,7 @@ fn play_card_effects(
         } else {
             1
         }
-    } else if is_skill {
+    } else if allow_repeat && is_skill {
         if let Some(repeat_power_id) = power_db::find_active_modifier(
             power_db::PowerModifier::RepeatSkill,
             player_powers,
@@ -6161,7 +6424,10 @@ fn play_card_effects(
         1
     };
 
-    for _ in 0..repeat_count {
+    for copy_idx in 0..repeat_count {
+        if !(skip_first_on_play_any && copy_idx == 0) {
+            effect_queue.push_back((Effect::TriggerPlayerOnPlayAny, ResolvedTarget::NoTarget));
+        }
         for effect in effects {
             effect_queue.push_back((effect.clone(), target));
         }
@@ -6169,6 +6435,7 @@ fn play_card_effects(
             effect_queue.push_back((make_tick_down_attack_powers_effect(player_powers, monsters), target));
             effect_queue.push_back((Effect::ConsumeAkabeko, ResolvedTarget::NoTarget));
         }
+        effect_queue.push_back((Effect::TriggerPlayerAfterPlay, ResolvedTarget::NoTarget));
     }
 }
 
@@ -6412,6 +6679,7 @@ mod batch0_tests {
             "BGTrigger2DieAbilityPower",
             "BGTriggerAnyDieAbilityPower",
             "BGTriggerCharonsAshesPower",
+            "BGVulnerable",
             "BGWeakened",
             "Barricade",
             "Blur",
@@ -6423,6 +6691,7 @@ mod batch0_tests {
             "Metallicize",
             "NoDrawPower",
             "Ritual",
+            "Strength",
         ];
         assert_eq!(power_db::all_power_ids(), expected);
     }
@@ -6827,5 +7096,934 @@ mod batch0_tests {
         let actions_neg = state_neg.available_actions();
         assert!(!actions_neg.iter().any(|a| matches!(a, Action::PlayCard { .. })));
         assert_eq!(actions_neg, vec![Action::EndTurn]);
+    }
+}
+
+#[cfg(test)]
+mod batch1_tests {
+    use super::*;
+    use crate::screen::HandCard;
+    use crate::types::{Card, Monster, MonsterState, Potion, Power};
+
+    fn make_card(id: &str) -> Card {
+        let info = card_db::lookup(id).expect("card in card_db");
+        let card_type = match info.card_type {
+            card_db::CardType::Attack => "ATTACK",
+            card_db::CardType::Skill => "SKILL",
+            card_db::CardType::Power => "POWER",
+            card_db::CardType::Status => "STATUS",
+            card_db::CardType::Curse => "CURSE",
+        };
+        Card {
+            id: id.to_string(),
+            name: id.to_string(),
+            cost: info.cost,
+            card_type: card_type.to_string(),
+            upgraded: false,
+        }
+    }
+
+    fn make_monster(id: &str, hp: u16, max_hp: u16, block: u16, powers: Vec<Power>) -> Monster {
+        let pattern = monster_db::lookup(id)
+            .map(|i| i.pattern)
+            .unwrap_or_default();
+        Monster {
+            id: id.to_string(),
+            name: id.to_string(),
+            hp,
+            max_hp,
+            block,
+            intent: "ATTACK".to_string(),
+            damage: Some(1),
+            hits: 1,
+            powers,
+            state: MonsterState::Alive,
+            move_index: 0,
+            pattern,
+            lethal_response_used: false,
+            cannot_lose: false,
+        }
+    }
+
+    fn combat_state(
+        hand: Vec<HandCard>,
+        draw_pile: Vec<Card>,
+        monsters: Vec<Monster>,
+        energy: u8,
+        player_block: u16,
+        player_powers: Vec<Power>,
+    ) -> GameState {
+        let json = serde_json::json!({
+            "hp": 20,
+            "max_hp": 20,
+            "gold": 0,
+            "floor": 1,
+            "act": 1,
+            "ascension": 0,
+            "deck": [],
+            "relics": [],
+            "potions": [null, null],
+            "actions": [],
+            "screen": {
+                "type": "combat",
+                "encounter": "BoardGame:Cultist",
+                "monsters": monsters,
+                "hand": hand,
+                "draw_pile": draw_pile,
+                "discard_pile": [],
+                "exhaust_pile": [],
+                "player_block": player_block,
+                "player_energy": energy,
+                "player_powers": player_powers,
+                "turn": 1,
+                "die_roll": 3,
+                "die_locked": true
+            }
+        });
+        let mut s = GameState::from_json(&json.to_string()).expect("valid combat json");
+        // Keep exact patterns from monsters (from_json restores monster_db patterns for non-die monsters)
+        if let Screen::Combat { rng, .. } = s.current_screen_mut() {
+            *rng = crate::rng::Rng::from_seed(42);
+        }
+        s
+    }
+
+    fn play_card_action(state: &GameState, card_id: &str, target_idx: Option<u8>) -> Action {
+        state
+            .available_actions()
+            .into_iter()
+            .find(|a| {
+                matches!(
+                    a,
+                    Action::PlayCard { card, target_index, .. }
+                    if card.id == card_id && *target_index == target_idx
+                )
+            })
+            .unwrap_or_else(|| panic!("no PlayCard action for {} (target {:?})", card_id, target_idx))
+    }
+
+    fn player_power_amt(state: &GameState, power_id: &str) -> Option<i32> {
+        match state.current_screen() {
+            Screen::Combat { player_powers, .. } => {
+                player_powers.iter().find(|p| p.id == power_id).map(|p| p.amount)
+            }
+            _ => None,
+        }
+    }
+
+    fn monster_power_amt(state: &GameState, idx: usize, power_id: &str) -> Option<i32> {
+        match state.current_screen() {
+            Screen::Combat { monsters, .. } => {
+                monsters[idx].powers.iter().find(|p| p.id == power_id).map(|p| p.amount)
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn trigger_player_on_play_any_fires_before_card_effects_and_captures_xcost_confusion() {
+        // Derived from AbstractPower.onAfterCardPlayed (called synchronously from
+        // CardGroup.triggerOnOtherCardPlayed inside AbstractPlayer.useCard BEFORE
+        // card.use() actions execute), BGConfusionPower.onAfterCardPlayed, and
+        // BGXCostCardAction constructor (lines 82-88).
+
+        // 1. Runs BEFORE card's own effects, and ONLY on player powers:
+        // Player has __test_on_play_any_block(2) and 0 Block; monster also has
+        // __test_on_play_any_block(5) (must be ignored). Playing BGBodySlam deals
+        // damage equal to current Block -> gains 2 Block first, then deals 2 damage.
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGBody Slam"), cost_override: None }],
+            vec![],
+            vec![make_monster(
+                "BGCultist",
+                10,
+                10,
+                0,
+                vec![Power { id: "__test_on_play_any_block".into(), amount: 5 }],
+            )],
+            3,
+            0,
+            vec![Power { id: "__test_on_play_any_block".into(), amount: 2 }],
+        );
+        let act = play_card_action(&s, "BGBody Slam", Some(0));
+        s.apply(&act);
+        if let Screen::Combat { player_block, monsters, .. } = s.current_screen() {
+            assert_eq!(*player_block, 2, "only player power fires PlayerOnPlayAny");
+            assert_eq!(monsters[0].hp, 8, "Body Slam sees the 2 Block gained before its damage");
+        } else {
+            panic!("expected Combat screen");
+        }
+
+        // 2. X-cost card under Confusion (__test_confusion resets to -1 on PlayerOnPlayAny):
+        // fixed_cost = 2 is captured at play time before PlayerOnPlayAny resets Confusion to -1,
+        // so BGWhirlwind executes immediately without XCostSelect, hits 2 times (10 -> 8 HP),
+        // spends 2 energy (3 -> 1), and Confusion ends at -1.
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGWhirlwind"), cost_override: None }],
+            vec![],
+            vec![make_monster("BGCultist", 10, 10, 0, vec![])],
+            3,
+            0,
+            vec![Power { id: "__test_confusion".into(), amount: 2 }],
+        );
+        let act = play_card_action(&s, "BGWhirlwind", None);
+        s.apply(&act);
+        assert!(
+            matches!(s.current_screen(), Screen::Combat { .. }),
+            "X-cost under Confusion should not pause on XCostSelect"
+        );
+        if let Screen::Combat { player_energy, monsters, .. } = s.current_screen() {
+            assert_eq!(*player_energy, 1);
+            assert_eq!(monsters[0].hp, 8);
+        }
+        assert_eq!(
+            player_power_amt(&s, "__test_confusion"),
+            Some(-1),
+            "BGConfusionPower.onAfterCardPlayed resets amount to -1"
+        );
+    }
+
+    #[test]
+    fn trigger_player_after_play_fires_after_effects_on_player_and_monsters_and_repeats_twice() {
+        // Derived from UseCardAction.update() (calls onAfterUseCard on player & monster powers
+        // BEFORE `if (targetCard.purgeOnUse) return;`), BGDoubleAttackPower.onAboutToUseCard,
+        // BGBurstPower.onAboutToUseCard, and BGTimeWarpPower.onAfterUseCard.
+
+        // 1. Runs AFTER card's own effects (Body Slam at 0 Block deals 0, then PlayerAfterPlay gives 2 Block)
+        //    and fires on BOTH player and monster powers.
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGBody Slam"), cost_override: None }],
+            vec![],
+            vec![make_monster(
+                "BGCultist",
+                10,
+                10,
+                0,
+                vec![Power { id: "__test_after_play_monster_str".into(), amount: 1 }],
+            )],
+            3,
+            0,
+            vec![Power { id: "__test_after_play_block".into(), amount: 2 }],
+        );
+        let act = play_card_action(&s, "BGBody Slam", Some(0));
+        s.apply(&act);
+        if let Screen::Combat { player_block, monsters, .. } = s.current_screen() {
+            assert_eq!(monsters[0].hp, 10, "Body Slam ran before PlayerAfterPlay granted Block");
+            assert_eq!(*player_block, 2, "PlayerAfterPlay granted 2 Block after Body Slam");
+        }
+        assert_eq!(
+            monster_power_amt(&s, 0, "Strength"),
+            Some(1),
+            "monster power also receives PlayerAfterPlay"
+        );
+
+        // 2. Repeated Attack (BGDoubleAttack) & repeated Skill (BGBurst) each fire PlayerAfterPlay TWICE,
+        //    and X-cost card via XCostSelect fires PlayerAfterPlay once.
+        let mut s = combat_state(
+            vec![
+                HandCard { card: make_card("BGStrike_R"), cost_override: None },
+                HandCard { card: make_card("BGDefend_R"), cost_override: None },
+                HandCard { card: make_card("BGWhirlwind"), cost_override: None },
+            ],
+            vec![],
+            vec![make_monster("BGCultist", 20, 20, 0, vec![])],
+            5,
+            0,
+            vec![
+                Power { id: "__test_after_play_countdown".into(), amount: 5 },
+                Power { id: "BGDoubleAttack".into(), amount: 1 },
+                Power { id: "BGBurst".into(), amount: 1 },
+            ],
+        );
+
+        let play_strike = play_card_action(&s, "BGStrike_R", Some(0));
+        s.apply(&play_strike);
+        assert_eq!(
+            player_power_amt(&s, "__test_after_play_countdown"),
+            Some(3),
+            "BGDoubleAttack plays copiedCard + originalCard -> onAfterUseCard fires twice (5 -> 3)"
+        );
+
+        let play_defend = play_card_action(&s, "BGDefend_R", None);
+        s.apply(&play_defend);
+        assert_eq!(
+            player_power_amt(&s, "__test_after_play_countdown"),
+            Some(1),
+            "BGBurst plays copiedCard + originalCard -> onAfterUseCard fires twice (3 -> 1)"
+        );
+
+        // Play X-cost Whirlwind via XCostSelect (choose 1 energy) -> countdown 1 -> 0.
+        let play_ww = play_card_action(&s, "BGWhirlwind", None);
+        s.apply(&play_ww);
+        assert!(matches!(s.current_screen(), Screen::XCostSelect { .. }));
+        s.apply(&Action::PickChoice { choice_index: 1, label: "1".into() });
+        assert_eq!(
+            player_power_amt(&s, "__test_after_play_countdown"),
+            Some(0),
+            "X-cost card fires PlayerAfterPlay once after energy choice (1 -> 0)"
+        );
+    }
+
+    #[test]
+    fn trigger_card_play_triggers_fire_for_havoc_and_distilled_chaos() {
+        // Derived from AbstractPlayer.useCard (triggerOnOtherCardPlayed + UseCardAction.update)
+        // reached via BGPlayDrawnCardAction (Havoc) and BGDistilledChaos.
+
+        // 1. Havoc playing a targeted Body Slam (2 monsters -> pauses on TargetSelect):
+        //    - Havoc fires PlayerOnPlayAny (+2 Block, total 2) and PlayerAfterPlay (countdown 5 -> 4).
+        //    - Body Slam played by Havoc fires PlayerOnPlayAny (+2 Block, total 4) BEFORE Body Slam
+        //      deals 4 damage (10 -> 6 HP), and fires PlayerAfterPlay (countdown 4 -> 3).
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGHavoc"), cost_override: None }],
+            vec![make_card("BGBody Slam")],
+            vec![
+                make_monster("BGCultist", 10, 10, 0, vec![]),
+                make_monster("BGCultist", 10, 10, 0, vec![]),
+            ],
+            3,
+            0,
+            vec![
+                Power { id: "__test_on_play_any_block".into(), amount: 2 },
+                Power { id: "__test_after_play_countdown".into(), amount: 5 },
+            ],
+        );
+        let play_havoc = play_card_action(&s, "BGHavoc", None);
+        s.apply(&play_havoc);
+        assert!(matches!(s.current_screen(), Screen::TargetSelect { .. }));
+        let pick_target = s
+            .available_actions()
+            .into_iter()
+            .find(|a| matches!(a, Action::PickTarget { target_index: 0, .. }))
+            .expect("PickTarget action for monster 0");
+        s.apply(&pick_target);
+        if let Screen::Combat { player_block, monsters, .. } = s.current_screen() {
+            assert_eq!(*player_block, 4, "PlayerOnPlayAny fired for Havoc (+2) and Body Slam (+2)");
+            assert_eq!(monsters[0].hp, 6, "Body Slam saw all 4 Block before dealing damage");
+        } else {
+            panic!("expected Combat screen");
+        }
+        assert_eq!(
+            player_power_amt(&s, "__test_after_play_countdown"),
+            Some(3),
+            "PlayerAfterPlay fired for both Havoc and the card played by Havoc (5 -> 3)"
+        );
+
+        // 2. Distilled Chaos playing 2 cards (1 untargeted Skill + 1 targeted Attack with 1 enemy):
+        let mut s = combat_state(
+            vec![],
+            vec![make_card("BGDefend_R"), make_card("BGBody Slam")],
+            vec![make_monster("BGCultist", 20, 20, 0, vec![])],
+            3,
+            0,
+            vec![
+                Power { id: "__test_on_play_any_block".into(), amount: 2 },
+                Power { id: "__test_after_play_countdown".into(), amount: 5 },
+            ],
+        );
+        s.potions[0] = Some(Potion {
+            id: "BoardGame:BGDistilledChaos".into(),
+            name: "Distilled Chaos".into(),
+        });
+        s.apply(&Action::UsePotion { slot: 0, label: "Distilled Chaos".into() });
+        assert!(matches!(s.current_screen(), Screen::AutoPlaySelect { .. }));
+        // Pick BGBodySlam (drawn first from top of draw_pile, index 0):
+        // PlayerOnPlayAny grants +2 Block BEFORE Body Slam deals 2 dmg (20 -> 18).
+        s.apply(&Action::PickAutoPlay { choice_index: 0, card: make_card("BGBody Slam") });
+        // Pick BGDefend_R (remaining card at index 0): +2 Block (OnPlayAny) + 1 Block (Defend).
+        s.apply(&Action::PickAutoPlay { choice_index: 0, card: make_card("BGDefend_R") });
+        if let Screen::Combat { player_block, monsters, .. } = s.current_screen() {
+            assert_eq!(monsters[0].hp, 18, "Body Slam via Distilled Chaos saw +2 Block from PlayerOnPlayAny");
+            assert_eq!(*player_block, 5, "2 (BodySlam OnPlayAny) + 2 (Defend OnPlayAny) + 1 (Defend)");
+        } else {
+            panic!("expected Combat screen");
+        }
+        assert_eq!(
+            player_power_amt(&s, "__test_after_play_countdown"),
+            Some(3),
+            "Distilled Chaos fired PlayerAfterPlay for both autoplayed cards (5 -> 3)"
+        );
+    }
+
+    #[test]
+    fn trigger_monster_on_hit_fires_when_fully_blocked_and_ignores_non_attack() {
+        // Derived from BGSpikerPower.onAttacked + SpikerReflectAction.update +
+        // BGSpikerProccedPower.onAfterUseCard:
+        // NORMAL damage triggers Spiker even if fully blocked (0 HP lost), applying
+        // the procced power via addToTop so PlayerAfterPlay deals thorns and removes it.
+        // Non-attack (THORNS / DamageFixed) does not trigger MonsterOnHit.
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGStrike_R"), cost_override: None }],
+            vec![],
+            vec![make_monster(
+                "BGCultist",
+                10,
+                10,
+                5,
+                vec![Power { id: "__test_spiker".into(), amount: 2 }],
+            )],
+            3,
+            0,
+            vec![],
+        );
+
+        // Fully blocked Strike (1 dmg vs 5 Block -> 0 HP lost): Spiker still reflects 2 thorns.
+        let act = play_card_action(&s, "BGStrike_R", Some(0));
+        s.apply(&act);
+        assert_eq!(s.hp, 18, "fully blocked attack triggers MonsterOnHit -> 2 thorns via PlayerAfterPlay");
+        assert_eq!(
+            player_power_amt(&s, "__test_spiker_procced"),
+            None,
+            "procced power removed by PlayerAfterPlay"
+        );
+        if let Screen::Combat { monsters, .. } = s.current_screen() {
+            assert_eq!(monsters[0].block, 4);
+            assert_eq!(monsters[0].hp, 10);
+        }
+
+        // Non-attack damage (DamageFixed / Combust) does NOT fire MonsterOnHit.
+        s.effect_queue.push_back((Effect::DamageFixed(1), ResolvedTarget::Monster(0)));
+        s.drain_effect_queue();
+        assert_eq!(s.hp, 18, "non-attack damage must not fire MonsterOnHit");
+        assert_eq!(player_power_amt(&s, "__test_spiker_procced"), None);
+    }
+
+    #[test]
+    fn trigger_monster_on_attacked_survived_and_event_value_shifting() {
+        // Derived from BGReactivePower.onAttacked (NORMAL damage > 0 && damage < currentHealth)
+        // and BGShiftingPower.onAttacked (any damageAmount > 0 -> player gains Block == damageAmount).
+
+        // Part A: BGReactivePower (MonsterOnAttackedSurvived -> +1 Strength)
+        let mut s = combat_state(
+            vec![
+                HandCard { card: make_card("BGStrike_R"), cost_override: None },
+                HandCard { card: make_card("BGBash"), cost_override: None },
+                HandCard { card: make_card("BGFeed"), cost_override: None },
+            ],
+            vec![],
+            vec![make_monster(
+                "BGCultist",
+                4,
+                10,
+                1,
+                vec![Power { id: "__test_reactive".into(), amount: 1 }],
+            )],
+            5,
+            0,
+            vec![],
+        );
+
+        // 1. Fully blocked Strike (1 dmg vs 1 Block -> 0 HP lost): does NOT fire.
+        let act = play_card_action(&s, "BGStrike_R", Some(0));
+        s.apply(&act);
+        assert_eq!(monster_power_amt(&s, 0, "Strength"), None);
+
+        // 2. Unblocked non-attack damage (DamageFixed 1, HP 4 -> 3): does NOT fire.
+        s.effect_queue.push_back((Effect::DamageFixed(1), ResolvedTarget::Monster(0)));
+        s.drain_effect_queue();
+        assert_eq!(monster_power_amt(&s, 0, "Strength"), None);
+
+        // 3. Unblocked Attack that monster survives (Bash 2 dmg, HP 3 -> 1): FIRES (+1 Strength).
+        let act = play_card_action(&s, "BGBash", Some(0));
+        s.apply(&act);
+        assert_eq!(monster_power_amt(&s, 0, "Strength"), Some(1));
+
+        // 4. Lethal Attack (Feed 3 dmg, HP 1 -> 0): does NOT fire (Strength stays 1).
+        // Add a second monster so combat stays open to inspect monster 0's powers.
+        if let Screen::Combat { monsters, .. } = s.current_screen_mut() {
+            monsters.push(make_monster("BGCultist", 10, 10, 0, vec![]));
+        }
+        let act = play_card_action(&s, "BGFeed", Some(0));
+        s.apply(&act);
+        assert_eq!(
+            monster_power_amt(&s, 0, "Strength"),
+            Some(1),
+            "lethal attack must not fire MonsterOnAttackedSurvived"
+        );
+
+        // Part B: BGShiftingPower (MonsterOnDamaged with EVENT_VALUE -> player gains Block == damage)
+        let mut s = combat_state(
+            vec![
+                HandCard { card: make_card("BGStrike_R"), cost_override: None },
+                HandCard { card: make_card("BGBludgeon"), cost_override: None },
+            ],
+            vec![],
+            vec![make_monster(
+                "BGCultist",
+                20,
+                20,
+                2,
+                vec![Power { id: "__test_shifting".into(), amount: 1 }],
+            )],
+            5,
+            0,
+            vec![],
+        );
+
+        // Fully blocked Strike (1 dmg vs 2 Block -> 0 unblocked): 0 Block gained.
+        let act = play_card_action(&s, "BGStrike_R", Some(0));
+        s.apply(&act);
+        if let Screen::Combat { player_block, .. } = s.current_screen() {
+            assert_eq!(*player_block, 0);
+        }
+
+        // Bludgeon (7 dmg vs remaining 1 Block -> 6 unblocked HP loss): player gains 6 Block.
+        let act = play_card_action(&s, "BGBludgeon", Some(0));
+        s.apply(&act);
+        if let Screen::Combat { player_block, .. } = s.current_screen() {
+            assert_eq!(*player_block, 6, "Shifting grants Block equal to unblocked attack damage (6)");
+        }
+
+        // Non-attack damage (DamageFixed 4 -> 4 HP loss): player gains +4 Block (6 -> 10).
+        s.effect_queue.push_back((Effect::DamageFixed(4), ResolvedTarget::Monster(0)));
+        s.drain_effect_queue();
+        if let Screen::Combat { player_block, .. } = s.current_screen() {
+            assert_eq!(*player_block, 10, "Shifting also fires on non-attack HP loss (+4 Block)");
+        }
+    }
+
+    #[test]
+    fn trigger_monster_dealt_damage_unblocked_not_thorns() {
+        // Derived from BGPainfulStabsPower.onInflictDamage:
+        // if (damageAmount > 0 && info.type != DamageType.THORNS) -> add 1 Dazed to draw pile.
+        let count_dazed = |s: &GameState| match s.current_screen() {
+            Screen::Combat { draw_pile, .. } => draw_pile.iter().filter(|c| c.id == "Dazed").count(),
+            _ => 0,
+        };
+
+        // 1. Fully blocked monster attack (JawWorm Chomp 3 dmg vs 5 Block): 0 Dazed.
+        let mut s = combat_state(
+            vec![],
+            vec![],
+            vec![make_monster(
+                "BGJawWorm",
+                10,
+                10,
+                0,
+                vec![Power { id: "__test_painful_stabs".into(), amount: -1 }],
+            )],
+            3,
+            5,
+            vec![],
+        );
+        s.effect_queue.push_back((Effect::DamageToPlayer { base: 3, monster_index: 0 }, ResolvedTarget::Player));
+        s.drain_effect_queue();
+        assert_eq!(count_dazed(&s), 0, "fully blocked attack must not fire MonsterDealtDamage");
+
+        // 2. Unblocked monster attack (3 dmg vs remaining 2 Block -> 1 unblocked): 1 Dazed.
+        s.effect_queue.push_back((Effect::DamageToPlayer { base: 3, monster_index: 0 }, ResolvedTarget::Player));
+        s.drain_effect_queue();
+        assert_eq!(count_dazed(&s), 1, "unblocked attack damage fires MonsterDealtDamage");
+
+        // 3. Thorns damage (Beat of Death / Sharp Hide) does NOT fire MonsterDealtDamage.
+        s.effect_queue.push_back((Effect::ThornsToPlayer(2), ResolvedTarget::Monster(0)));
+        s.drain_effect_queue();
+        assert_eq!(count_dazed(&s), 1, "thorns damage must not fire MonsterDealtDamage");
+
+        // 4. Intangible at 0 caps unblocked damage to 0 -> does NOT fire MonsterDealtDamage.
+        if let Screen::Combat { player_powers, .. } = s.current_screen_mut() {
+            player_powers.push(Power { id: "BGIntangible".into(), amount: 0 });
+        }
+        s.effect_queue.push_back((Effect::DamageToPlayer { base: 3, monster_index: 0 }, ResolvedTarget::Player));
+        s.drain_effect_queue();
+        assert_eq!(count_dazed(&s), 1, "Intangible-zeroed hit must not fire MonsterDealtDamage");
+    }
+
+    #[test]
+    fn trigger_monster_start_of_turn_before_move_and_end_of_round_after_moves() {
+        // Derived from BGBeatOfDeathPower.atStartOfTurn (before monster's move),
+        // BGZeroDamagePower.atEndOfRound (removed after all monsters act, before player's next turn),
+        // and BGOrbWalkerPower.atEndOfRound (monster gains Strength after acting).
+        let mut s = combat_state(
+            vec![],
+            vec![],
+            vec![make_monster(
+                "BGSpikeSlime_S", // Move 0: Tackle (1 dmg)
+                10,
+                10,
+                0,
+                vec![
+                    Power { id: "__test_monster_sot_str".into(), amount: 2 },
+                    Power { id: "__test_beat_of_death".into(), amount: 1 },
+                    Power { id: "__test_orb_walker_eor".into(), amount: 3 },
+                ],
+            )],
+            3,
+            0,
+            vec![Power { id: "__test_zero_damage_eor".into(), amount: -2 }],
+        );
+        s.hp = 20;
+
+        s.apply(&Action::EndTurn);
+
+        // Expected damage during monster turn:
+        // 1. MonsterStartOfTurn: +2 Strength (0 -> 2) and 1 Thorns (20 -> 19 HP) BEFORE Tackle.
+        // 2. Tackle (1 base + 2 Strength = 3 dmg, NOT +3 from EndOfRound yet): 19 -> 16 HP.
+        // 3. EndOfRound: removes player's __test_zero_damage_eor, and gives monster +3 Strength (2 -> 5).
+        assert_eq!(s.hp, 16, "1 thorns + (1 + 2 Str) Tackle = 4 total damage");
+        assert_eq!(
+            player_power_amt(&s, "__test_zero_damage_eor"),
+            None,
+            "EndOfRound removes player's BGZeroDamage-like power before next turn"
+        );
+        assert_eq!(
+            monster_power_amt(&s, 0, "Strength"),
+            Some(5),
+            "2 from MonsterStartOfTurn + 3 from EndOfRound (applied after Tackle)"
+        );
+    }
+
+    #[test]
+    fn lethal_still_up_once_survives_multi_hit_counts_for_feed_and_dies_second_time() {
+        // Derived from BGChamp.die / BGTimeEater.die (`cannotLose` until `CanLoseAction`,
+        // `phase2` once-only) and BGFeedAction.update (`!halfDead && currentHealth <= 0`).
+
+        // 1. Multi-hit past 0 HP: 3 HP monster hit by Whirlwind (spend 2, +2 Str -> two 3-dmg hits).
+        //    Hit 1 drops 3 -> 0, sets cannot_lose & queues heal(10)+Str(1)+ClearCannotLose+SetMove(1).
+        //    Hit 2 hits while at 0 HP with cannot_lose -> does nothing, must not kill or double-trigger.
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGWhirlwind"), cost_override: None }],
+            vec![],
+            vec![make_monster("__test_still_up_once", 3, 12, 0, vec![])],
+            3,
+            0,
+            vec![Power { id: "Strength".into(), amount: 2 }],
+        );
+        let act = play_card_action(&s, "BGWhirlwind", None);
+        s.apply(&act);
+        s.apply(&Action::PickChoice { choice_index: 2, label: "2".into() });
+
+        if let Screen::Combat { monsters, .. } = s.current_screen() {
+            assert_eq!(monsters[0].state, MonsterState::Alive);
+            assert_eq!(monsters[0].hp, 10, "healed to 10 (capped at max_hp 12), Hit 2 did nothing");
+            assert!(!monsters[0].cannot_lose, "ClearMonsterCannotLose cleared cannot_lose");
+            assert!(monsters[0].lethal_response_used);
+            assert_eq!(monsters[0].move_index, 1, "switched to Phase 2 move");
+            assert_eq!(monsters[0].damage, Some(5));
+        } else {
+            panic!("expected Combat screen");
+        }
+        assert_eq!(
+            monster_power_amt(&s, 0, "Strength"),
+            Some(1),
+            "lethal response fired exactly once despite second hit at 0 HP"
+        );
+
+        // 2. Second kill after once-only response -> dies for real and combat ends.
+        s.effect_queue.push_back((Effect::DamageFixed(10), ResolvedTarget::Monster(0)));
+        s.drain_effect_queue();
+        assert!(
+            matches!(s.current_screen(), Screen::GameOver { victory: true }),
+            "second kill must defeat the once-only still-up monster"
+        );
+
+        // 3. BGFeed triggers on Phase 1 drop to 0 HP (BGFeedAction.update line 44:
+        //    `currentHealth <= 0 && !halfDead`).
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGFeed"), cost_override: None }],
+            vec![],
+            vec![make_monster("__test_still_up_once", 3, 12, 0, vec![])],
+            3,
+            0,
+            vec![],
+        );
+        let act = play_card_action(&s, "BGFeed", Some(0));
+        s.apply(&act);
+        assert_eq!(
+            player_power_amt(&s, "Strength"),
+            Some(1),
+            "Feed grants Strength when dropping a still-up boss to 0 HP"
+        );
+        if let Screen::Combat { monsters, .. } = s.current_screen() {
+            assert_eq!(monsters[0].hp, 10);
+        }
+    }
+
+    #[test]
+    fn lethal_half_dead_once_clears_powers_revives_and_dies_second_time() {
+        // Derived from BGAwakenedOne.damage, BGAwakenedOne.takeTurn (case 3),
+        // BGAwakenedOne.changeState ("REBIRTH"), and BGFeedAction.update (line 43).
+        let mut s = combat_state(
+            vec![
+                HandCard { card: make_card("BGFeed"), cost_override: None },
+                HandCard { card: make_card("BGStrike_R"), cost_override: None },
+            ],
+            vec![],
+            vec![make_monster(
+                "__test_half_dead_once",
+                3,
+                10,
+                0,
+                vec![
+                    Power { id: "Strength".into(), amount: 2 },
+                    Power { id: "BGVulnerable".into(), amount: 1 },
+                ],
+            )],
+            3,
+            0,
+            vec![],
+        );
+
+        // Kill Form 1 with Feed: goes HalfDead, clears powers, sets Rebirth move, Feed triggers.
+        let act = play_card_action(&s, "BGFeed", Some(0));
+        s.apply(&act);
+        if let Screen::Combat { monsters, .. } = s.current_screen() {
+            assert_eq!(monsters[0].state, MonsterState::HalfDead);
+            assert!(monsters[0].powers.is_empty(), "clears_powers removes all powers");
+            assert_eq!(monsters[0].move_index, 1, "move set to Rebirth");
+            assert!(monsters[0].lethal_response_used);
+        } else {
+            panic!("combat must continue while monster is HalfDead");
+        }
+        assert_eq!(
+            player_power_amt(&s, "Strength"),
+            Some(1),
+            "BGFeedAction counts HalfDead Awakened One as a kill"
+        );
+        // HalfDead monster is NOT targetable by Strike.
+        assert!(
+            !s.available_actions().iter().any(|a| matches!(a, Action::PlayCard { .. })),
+            "HalfDead monster must not be targetable"
+        );
+
+        // End turn: HalfDead monster executes Move 1 (Rebirth -> ReviveMonster(10), SetMonsterMove(2)).
+        let hp_before = s.hp;
+        s.apply(&Action::EndTurn);
+        assert_eq!(s.hp, hp_before, "Rebirth turn deals no damage");
+        if let Screen::Combat { monsters, .. } = s.current_screen() {
+            assert_eq!(monsters[0].state, MonsterState::Alive);
+            assert_eq!(monsters[0].hp, 10);
+            assert_eq!(monsters[0].move_index, 2, "Form 2 move set");
+            assert_eq!(monsters[0].damage, Some(7));
+        } else {
+            panic!("expected Combat screen");
+        }
+
+        // Second kill -> dies for real (once: true).
+        s.effect_queue.push_back((Effect::DamageFixed(10), ResolvedTarget::Monster(0)));
+        s.drain_effect_queue();
+        assert!(
+            matches!(s.current_screen(), Screen::GameOver { victory: true }),
+            "second kill must end combat"
+        );
+    }
+
+    #[test]
+    fn lethal_darkling_same_id_condition_two_then_zero_and_repeatable() {
+        // Derived from BGDarkling.damage (lines 201-236), BGDarkling.regrowthCheck (lines 250-267),
+        // and BGFeedAction.update (line 43).
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGFeed"), cost_override: None }],
+            vec![],
+            vec![
+                make_monster("__test_darkling", 3, 8, 0, vec![Power { id: "Strength".into(), amount: 2 }]),
+                make_monster("__test_darkling", 3, 8, 0, vec![]),
+            ],
+            3,
+            0,
+            vec![],
+        );
+
+        // 1. Kill D0 while D1 is Alive -> D0 goes HalfDead, powers cleared, Feed grants +1 Strength.
+        let act = play_card_action(&s, "BGFeed", Some(0));
+        s.apply(&act);
+        if let Screen::Combat { monsters, .. } = s.current_screen() {
+            assert_eq!(monsters[0].state, MonsterState::HalfDead);
+            assert!(monsters[0].powers.is_empty());
+            assert_eq!(monsters[1].state, MonsterState::Alive);
+        } else {
+            panic!("expected Combat screen");
+        }
+        assert_eq!(player_power_amt(&s, "Strength"), Some(1));
+
+        // 2. End turn -> D0 executes Regrow (ReviveMonster(4)) and becomes Alive at 4 HP.
+        s.apply(&Action::EndTurn);
+        if let Screen::Combat { monsters, .. } = s.current_screen() {
+            assert_eq!(monsters[0].state, MonsterState::Alive);
+            assert_eq!(monsters[0].hp, 4);
+            assert_eq!(monsters[0].move_index, 0);
+        } else {
+            panic!("expected Combat screen");
+        }
+
+        // 3. Kill D0 a SECOND time while D1 is still Alive (once: false -> repeatable!).
+        s.effect_queue.push_back((Effect::DamageFixed(4), ResolvedTarget::Monster(0)));
+        s.drain_effect_queue();
+        if let Screen::Combat { monsters, .. } = s.current_screen() {
+            assert_eq!(monsters[0].state, MonsterState::HalfDead, "Darkling response is repeatable");
+            assert_eq!(monsters[1].state, MonsterState::Alive);
+        } else {
+            panic!("expected Combat screen");
+        }
+
+        // 4. Now kill D1 (zero Alive same-ID monsters left): both D1 AND HalfDead D0 die for real!
+        s.effect_queue.push_back((Effect::DamageFixed(3), ResolvedTarget::Monster(1)));
+        s.drain_effect_queue();
+        assert!(
+            matches!(s.current_screen(), Screen::GameOver { victory: true }),
+            "killing the last alive Darkling kills all HalfDead Darklings and ends combat"
+        );
+
+        // 5. AoE (DamageAll) killing two Darklings simultaneously kills both for real.
+        let mut s2 = combat_state(
+            vec![HandCard { card: make_card("BGCleave"), cost_override: None }],
+            vec![],
+            vec![
+                make_monster("__test_darkling", 2, 8, 0, vec![]),
+                make_monster("__test_darkling", 2, 8, 0, vec![]),
+            ],
+            3,
+            0,
+            vec![],
+        );
+        let act = play_card_action(&s2, "BGCleave", None);
+        s2.apply(&act);
+        assert!(
+            matches!(s2.current_screen(), Screen::GameOver { victory: true }),
+            "AoE killing all Darklings simultaneously ends combat"
+        );
+    }
+
+    #[test]
+    fn monster_state_serde_keeps_dead_pending_summon_alias() {
+        let legacy: MonsterState = serde_json::from_str("\"dead_pending_summon\"").unwrap();
+        assert_eq!(legacy, MonsterState::HalfDead);
+        assert_eq!(serde_json::to_string(&MonsterState::HalfDead).unwrap(), "\"half_dead\"");
+    }
+
+    #[test]
+    fn die_select_effects_fire_on_roll_and_change_not_end_of_monster_turn() {
+        // Derived from BGSnecko.dieMove (addToTop ApplyPower BGConfusionPower(2/1/3) for
+        // rolls 1-2 / 3-4 / 5-6), TheDie.roll, and TheDie.tentativeRoll.
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGDefend_R"), cost_override: None }],
+            vec![],
+            vec![make_monster("__test_snecko", 23, 23, 0, vec![])],
+            3,
+            0,
+            vec![],
+        );
+
+        // 1. RollDie sets die_roll and fires die_select_effects matching the rolled bucket.
+        s.effect_queue.push_back((Effect::RollDie, ResolvedTarget::NoTarget));
+        s.drain_effect_queue();
+        let rolled = match s.current_screen() {
+            Screen::Combat { die_roll, .. } => die_roll.expect("die rolled"),
+            _ => panic!("expected Combat"),
+        };
+        let expected_for_roll = |r: u8| match r {
+            1..=2 => 2,
+            3..=4 => 1,
+            _ => 3,
+        };
+        assert_eq!(
+            player_power_amt(&s, "__test_confusion"),
+            Some(expected_for_roll(rolled)),
+            "RollDie triggers BGSnecko die_select_effects"
+        );
+
+        // 2. Changing the die via LockInDieRoll (when unlocked and roll differs) re-fires die_select_effects.
+        let new_roll = if rolled <= 4 { 6 } else { 1 };
+        if let Screen::Combat { die_locked, .. } = s.current_screen_mut() {
+            *die_locked = false;
+        }
+        s.effect_queue.push_back((Effect::LockInDieRoll { roll: new_roll, forced: false }, ResolvedTarget::NoTarget));
+        s.drain_effect_queue();
+        assert_eq!(
+            player_power_amt(&s, "__test_confusion"),
+            Some(expected_for_roll(new_roll)),
+            "changing die roll re-fires die_select_effects"
+        );
+
+        // 3. Play a card -> PlayerOnPlayAny resets __test_confusion to -1.
+        let act = play_card_action(&s, "BGDefend_R", None);
+        s.apply(&act);
+        assert_eq!(player_power_amt(&s, "__test_confusion"), Some(-1));
+
+        // 4. RunMonsterTurns alone (end-of-monster-turn move prediction) must NOT fire die_select_effects.
+        s.effect_queue.push_back((Effect::RunMonsterTurns, ResolvedTarget::NoTarget));
+        s.drain_effect_queue();
+        assert_eq!(
+            player_power_amt(&s, "__test_confusion"),
+            Some(-1),
+            "end-of-monster-turn move prediction must not fire die_select_effects"
+        );
+    }
+
+    #[test]
+    fn decay_monster_block_respects_barricade_and_generic_move_routing() {
+        // Derived from BGSphericGuardian.usePreBattleAction (BarricadePower + 10 Block)
+        // and MonsterGroup.applyPreTurnLogic (`if (!m.hasPower("Barricade")) m.loseBlock()`).
+        // Also exercises generic move routing with MonsterHeal in a monster move.
+        let mut s = combat_state(
+            vec![],
+            vec![],
+            vec![
+                make_monster(
+                    "__test_barricade_healer",
+                    5,
+                    10,
+                    5,
+                    vec![Power { id: "Barricade".into(), amount: 1 }],
+                ),
+                make_monster("BGSpikeSlime_S", 5, 5, 5, vec![]),
+            ],
+            3,
+            0,
+            vec![],
+        );
+
+        s.apply(&Action::EndTurn);
+
+        if let Screen::Combat { monsters, .. } = s.current_screen() {
+            // Monster 0 (Barricade): kept 5 Block + gained 3 Block = 8, healed 5 -> 7 HP.
+            assert_eq!(monsters[0].block, 8, "Barricade prevents monster block decay");
+            assert_eq!(monsters[0].hp, 7, "MonsterHeal routed generically in monster move");
+            // Monster 1 (no Barricade): 5 Block decayed to 0.
+            assert_eq!(monsters[1].block, 0, "monster without PreventBlockDecay loses block");
+        } else {
+            panic!("expected Combat screen");
+        }
+    }
+
+    #[test]
+    fn havoc_playing_whirlwind_ticks_vulnerable_down_once() {
+        // Derived from BGVulnerableProccedPower.onAfterUseCard (lines 53-59):
+        // playing Whirlwind via Havoc (BGPlayDrawnCardAction -> BGWhirlwind ->
+        // BGXCostCardAction) ticks BGVulnerable down once when the card resolves,
+        // not once at play time and a second time after energy selection.
+        let mut s = combat_state(
+            vec![HandCard { card: make_card("BGHavoc"), cost_override: None }],
+            vec![make_card("BGWhirlwind")],
+            vec![make_monster(
+                "BGCultist",
+                10,
+                10,
+                0,
+                vec![Power { id: "BGVulnerable".into(), amount: 2 }],
+            )],
+            3,
+            0,
+            vec![],
+        );
+
+        let play_havoc = play_card_action(&s, "BGHavoc", None);
+        s.apply(&play_havoc);
+        assert!(
+            matches!(s.current_screen(), Screen::XCostSelect { .. }),
+            "Havoc playing Whirlwind opens XCostSelect"
+        );
+        // Spend 1 energy: 1 hit of 1 * 2 (Vulnerable) = 2 damage (10 -> 8 HP).
+        s.apply(&Action::PickChoice { choice_index: 1, label: "1".into() });
+
+        if let Screen::Combat { monsters, .. } = s.current_screen() {
+            assert_eq!(monsters[0].hp, 8, "1 hit with Vulnerable deals 2 damage");
+        } else {
+            panic!("expected Combat screen");
+        }
+        assert_eq!(
+            monster_power_amt(&s, 0, "BGVulnerable"),
+            Some(1),
+            "exactly one Vulnerable stack must be removed (2 -> 1)"
+        );
     }
 }

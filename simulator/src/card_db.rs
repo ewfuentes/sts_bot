@@ -393,9 +393,9 @@ static CARD_DB: LazyLock<HashMap<&'static str, CardInfo>> = LazyLock::new(|| {
             .exhaust()
             .upgraded_effects(&[Damage(3), StrengthIfTargetDead(2)]),
         CardInfo::new("BGWhirlwind", -1, CardType::Attack, CardTarget::AllEnemy,
-            &[XCost { per_energy: &[DamageAll(1)], bonus: 0, card_type: CardType::Attack }])
+            &[XCost { per_energy: &[DamageAll(1)], bonus: 0, card_type: CardType::Attack, fixed_cost: None }])
             .rarity(CardRarity::Uncommon)
-            .upgraded_effects(&[XCost { per_energy: &[DamageAll(1)], bonus: 1, card_type: CardType::Attack }]),
+            .upgraded_effects(&[XCost { per_energy: &[DamageAll(1)], bonus: 1, card_type: CardType::Attack, fixed_cost: None }]),
         CardInfo::new("BGPower Through", 1, CardType::Skill, CardTarget::_Self,
             &[Block(3), AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 1 }])
             .rarity(CardRarity::Uncommon)

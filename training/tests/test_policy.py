@@ -82,7 +82,7 @@ def test_target_pointer_counts_only_encoded_monsters():
     saw_dead_first = False
     for i, s in enumerate(states):
         monsters = json.loads(s.to_json())["screen"]["monsters"]
-        encoded = [m["state"] in ("alive", "dead_pending_summon") for m in monsters]
+        encoded = [m["state"] in ("alive", "half_dead") for m in monsters]
         saw_dead_first |= not encoded[0]
         for a, f in zip(json.loads(s.available_actions_json()), features[i]):
             if a.get("target_index") is not None:

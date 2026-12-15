@@ -48,41 +48,36 @@ take their position relative to Strength, Weak and Vulnerable from the Java.
 
 ### B. Triggers
 
-| Trigger | First users |
-|---|---|
-| `PlayerAfterPlay` (any card, after it resolves; scans player and monster powers) | Time Warp, Confusion |
-| `MonsterOnHit` (attack landed, even if fully blocked) | Spiker |
-| `MonsterOnAttackedSurvived` (unblocked attack damage, not lethal) | Reactive |
-| `MonsterDealtDamage` (unblocked attack damage to the player) | Painful Stabs |
-| `MonsterStartOfTurn` | Beat of Death |
-| `EndOfRound` | Zero Damage, Darkling regrowth |
-| `PlayerTurnReady` (after draw and die lock-in) | Surrounded |
-| `AllyDied` | Centurion's fury |
-| `MonsterOnLethal` (at 0 HP, before death is final) | Champ, Time Eater, Awakened One, Darkling, Slime Boss split |
+| Trigger | Batch | First users |
+|---|---|---|
+| `PlayerOnPlayAny` (as a card is played, before its effects resolve) | 1 | Confusion's reset |
+| `PlayerAfterPlay` (after a card's effects resolve) | 1 | Time Warp |
+| `MonsterOnHit` (attack landed, even if fully blocked) | 1 | Spiker |
+| `MonsterOnAttackedSurvived` (unblocked attack damage, not lethal) | 1 | Reactive |
+| `MonsterDealtDamage` (unblocked attack damage to the player) | 1 | Painful Stabs |
+| `MonsterStartOfTurn` | 1 | Beat of Death |
+| `EndOfRound` | 1 | Zero Damage, Darkling regrowth |
+| `PlayerTurnReady` (after draw and die lock-in) | 10 | Surrounded |
 
-Triggers carry a context value (e.g. damage dealt) that effects can use the same
+Triggers carry an event value (e.g. damage dealt) that effects can use the same
 way they use the power's amount today. Shifting needs it: player Block = damage taken.
 
 ### C. Monsters as data (`MonsterInfo`)
 
-- **Innate triggers**: the same `TriggeredEffect` list powers use, for behaviour the
-  mod puts on the monster class and does not show as a power.
-- **Phases**: a list of move patterns plus `Effect::SetMonsterPhase(n)`.
-- **On-select effects** on a move, queued when the move is chosen. Snecko applies
-  Confusion from `dieMove`, so it must re-fire whenever the die changes.
-- **Half-dead: reuse the Slime Boss's state, don't add a second one.**
-  `DeadPendingSummon` already means "at 0 HP, not targetable, combat doesn't end".
-  Rename it `HalfDead`, let what happens next come from the monster's data (summon,
-  or `Effect::ReviveMonster { hp }`). Covers "only while an ally of
-  the same kind is alive" for Darklings. Combat ends when nobody is alive or pending.
+- **Lethal response**: what happens at 0 HP instead of dying. Slime Boss, Awakened One and
+  Darklings go half-dead; Champ and Time Eater stay targetable at 0 HP until a queued heal.
+  The Slime Boss's `DeadPendingSummon` becomes `HalfDead` and all of them share it.
+- **No separate phases.** `MovePattern::StateMachine` plus `Effect::SetMonsterMove(n)`
+  covers Champ, Awakened One and the Collector.
+- **Die-select effects**, queued when the die picks a move. Snecko applies Confusion from
+  `dieMove`, so it must re-fire whenever the die changes.
 - **Move effects are routed generically.** Remove the per-effect match that panics
-  in `queue_monster_turns`. Add targets for all monsters, a given slot, and a given
-  monster; add monster heal, remove power, and lose-all-HP effects.
-- **Slots.** Summons refill a dead monster's slot. Reptomancer, Collector and
-  Gremlin Leader summon repeatedly; appending forever would overflow `vuln_mask: u8`
-  and the 4 monsters the network reads (`take(4)` counts dead ones). Turn order
-  must match the mod's monster list order.
+  in `queue_monster_turns`.
 - Monsters' Block decay respects `PreventBlockDecay` (Spheric Guardian's Barricade).
+- **Summon slots (batch 4).** Reptomancer, Collector and Gremlin Leader summon repeatedly;
+  appending forever would overflow `vuln_mask: u8` and the 4 monsters the network reads
+  (`take(4)` counts dead ones). A summon should refill a dead monster's slot, which also
+  keeps indices in queued effects valid. Turn order must match the mod's monster list order.
 
 ### D. Acts
 

@@ -48,6 +48,8 @@ fn make_combat(_seed: u64, encounter_id: &str) -> GameState {
                     state: sts_simulator::MonsterState::Alive,
                     move_index: em.move_index,
                     pattern: em.pattern.unwrap_or_default(),
+                    lethal_response_used: false,
+                    cannot_lose: false,
                 });
             }
         }
