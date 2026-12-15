@@ -92,7 +92,7 @@ fn wheel_of_change_gives_each_of_its_six_prizes() {
         let curses = |s: &GameState| s.deck.iter().filter(|c| c.card_type == "CURSE").count();
         let prize = if after.gold == before.gold + 4 {
             "gold"
-        } else if after.relics.len() == before.relics.len() + 1 {
+        } else if matches!(after.current_screen(), Screen::CombatRewards { rewards, .. } if rewards.len() == 1) {
             "relic"
         } else if after.hp == after.max_hp {
             "full heal"

@@ -713,13 +713,16 @@ static CARD_DB: LazyLock<HashMap<&'static str, CardInfo>> = LazyLock::new(|| {
             .upgraded_effects(&[ApplyPower { target: TargetEnemy, power_id: "BGVulnerable", amount: 3 }]),
         // ── Status / Curse ──
         CardInfo::new("Dazed", -2, CardType::Status, CardTarget::None, &[])
-            .ethereal(),
+            .ethereal()
+            .disappears_on_exhaust(),
         CardInfo::new("Wound", -2, CardType::Status, CardTarget::None, &[]),
         // BGBurn: Unplayable. At end of turn, deal 1 blockable damage to player.
         CardInfo::new("BGBurn", -2, CardType::Status, CardTarget::None, &[])
-            .on_end_of_turn_in_hand(&[DamageFixed(1)]),
+            .on_end_of_turn_in_hand(&[DamageFixed(1)])
+            .disappears_on_exhaust(),
         CardInfo::new("BGSlimed", 1, CardType::Status, CardTarget::None, &[])
-            .exhaust(),
+            .exhaust()
+            .disappears_on_exhaust(),
         // Void: not Ethereal, unlike the base game's.
         CardInfo::new("BGVoidCard", 1, CardType::Status, CardTarget::None, &[])
             .exhaust()

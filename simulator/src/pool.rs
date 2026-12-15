@@ -78,6 +78,19 @@ impl Pool {
         }
     }
 
+    /// Like `remove`, but takes the copy closest to the bottom of an ordered pool, as
+    /// `CardGroup.removeCard(String)` does: the one `draw` just cycled there.
+    pub fn remove_lowest(&mut self, item_id: &str) {
+        match self {
+            Pool::Unordered(_) => self.remove(item_id),
+            Pool::Ordered(deck) => {
+                if let Some(idx) = deck.iter().rposition(|i| i == item_id) {
+                    Arc::make_mut(deck).remove(idx);
+                }
+            }
+        }
+    }
+
     /// Number of items in the pool.
     pub fn len(&self) -> usize {
         match self {

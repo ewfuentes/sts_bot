@@ -253,7 +253,7 @@ fn reshuffle_randomizes_draw_order() {
 fn end_turn_ethereal_cards_exhaust() {
     let hand = vec![
         make_hand_card("BGStrike_R", 1, "ATTACK"),
-        make_hand_card("Dazed", -2, "STATUS"),  // ethereal status
+        make_hand_card("BGClumsy", -2, "CURSE"),  // ethereal curse
     ];
     let draw_pile = vec![
         make_card("BGStrike_R", 1, "ATTACK"),
@@ -267,11 +267,11 @@ fn end_turn_ethereal_cards_exhaust() {
     state.apply(&Action::EndTurn);
 
     if let Screen::Combat { discard_pile, exhaust_pile, .. } = state.current_screen() {
-        // Strike went to discard, Dazed went to exhaust
+        // Strike went to discard, Clumsy went to exhaust
         assert_eq!(discard_pile.len(), 1);
         assert_eq!(discard_pile[0].id, "BGStrike_R");
         assert_eq!(exhaust_pile.len(), 1);
-        assert_eq!(exhaust_pile[0].id, "Dazed");
+        assert_eq!(exhaust_pile[0].id, "BGClumsy");
     } else {
         panic!("Expected Combat screen");
     }

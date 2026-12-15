@@ -21,10 +21,16 @@ pub enum Trigger {
     /// e.g. `BGZeroDamagePower`, `BGOrbWalkerPower`). Player and monster powers.
     EndOfRound,
     OnGainBlock,
-    /// Monster took HP damage from any source (CurlUp, Shifting). Carries unblocked damage as event value.
+    /// Monster took HP damage from any source (Shifting). Carries unblocked damage as event value.
     MonsterOnDamaged,
+    /// Monster took HP damage of type NORMAL or THORNS, so not from an attack that hit zero times
+    /// (`BGCurlUpPower.onAttacked`).
+    MonsterOnNormalOrThornsDamage,
     /// Monster was hit by a player Attack (NORMAL damage), even if fully blocked (`BGSpikerPower.onAttacked`).
     MonsterOnHit,
+    /// Monster was hit by NORMAL damage that no card dealt (Explosive Potion), even if fully
+    /// blocked. Fires after `MonsterOnHit`.
+    MonsterOnHitWithoutCard,
     /// Monster was hit by a player Attack card and lost HP (Angry).
     MonsterOnAttacked,
     /// Monster took unblocked attack damage and still has > 0 HP (`BGReactivePower.onAttacked`).
@@ -45,8 +51,12 @@ pub enum Trigger {
     /// Runs before the card's own queued effects. Player powers only.
     PlayerOnPlayAny,
     /// Fires after a played card's effects resolve (`AbstractPower.onAfterUseCard` in
-    /// `UseCardAction.update`). Player and monster powers.
+    /// `UseCardAction.update`), and after a Shiv that isn't a card (`CheckAfterUseCardAction`).
+    /// Player and monster powers.
     PlayerAfterPlay,
+    /// Like `PlayerAfterPlay`, for powers that don't count such a Shiv (`onAfterUseCard` with a
+    /// `card instanceof BGShivSurrogate` check, as in `BGTimeWarpPower`).
+    PlayerAfterPlayRealCard,
     /// Player used a card of any type that is not purged on use (`AbstractPower.onUseCard` with
     /// a `!card.purgeOnUse` check, as in `BGFreeCardPower`). Fires for auto-played cards, and
     /// once per repeated card (the purged first copy doesn't count; nor does Anger, which
@@ -154,6 +164,9 @@ pub struct PowerInfo {
     /// How much higher an `AddCapped` cap is on a monster that is about to lose one stack to
     /// the attack being played (`BGVulnerablePower.stackPower` with `BGVulnerableProccedPower`).
     pub extra_cap_before_tick: i32,
+    /// The power that marks a monster about to lose one stack of this one for a hit that no
+    /// card dealt.
+    pub tick_marker: Option<&'static str>,
     /// If true, the power is not removed when its amount is 0 or below.
     /// Explicit removal with `i16::MIN` still removes it.
     pub keep_non_positive: bool,
@@ -170,6 +183,7 @@ impl PowerInfo {
         modifiers: &[],
         stacking: StackingRule::Add,
         extra_cap_before_tick: 0,
+        tick_marker: None,
         keep_non_positive: false,
         zero_if_damaged_this_turn: false,
         click: None,
@@ -259,9 +273,42 @@ static POWERS: &[PowerInfo] = &[
         // owner. An attack puts that on a Vulnerable monster when it hits (`onAttacked`), and it
         // takes one Vulnerable away when the card is done, so Bash on 3 leaves 3. The player
         // never gets it. The constructor has no cap, but nothing applies more than 3 at once.
+        // Attack cards tick it with `TickDownAttackPowers`; the marker is only for other hits.
         id: "BGVulnerable",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::MonsterOnHitWithoutCard,
+            effects: &[],
+            front_effects: &[Effect::ApplyPower {
+                target: crate::effects::EffectTarget::_Self,
+                power_id: "BGVulnerableProcced",
+                amount: 1,
+            }],
+        }],
         stacking: StackingRule::AddCapped(3),
         extra_cap_before_tick: 1,
+        tick_marker: Some("BGVulnerableProcced"),
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        // BGVulnerableProccedPower.onAfterUseCard: the next card of any type takes one away.
+        id: "BGVulnerableProcced",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::PlayerAfterPlay,
+            effects: &[],
+            front_effects: &[
+                Effect::ApplyPower {
+                    target: crate::effects::EffectTarget::_Self,
+                    power_id: "BGVulnerable",
+                    amount: -1,
+                },
+                Effect::ApplyPower {
+                    target: crate::effects::EffectTarget::_Self,
+                    power_id: "BGVulnerableProcced",
+                    amount: i16::MIN,
+                },
+            ],
+        }],
+        stacking: StackingRule::Replace,
         ..PowerInfo::DEFAULT
     },
     PowerInfo {
@@ -397,9 +444,11 @@ static POWERS: &[PowerInfo] = &[
     PowerInfo {
         id: "BGJuggernaut",
         triggers: &[TriggeredEffect {
+            // BGJuggernautPower.onGainedBlock: both the target screen and its damage go to the
+            // top, so they come before the rest of the card.
             trigger: Trigger::OnGainBlock,
-            effects: &[Effect::DamageFixedTargetSelect { amount: 0, reason: crate::screen::TargetReason::Pending }],
-            front_effects: &[],
+            effects: &[],
+            front_effects: &[Effect::DamageFixedTargetSelect { amount: 0, reason: crate::screen::TargetReason::Pending }],
         }],
         modifiers: &[],
         ..PowerInfo::DEFAULT
@@ -523,7 +572,7 @@ static POWERS: &[PowerInfo] = &[
     PowerInfo {
         id: "BGCurlUp",
         triggers: &[TriggeredEffect {
-            trigger: Trigger::MonsterOnDamaged,
+            trigger: Trigger::MonsterOnNormalOrThornsDamage,
             effects: &[Effect::MonsterBlock(0)],
             front_effects: &[
                 Effect::ApplyPower { target: crate::effects::EffectTarget::_Self, power_id: "BGCurlUp", amount: i16::MIN },
@@ -832,7 +881,7 @@ static POWERS: &[PowerInfo] = &[
         // onAfterUseCard lowers it; stackPower replaces it; nothing removes it at 0.
         id: "BGTimeWarpPower",
         triggers: &[TriggeredEffect {
-            trigger: Trigger::PlayerAfterPlay,
+            trigger: Trigger::PlayerAfterPlayRealCard,
             effects: &[],
             front_effects: &[Effect::ReducePowerInstance { power_id: "BGTimeWarpPower", amount: 0 }],
         }],
@@ -1124,6 +1173,11 @@ pub fn stacking_rule(id: &str) -> (StackingRule, bool) {
 /// How much higher `id`'s cap is on a monster about to lose a stack to the current attack.
 pub fn extra_cap_before_tick(id: &str) -> i32 {
     lookup(id).map_or(0, |info| info.extra_cap_before_tick)
+}
+
+/// The power that marks a monster about to lose a stack of `id` (`PowerInfo::tick_marker`).
+pub fn tick_marker(id: &str) -> Option<&'static str> {
+    lookup(id).and_then(|info| info.tick_marker)
 }
 
 /// How `id` is used by clicking it, if it can be.

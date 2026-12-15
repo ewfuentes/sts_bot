@@ -335,7 +335,8 @@ fn runic_pyramid_retains_chosen_cards_filters_noops_canonicalizes_order_and_roun
     if let Screen::Combat { hand, exhaust_pile, player_powers, turn, .. } = s.current_screen() {
         assert_eq!(*turn, 2);
         assert!(!player_powers.iter().any(|p| p.id == "BGOneTurnRetain Cards"));
-        assert!(exhaust_pile.iter().any(|c| c.id == "Dazed"), "Ethereal Dazed must exhaust");
+        assert!(exhaust_pile.is_empty(), "Dazed vanishes when it exhausts (CardDisappearsOnExhaust)");
+        assert!(!hand.iter().any(|hc| hc.card.id == "Dazed"), "Ethereal Dazed must exhaust");
         assert!(hand.iter().any(|hc| hc.card.id == "BGStrike_R"), "Strike retained");
         assert!(hand.iter().any(|hc| hc.card.id == "BGInflame"), "Inflame retained");
         assert!(hand.iter().any(|hc| hc.card.id == "BGRegret"), "Regret retained via innate retain");

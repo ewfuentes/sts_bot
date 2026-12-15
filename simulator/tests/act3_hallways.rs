@@ -741,6 +741,9 @@ fn patterns_effects_and_fights_survive_json() {
         Effect::MonsterSuicide,
         Effect::RerollMonsterDie,
         Effect::ZeroHitAttack,
+        Effect::ZeroHitAttackAll,
+        Effect::GainSecondRandomCurse,
+        Effect::OpenRelicReward,
         Effect::DamageFixedAllOwnerless(2),
     ] {
         let json = serde_json::to_string(&effect).unwrap();
