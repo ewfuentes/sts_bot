@@ -133,6 +133,7 @@ impl PyGameState {
             "floor": s.floor,
             "act": s.act,
             "final_act": s.final_act,
+            "keys": s.keys,
             "deck": s.deck,
             "relics": s.relics,
             "potions": s.potions,
@@ -612,9 +613,9 @@ impl MctsWorker {
             return Err(PyValueError::new_err(format!(
                 "boss_hp_scale must be positive and finite, got {boss_hp_scale}")));
         }
-        if !(1..=3).contains(&final_act) {
+        if !(1..=4).contains(&final_act) {
             return Err(PyValueError::new_err(format!(
-                "final_act must be in 1..=3, got {final_act}")));
+                "final_act must be in 1..=4, got {final_act}")));
         }
         let search = SearchOptions {
             normalize_q, use_priors, fpu_reduction, dirichlet_alpha, dirichlet_epsilon,
@@ -1281,7 +1282,8 @@ fn action_kind_index(action: &Action) -> u32 {
         Action::OpenChest { .. } => 16,
         Action::PickGridCard { .. } => 17,
         Action::PickHandCard { .. } => 18,
-        Action::PickChoice { .. } => 19,
+        // Recall shares the kind of a labelled choice, so it needs no new input of its own.
+        Action::PickChoice { .. } | Action::Recall { .. } => 19,
         Action::PickDiscard { .. } => 20,
         Action::PickExhaust { .. } => 21,
         Action::PickTarget { .. } => 22,
@@ -1394,6 +1396,7 @@ fn extract_action_features(
             }
             Action::UsePotion { slot, .. } | Action::DiscardPotion { slot } => pot = potion_ptr(*slot),
             Action::UseRelic { relic_id, .. } => obj = relic(relic_id),
+            Action::Recall { .. } => obj = label("recall"),
             Action::LockInDie { roll } => obj = label(&format!("lock_die_{}", roll)),
             Action::UsePower { power_id, .. } => obj = label(&format!("use_power_{}", power_id)),
             _ => {}

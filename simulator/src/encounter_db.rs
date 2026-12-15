@@ -484,6 +484,13 @@ static ACT3_BOSS: &[EncounterInfo] = &[
     },
 ];
 
+/// `BGTheEnding.initializeBoss`. The Heart is Act 4's only fight below Ascension 11.
+static ACT4_BOSS: &[EncounterInfo] = &[EncounterInfo {
+    id: "The Heart",
+    monsters: &[EncounterMonster { id: "BGCorruptHeart", hp: 100, move_index: 0, pattern: None, x: None }],
+    pool_spawn: None,
+}];
+
 /// Exact per-encounter rewards from `BoardGame/monsters/MonsterGroupRewardsList.java`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncounterRewards {
@@ -552,15 +559,13 @@ pub fn is_elite(id: &str) -> bool {
 }
 
 pub fn is_boss(id: &str) -> bool {
-    ACT1_BOSS.iter().chain(ACT2_BOSS.iter()).chain(ACT3_BOSS.iter()).any(|e| e.id == id)
-        || matches!(
-            id,
-            "UNKNOWN_BOSS"
-                | "The Guardian"
-                | "Hexaghost"
-                | "Slime Boss"
-                | "The Heart"
-        )
+    ACT1_BOSS
+        .iter()
+        .chain(ACT2_BOSS.iter())
+        .chain(ACT3_BOSS.iter())
+        .chain(ACT4_BOSS.iter())
+        .any(|e| e.id == id)
+        || matches!(id, "UNKNOWN_BOSS" | "The Guardian" | "Hexaghost" | "Slime Boss")
         || id.contains("BOSS")
 }
 
@@ -575,6 +580,7 @@ pub fn lookup(id: &str) -> Option<&'static EncounterInfo> {
         .chain(ACT3_STRONG.iter())
         .chain(ACT3_ELITE.iter())
         .chain(ACT3_BOSS.iter())
+        .chain(ACT4_BOSS.iter())
         .find(|e| e.id == id)
 }
 
@@ -591,6 +597,7 @@ pub fn encounter_pool(act: u8, pool: EncounterPool) -> Vec<&'static str> {
         (3, EncounterPool::Strong) => ACT3_STRONG,
         (3, EncounterPool::Elite) => ACT3_ELITE,
         (3, EncounterPool::Boss) => ACT3_BOSS,
+        (4, EncounterPool::Boss) => ACT4_BOSS,
         _ => return vec![],
     };
     encounters.iter().map(|e| e.id).collect()

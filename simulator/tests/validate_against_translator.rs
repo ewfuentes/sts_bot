@@ -51,6 +51,7 @@ fn action_type(action: &Action) -> &str {
         Action::LeaveShop => "leave_shop",
         Action::Rest { .. } => "rest",
         Action::Smith { .. } => "smith",
+        Action::Recall { .. } => "recall",
         Action::OpenChest { .. } => "open_chest",
         Action::PickGridCard { .. } => "pick_grid_card",
         Action::PickHandCard { .. } => "pick_hand_card",

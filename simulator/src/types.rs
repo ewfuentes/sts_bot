@@ -32,6 +32,67 @@ pub struct Potion {
     pub name: String,
 }
 
+/// One of the three keys that open Act 4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Key {
+    Ruby,
+    Emerald,
+    Sapphire,
+}
+
+impl Key {
+    pub const ALL: [Key; 3] = [Key::Ruby, Key::Emerald, Key::Sapphire];
+
+    /// `RewardItem.RewardType` of the key as a reward. The Ruby Key never is one.
+    pub fn reward_type(self) -> &'static str {
+        match self {
+            Key::Ruby => "RUBY_KEY",
+            Key::Emerald => "EMERALD_KEY",
+            Key::Sapphire => "SAPPHIRE_KEY",
+        }
+    }
+
+    pub fn from_reward_type(reward_type: &str) -> Option<Key> {
+        Self::ALL.into_iter().find(|k| k.reward_type() == reward_type)
+    }
+}
+
+/// The keys the player has (`Settings.hasRubyKey` and so on).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Keys {
+    pub ruby: bool,
+    pub emerald: bool,
+    pub sapphire: bool,
+}
+
+impl Keys {
+    pub fn has(&self, key: Key) -> bool {
+        match key {
+            Key::Ruby => self.ruby,
+            Key::Emerald => self.emerald,
+            Key::Sapphire => self.sapphire,
+        }
+    }
+
+    pub fn add(&mut self, key: Key) {
+        match key {
+            Key::Ruby => self.ruby = true,
+            Key::Emerald => self.emerald = true,
+            Key::Sapphire => self.sapphire = true,
+        }
+    }
+
+    pub fn all(&self) -> bool {
+        Key::ALL.into_iter().all(|k| self.has(k))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Keys::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Power {
     pub id: String,

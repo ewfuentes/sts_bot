@@ -391,7 +391,7 @@ class STSApp(App):
         "take_card", "skip_card_reward", "take_reward",
         "pick_boss_relic", "skip_boss_relic",
         "buy_card", "buy_relic", "buy_potion", "purge", "leave_shop",
-        "rest", "smith", "open_chest",
+        "rest", "smith", "recall", "open_chest",
         "pick_grid_card", "pick_hand_card",
         "pick_custom_screen_option", "proceed", "skip",
     }
@@ -511,6 +511,8 @@ class STSApp(App):
             return "Rest (heal)"
         if atype == "smith":
             return "Smith (upgrade)"
+        if atype == "recall":
+            return "Recall (Ruby Key)"
         if atype == "buy_card":
             card = action.get("card", {})
             return f"Buy {card.get('name', '?')} ({action.get('price', '?')}g)"

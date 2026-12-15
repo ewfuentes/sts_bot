@@ -30,4 +30,4 @@ pub use screen::{
     TargetReason, MAX_ENCODED_MONSTERS,
 };
 pub use state::{scale_hp, GameState, RewardPools, WaitingEffects};
-pub use types::{Card, Monster, MonsterState, Power, Potion, Relic};
+pub use types::{Card, Key, Keys, Monster, MonsterState, Power, Potion, Relic};

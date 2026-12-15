@@ -72,6 +72,10 @@ pub enum Action {
     Smith {
         choice_index: u8,
     },
+    /// Take the Ruby Key at a rest site (`RecallOption`).
+    Recall {
+        choice_index: u8,
+    },
     OpenChest {
         choice_index: u8,
     },
@@ -169,6 +173,7 @@ impl Action {
             Action::LeaveShop => "return".to_string(),
             Action::Rest { choice_index, .. } => format!("choose {}", choice_index),
             Action::Smith { choice_index, .. } => format!("choose {}", choice_index),
+            Action::Recall { choice_index } => format!("choose {}", choice_index),
             Action::OpenChest { choice_index, .. } => format!("choose {}", choice_index),
             Action::PickGridCard { choice_index, .. } => format!("choose {}", choice_index),
             Action::PickHandCard { choice_index, .. } => format!("choose {}", choice_index),

@@ -126,6 +126,9 @@ pub enum PowerModifier {
     /// All damage to the owner becomes 0, before Block: attacks, fixed damage and HP loss
     /// (`BGIntangiblePower`). The hits still count as hits.
     TakesNoDamage,
+    /// Damage of any kind left after the owner's Block is capped at this power's amount, which
+    /// goes down by what gets through (`BGInvinciblePower`'s `decrementBlock` patch).
+    DamagePoolFromAmount,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +175,9 @@ pub struct PowerInfo {
     pub keep_non_positive: bool,
     /// If true, the power starts at 0 when the player already took damage this turn.
     pub zero_if_damaged_this_turn: bool,
+    /// While the owner has this other power, a new application of this one doesn't stick
+    /// (`BGWeakPower.onInitialApplication`).
+    pub blocked_by: Option<&'static str>,
     pub click: Option<ClickAbility>,
 }
 
@@ -186,6 +192,7 @@ impl PowerInfo {
         tick_marker: None,
         keep_non_positive: false,
         zero_if_damaged_this_turn: false,
+        blocked_by: None,
         click: None,
     };
 }
@@ -263,8 +270,28 @@ macro_rules! bomb_power {
 
 static POWERS: &[PowerInfo] = &[
     PowerInfo {
-        // BGWeakPower: the constructor and stackPower both cap it at 3.
+        // BGWeakPower: the constructor and stackPower both cap it at 3. It takes itself off an
+        // Invincible monster at once (addToTop), even one whose Invincible is used up.
         id: "BGWeakened",
+        stacking: StackingRule::AddCapped(3),
+        blocked_by: Some("BGInvinciblePower"),
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        // BGInvinciblePower: never comes back once used up, and then blocks all damage until
+        // the Heart removes it. (stackPower would set it to 1, but nothing applies it twice.)
+        id: "BGInvinciblePower",
+        modifiers: &[PowerModifier::DamagePoolFromAmount],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        // BGBeatOfDeathPower below Ascension 11.
+        id: "BGBeatOfDeathPower",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::MonsterStartOfTurn,
+            effects: &[Effect::ThornsToPlayer(0)],
+            front_effects: &[],
+        }],
         stacking: StackingRule::AddCapped(3),
         ..PowerInfo::DEFAULT
     },
@@ -1200,6 +1227,23 @@ pub fn has_modifier(modifier: PowerModifier, powers: &[crate::types::Power]) -> 
             .map(|info| info.modifiers.contains(&modifier))
             .unwrap_or(false)
     })
+}
+
+/// Cap `damage` left after Block by every `DamagePoolFromAmount` power, using their amounts up.
+pub fn take_from_damage_pools(damage: u16, powers: &mut [crate::types::Power]) -> u16 {
+    powers
+        .iter_mut()
+        .filter(|p| lookup(&p.id).is_some_and(|i| i.modifiers.contains(&PowerModifier::DamagePoolFromAmount)))
+        .fold(damage, |damage, pool| {
+            let taken = (damage as i32).min(pool.amount.max(0));
+            pool.amount -= taken;
+            taken as u16
+        })
+}
+
+/// Whether one of `powers` keeps `id` from being newly applied (`PowerInfo::blocked_by`).
+pub fn is_blocked(id: &str, powers: &[crate::types::Power]) -> bool {
+    lookup(id).and_then(|info| info.blocked_by).is_some_and(|by| powers.iter().any(|p| p.id == by))
 }
 
 /// Find the first active power (amount > 0) that has the given modifier,

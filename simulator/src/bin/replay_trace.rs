@@ -9,7 +9,7 @@ use sts_simulator::potion_db;
 use sts_simulator::power_db;
 use sts_simulator::relic_db;
 use sts_simulator::reward_deck::Character;
-use sts_simulator::{Action, Card, GameState, MapNodeKind, Monster, Potion, Relic, RewardPools, Rng, Screen};
+use sts_simulator::{Action, Card, GameState, Keys, MapNodeKind, Monster, Potion, Relic, RewardPools, Rng, Screen};
 
 /// Fixed 64-bit FNV-1a hasher (independent of Rust stdlib DefaultHasher).
 struct Fnv1a64(u64);
@@ -117,6 +117,8 @@ fn strip_spare_encounters(s: &str) -> String {
 
 fn normalize_trace_text(raw: &str) -> String {
     let s = strip_spare_encounters(raw)
+        .replace(", emerald_node: None", "")
+        .replace(", link_group: None", "")
         .replace(", event_rewards: None", "")
         .replace(", act: None, encounter_rewards: true", "")
         .replace(", encounter_rewards: true", "")
@@ -188,6 +190,10 @@ fn fold_state(hasher: &mut Fnv1a64, state: &GameState, actions: &[sts_simulator:
     );
     let normalized = normalize_trace_text(&raw);
     let _ = hasher.write_str(&normalized);
+    // Only runs with `final_act` 4 can have keys.
+    if !state.keys.is_empty() {
+        let _ = write!(hasher, "keys={:?}\n", state.keys);
+    }
 }
 
 fn record_powers(
@@ -361,6 +367,19 @@ struct TraceResult {
     player_powers: BTreeSet<String>,
     monster_powers: BTreeSet<String>,
     events: Vec<EventVisit>,
+    end: RunEnd,
+}
+
+/// How a run ended.
+#[derive(Clone, Copy)]
+struct RunEnd {
+    act: u8,
+    keys: Keys,
+    /// The last fight was the Heart's.
+    met_heart: bool,
+    /// False if the step limit came first.
+    over: bool,
+    won: bool,
 }
 
 /// An Act 2 or 3 event that was entered: its ID and the choices made in it.
@@ -390,6 +409,7 @@ fn run_trace(kind: String, seed: u64, mut state: GameState, step_limit: u32) -> 
     let mut monster_powers = BTreeSet::new();
     let mut steps: u32 = 0;
     let mut events: Vec<EventVisit> = Vec::new();
+    let mut met_heart = false;
 
     record_powers(&state, &mut player_powers, &mut monster_powers);
     let mut actions = state.available_actions();
@@ -420,6 +440,7 @@ fn run_trace(kind: String, seed: u64, mut state: GameState, step_limit: u32) -> 
             }
         }
 
+        met_heart |= matches!(state.active_combat(), Some(Screen::Combat { encounter, .. }) if encounter == "The Heart");
         record_powers(&state, &mut player_powers, &mut monster_powers);
         actions = state.available_actions();
         fold_state(&mut hasher, &state, &actions);
@@ -433,6 +454,39 @@ fn run_trace(kind: String, seed: u64, mut state: GameState, step_limit: u32) -> 
         player_powers,
         monster_powers,
         events,
+        end: RunEnd {
+            act: state.act,
+            keys: state.keys,
+            met_heart,
+            over: matches!(state.current_screen(), Screen::GameOver { .. }),
+            won: matches!(state.current_screen(), Screen::GameOver { victory: true }),
+        },
+    }
+}
+
+/// For each group of runs that can reach Act 4: how many got each key, met the Heart and beat it.
+fn print_key_coverage(results: &[TraceResult]) {
+    let mut groups: BTreeMap<&str, Vec<RunEnd>> = BTreeMap::new();
+    for r in results.iter().filter(|r| r.kind.starts_with("full_act4")) {
+        groups.entry(&r.kind).or_default().push(r.end);
+    }
+    eprintln!("=== Keys and the Heart ===");
+    for (kind, ends) in groups {
+        let count = |test: &dyn Fn(&RunEnd) -> bool| ends.iter().filter(|e| test(e)).count();
+        eprintln!(
+            "{kind}: {} runs ({} unfinished), ruby {}, emerald {}, sapphire {}, all three {}; \
+             left Act 2 alive {}, won after Act 3 {}, met the Heart {}, beat it {}",
+            ends.len(),
+            count(&|e| !e.over),
+            count(&|e| e.keys.ruby),
+            count(&|e| e.keys.emerald),
+            count(&|e| e.keys.sapphire),
+            count(&|e| e.keys.all()),
+            count(&|e| e.act >= 3),
+            count(&|e| e.act == 3 && e.won),
+            count(&|e| e.met_heart),
+            count(&|e| e.met_heart && e.won),
+        );
     }
 }
 
@@ -463,6 +517,8 @@ enum Job {
     /// A run through several acts. A random player rarely survives Act 1 with the normal HP,
     /// so `hp` can replace it.
     FullActs { final_act: u8, seed: u64, hp: Option<u16> },
+    /// A run that can go on to Act 4, with all three keys from the start if `keys`.
+    Ending { seed: u64, hp: u16, keys: bool },
     Encounter { enc_id: &'static str, seed: u64 },
     RandomDeck { enc_id: &'static str, seed: u64 },
     /// `RandomDeck` with colorless cards mixed into the deck.
@@ -490,25 +546,25 @@ fn main() {
     while i < args.len() {
         if args[i] == "--final-act" {
             let val = args.get(i + 1).unwrap_or_else(|| {
-                eprintln!("--final-act requires a value (1..=3)");
+                eprintln!("--final-act requires a value (1..=4)");
                 std::process::exit(2);
             });
             final_act = val.parse().unwrap_or_else(|_| {
-                eprintln!("--final-act must be an integer in 1..=3, got {val:?}");
+                eprintln!("--final-act must be an integer in 1..=4, got {val:?}");
                 std::process::exit(2);
             });
-            if !(1..=3).contains(&final_act) {
-                eprintln!("--final-act must be in 1..=3, got {final_act}");
+            if !(1..=4).contains(&final_act) {
+                eprintln!("--final-act must be in 1..=4, got {final_act}");
                 std::process::exit(2);
             }
             i += 2;
         } else if let Some(val) = args[i].strip_prefix("--final-act=") {
             final_act = val.parse().unwrap_or_else(|_| {
-                eprintln!("--final-act must be an integer in 1..=3, got {val:?}");
+                eprintln!("--final-act must be an integer in 1..=4, got {val:?}");
                 std::process::exit(2);
             });
-            if !(1..=3).contains(&final_act) {
-                eprintln!("--final-act must be in 1..=3, got {final_act}");
+            if !(1..=4).contains(&final_act) {
+                eprintln!("--final-act must be in 1..=4, got {final_act}");
                 std::process::exit(2);
             }
             i += 1;
@@ -625,6 +681,23 @@ fn main() {
     for seed in 0..games_per_kind {
         jobs.push(Job::FullActs { final_act: 3, seed, hp: None });
     }
+    // Few random runs get all three keys, so one group starts with them. With 500 HP some of
+    // those lose to the Heart.
+    for (hp, keys) in [(1000, false), (500, true)] {
+        for seed in 0..games_per_kind {
+            jobs.push(Job::Ending { seed, hp, keys });
+        }
+    }
+    let heart = "The Heart";
+    for seed in 0..games_per_kind {
+        jobs.push(Job::Encounter { enc_id: heart, seed });
+    }
+    for seed in 0..games_per_kind {
+        jobs.push(Job::RandomDeck { enc_id: heart, seed });
+    }
+    for seed in 0..games_per_kind {
+        jobs.push(Job::ColorlessDeck { enc_id: heart, seed });
+    }
 
     // Parallel execution with deterministic output order (Rayon preserves input order on collect).
     let results: Vec<TraceResult> = jobs
@@ -647,6 +720,17 @@ fn main() {
                         run_trace(format!("{kind}:{hp}hp"), seed, state, step_limit.max(10_000))
                     }
                 }
+            }
+            Job::Ending { seed, hp, keys } => {
+                let mut state = GameState::new_ironclad_game_with_final_act(seed, 4).expect("valid final_act");
+                state.hp = hp;
+                state.max_hp = hp;
+                let mut kind = format!("full_act4:{hp}hp");
+                if keys {
+                    state.keys = Keys { ruby: true, emerald: true, sapphire: true };
+                    kind.push_str(":keys");
+                }
+                run_trace(kind, seed, state, step_limit.max(20_000))
             }
             Job::Encounter { enc_id, seed } => {
                 let relics = vec![Relic {
@@ -730,4 +814,6 @@ fn main() {
     eprintln!("Known powers never seen ({}): {:?}", unseen.len(), unseen);
     print_event_coverage(&results, 2, event_db::act2_event_ids());
     print_event_coverage(&results, 3, event_db::act3_event_ids());
+    print_event_coverage(&results, 4, event_db::act4_event_ids());
+    print_key_coverage(&results);
 }

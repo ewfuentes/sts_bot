@@ -88,7 +88,7 @@ way they use the power's amount today. Shifting needs it: player Block = damage 
 - `pop_screen` and `post_combat_state` stop treating "map is empty" as a win in
   earlier acts.
 - One map generator driven by per-act data (layouts, edges, pools, row count).
-  Act 2 is 10 rows, Act 3 is 9, Act 4 is a fixed rest → shop → Shield and Spear →
+  Act 2 is 10 rows, Act 3 is 9, Act 4 is a fixed rest → shop → empty room (Shield and Spear at Ascension 11+) →
   Heart path.
 - Acts 2–3 have no weak encounters (`generateWeakEnemies(0)`).
 - Act 3's boss gives no gold, cards or boss relic. White Beast Statue interacts
@@ -118,7 +118,7 @@ Each is one branch stacked on the previous one, as with Relics 1–4.
 | 7 | **Act 3 hallways** (brief: `docs/briefs/batch7.md`): Jaw Worms, Spire Growth, Orb Walker, Transient, Maw, Writhing Mass, Darklings, Exploder/Repulsor/Spiker | Per-monster tests |
 | 8 | **Act 3 elites and bosses** (brief: `docs/briefs/batch8.md`): Giant Head, Nemesis, Reptomancer; Time Eater, Awakened One, Donu and Deca | Per-monster tests |
 | 9 | **Act 3 events** (brief: `docs/briefs/batch9.md`) (8 new) | Per-option tests |
-| 10 | **Act 4**: keys, Shield and Spear, Heart | Per-monster tests; full run completes |
+| 10 | **Act 4**: keys, Heart; Shield and Spear is Ascension 11+ only (brief: `docs/briefs/batch10.md`) | Per-monster tests; full run completes |
 
 Batch 1 carries the design risk and gets the closest review. 3 onward should
 be mostly table entries; if a later batch needs engine changes, that is a sign the

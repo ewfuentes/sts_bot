@@ -2047,6 +2047,54 @@ static MONSTERS: &[MonsterInfo] = &[
         pattern: MovePattern::Sequence(&[0, 1]),
         ..MonsterInfo::DEFAULT
     },
+    // ── Act 4 ──
+    MonsterInfo {
+        // BGCorruptHeart.java below Ascension 11.
+        id: "BGCorruptHeart",
+        act: 4,
+        moves: &[
+            // Move 0 (case 0)
+            MonsterMove {
+                name: "Debilitate",
+                effects: &[
+                    Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGWeakened", amount: 1 },
+                    Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGVulnerable", amount: 1 },
+                    Effect::AddCardToDrawPileAtRandom { card_id: "BGSlimed", count: 5 },
+                    Effect::ShuffleDrawPile,
+                ],
+            },
+            // Move 1 (case 1)
+            MonsterMove { name: "Echo", effects: &[Effect::Damage(5)] },
+            // Move 2 (case 2)
+            MonsterMove {
+                name: "Blood Shots",
+                effects: &[Effect::Damage(2), Effect::Damage(2), Effect::Damage(2)],
+            },
+            // Move 3 (case 3)
+            MonsterMove {
+                name: "Buff",
+                effects: &[
+                    Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 2 },
+                    Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGBeatOfDeathPower", amount: 1 },
+                    Effect::RemovePower { target: EffectTarget::_Self, power_id: "BGInvinciblePower" },
+                ],
+            },
+        ],
+        // getMove: move 0 once, then 1, 2, 3 over and over.
+        pattern: MovePattern::StateMachine {
+            states: &[
+                SmState { move_index: 0, next_state: 1, triggers: &[] },
+                SmState { move_index: 1, next_state: 2, triggers: &[] },
+                SmState { move_index: 2, next_state: 3, triggers: &[] },
+                SmState { move_index: 3, next_state: 1, triggers: &[] },
+            ],
+        },
+        starting_effects: &[
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGInvinciblePower", amount: 50 },
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGBeatOfDeathPower", amount: 1 },
+        ],
+        ..MonsterInfo::DEFAULT
+    },
 ];
 
 /// The end of each of Nemesis's moves.

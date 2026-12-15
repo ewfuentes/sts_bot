@@ -531,6 +531,34 @@ def test_a_game_cut_off_mid_fight_ends_its_last_floor_at_zero_hp():
     assert [t.hp_at_floor_end for t in targets][-1] == 5
 
 
+def test_translator_keys():
+    import sys
+    from pathlib import Path
+
+    glue_dir = str(Path(__file__).resolve().parents[2] / "glue")
+    if glue_dir not in sys.path:
+        sys.path.insert(0, glue_dir)
+    import translator
+
+    # The Ruby Key at a rest site.
+    screen, actions = translator._translate_rest({}, ["rest", "smith", "recall"], ["choose"])
+    assert screen["options"] == ["rest", "smith", "recall"]
+    assert actions[2] == {"type": "recall", "choice_index": 2}
+    assert translator.to_commod_command(actions[2], {}) == "choose 2"
+
+    # The Sapphire Key and its relic are alternatives; the Emerald Key is an extra.
+    rewards = [
+        {"reward_type": "GOLD", "gold": 3},
+        {"reward_type": "RELIC", "relic": {"id": "BGAnchor"}},
+        {"reward_type": "SAPPHIRE_KEY", "link": {"id": "BGAnchor"}},
+        {"reward_type": "EMERALD_KEY"},
+    ]
+    screen, _ = translator._translate_combat_reward({"rewards": rewards}, {})
+    groups = [r.get("link_group") for r in screen["rewards"]]
+    assert groups[0] is None and groups[3] is None
+    assert groups[1] is not None and groups[1] == groups[2]
+
+
 def test_translator_scry_grid_and_courier_unconditional_click():
     import json
     import sys
