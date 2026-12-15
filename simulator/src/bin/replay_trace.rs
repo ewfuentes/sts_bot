@@ -1,14 +1,15 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
 use rayon::prelude::*;
 use sts_simulator::card_db::{self, CardType};
 use sts_simulator::encounter_db::{self, EncounterPool};
+use sts_simulator::event_db;
 use sts_simulator::potion_db;
 use sts_simulator::power_db;
 use sts_simulator::relic_db;
 use sts_simulator::reward_deck::Character;
-use sts_simulator::{Card, GameState, Monster, Potion, Relic, RewardPools, Rng, Screen};
+use sts_simulator::{Action, Card, GameState, MapNodeKind, Monster, Potion, Relic, RewardPools, Rng, Screen};
 
 /// Fixed 64-bit FNV-1a hasher (independent of Rust stdlib DefaultHasher).
 struct Fnv1a64(u64);
@@ -102,8 +103,21 @@ fn normalize_vuln_indices(s: &str) -> String {
     out
 }
 
+/// Remove `, spares: SpareEncounters { .. }` (an `ActMap`'s encounters for event fights).
+fn strip_spare_encounters(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find(", spares: SpareEncounters {") {
+        out.push_str(&rest[..pos]);
+        rest = rest[pos..].split_once(" }").map_or("", |(_, after)| after);
+    }
+    out.push_str(rest);
+    out
+}
+
 fn normalize_trace_text(raw: &str) -> String {
-    let s = raw
+    let s = strip_spare_encounters(raw)
+        .replace(", event_rewards: None", "")
         .replace("DeadPendingSummon", "HalfDead")
         .replace(", lethal_response_used: false", "")
         .replace(", cannot_lose: false", "")
@@ -343,6 +357,26 @@ struct TraceResult {
     hash: u64,
     player_powers: BTreeSet<String>,
     monster_powers: BTreeSet<String>,
+    act2_events: Vec<EventVisit>,
+}
+
+/// An Act 2 event that was entered: its ID and the choices made in it.
+struct EventVisit {
+    event_id: String,
+    choices: Vec<String>,
+}
+
+/// The event in the current map node, if the player is in Act 2 on an event node.
+fn current_act2_event(state: &GameState) -> Option<&str> {
+    if state.act != 2 || matches!(state.current_screen(), Screen::Map { .. }) {
+        return None;
+    }
+    let node = state.screen.iter().rev().find_map(|s| match s {
+        Screen::Map { current_node, .. } => Some(*current_node),
+        _ => None,
+    })?;
+    let node = &state.map.as_ref()?.nodes[node];
+    (node.kind == MapNodeKind::Event).then_some(node.encounter.as_deref())?
 }
 
 fn run_trace(kind: String, seed: u64, mut state: GameState, step_limit: u32) -> TraceResult {
@@ -351,6 +385,7 @@ fn run_trace(kind: String, seed: u64, mut state: GameState, step_limit: u32) -> 
     let mut player_powers = BTreeSet::new();
     let mut monster_powers = BTreeSet::new();
     let mut steps: u32 = 0;
+    let mut act2_events: Vec<EventVisit> = Vec::new();
 
     record_powers(&state, &mut player_powers, &mut monster_powers);
     let mut actions = state.available_actions();
@@ -366,8 +401,20 @@ fn run_trace(kind: String, seed: u64, mut state: GameState, step_limit: u32) -> 
         }
 
         let idx = rng.gen_range(actions.len() as u64) as usize;
+        if let (Action::PickChoice { label, .. }, None, Some(visit)) =
+            (&actions[idx], state.active_combat(), act2_events.last_mut())
+        {
+            if current_act2_event(&state).is_some() {
+                visit.choices.push(label.clone());
+            }
+        }
         state.apply(&actions[idx]);
         steps += 1;
+        if matches!(actions[idx], Action::TravelTo { .. }) {
+            if let Some(event_id) = current_act2_event(&state) {
+                act2_events.push(EventVisit { event_id: event_id.to_string(), choices: vec![] });
+            }
+        }
 
         record_powers(&state, &mut player_powers, &mut monster_powers);
         actions = state.available_actions();
@@ -381,11 +428,37 @@ fn run_trace(kind: String, seed: u64, mut state: GameState, step_limit: u32) -> 
         hash: hasher.finish(),
         player_powers,
         monster_powers,
+        act2_events,
+    }
+}
+
+/// How often each Act 2 event was entered and each of its choices taken.
+fn print_act2_event_coverage(results: &[TraceResult]) {
+    let mut events: BTreeMap<&str, (u32, BTreeMap<&str, u32>)> =
+        event_db::act2_event_ids().into_iter().map(|id| (id, Default::default())).collect();
+    for visit in results.iter().flat_map(|r| &r.act2_events) {
+        let (entered, choices) = events.entry(&visit.event_id).or_default();
+        *entered += 1;
+        for label in &visit.choices {
+            // Which relic or potion was given doesn't matter here.
+            let label = ["Pay usable relic", "Pay", "Give potion"]
+                .into_iter()
+                .find(|kind| label.strip_prefix(kind).is_some_and(|rest| rest.starts_with(": ")))
+                .unwrap_or(label);
+            *choices.entry(label).or_insert(0) += 1;
+        }
+    }
+    eprintln!("=== Act 2 event coverage ===");
+    for (id, (entered, choices)) in events {
+        eprintln!("{id}: entered {entered}, chosen {choices:?}");
     }
 }
 
 enum Job {
     Full { seed: u64 },
+    /// A run through Act 2. A random player rarely survives Act 1 with the normal HP, so
+    /// `hp` can replace it.
+    FullAct2 { seed: u64, hp: Option<u16> },
     Encounter { enc_id: &'static str, seed: u64 },
     RandomDeck { enc_id: &'static str, seed: u64 },
 }
@@ -483,6 +556,11 @@ fn main() {
             jobs.push(Job::RandomDeck { enc_id, seed });
         }
     }
+    for hp in [None, Some(500)] {
+        for seed in 0..games_per_kind {
+            jobs.push(Job::FullAct2 { seed, hp });
+        }
+    }
 
     // Parallel execution with deterministic output order (Rayon preserves input order on collect).
     let results: Vec<TraceResult> = jobs
@@ -492,6 +570,18 @@ fn main() {
                 let state = GameState::new_ironclad_game_with_final_act(seed, final_act)
                     .expect("validated final_act");
                 run_trace("full".to_string(), seed, state, step_limit)
+            }
+            Job::FullAct2 { seed, hp } => {
+                let mut state = GameState::new_ironclad_game_with_final_act(seed, 2)
+                    .expect("valid final_act");
+                match hp {
+                    None => run_trace("full_act2".to_string(), seed, state, step_limit),
+                    Some(hp) => {
+                        state.hp = hp;
+                        state.max_hp = hp;
+                        run_trace(format!("full_act2:{hp}hp"), seed, state, step_limit.max(10_000))
+                    }
+                }
             }
             Job::Encounter { enc_id, seed } => {
                 let relics = vec![Relic {
@@ -563,4 +653,5 @@ fn main() {
         all_monster_powers
     );
     eprintln!("Known powers never seen ({}): {:?}", unseen.len(), unseen);
+    print_act2_event_coverage(&results);
 }

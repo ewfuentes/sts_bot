@@ -28,15 +28,30 @@ pub struct MapNode {
 
 use std::sync::Arc;
 
+/// Encounters left over once the map's own nodes have theirs: the next ones of the act's
+/// shuffled lists (`AbstractDungeon.monsterList` / `eliteMonsterList`), for events that
+/// start a fight.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpareEncounters {
+    pub hallway: Option<String>,
+    pub elite: Option<String>,
+}
+
 /// Immutable act map shared across MCTS clones via `Arc`.
 #[derive(Debug, Clone)]
 pub struct ActMap {
     pub nodes: Arc<Vec<MapNode>>,
+    /// Hidden like `MapNode::encounter`, so not serialized.
+    pub spares: Arc<SpareEncounters>,
 }
 
 impl ActMap {
     pub fn new(nodes: Vec<MapNode>) -> Self {
-        Self { nodes: Arc::new(nodes) }
+        Self::with_spares(nodes, SpareEncounters::default())
+    }
+
+    pub fn with_spares(nodes: Vec<MapNode>, spares: SpareEncounters) -> Self {
+        Self { nodes: Arc::new(nodes), spares: Arc::new(spares) }
     }
 
     /// Number of rows in this act's map grid (7 columns per row).

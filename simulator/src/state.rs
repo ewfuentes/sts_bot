@@ -9,7 +9,8 @@ use crate::effects::{DamageSource, Effect, EffectTarget, HandFilter, HandSelectA
 use crate::map::{ActMap, MapNodeKind};
 use crate::pool::Pool;
 use crate::reward_deck::{self, Character, RewardDeck};
-use crate::screen::{EventOption, HandCard, Screen, ShopCard, ShopPotion, ShopRelic, TargetReason};
+use crate::event_db::{EventCondition, EventOptionInfo};
+use crate::screen::{EventCombatRewards, EventOption, HandCard, Screen, ShopCard, ShopPotion, ShopRelic, TargetReason};
 use crate::types::{Card, Monster, MonsterState, Potion, Relic};
 
 /// Accepts a single screen (CommunicationMod style, and the default
@@ -61,12 +62,11 @@ pub struct GameState {
     /// Reward pools for offline simulation. Not serialized.
     #[serde(skip)]
     pub reward_pools: Option<RewardPools>,
-    /// Queue of effects waiting to execute. Lives on GameState so it can
-    /// Effect queue used during action resolution; lives on GameState so effects can
-    /// be used both inside and outside combat.
-    /// Note: `#[serde(skip)]` means any paused mid-transition queue (including an
-    /// end-turn TargetSelect from a die relic) does not survive a JSON round trip.
-    #[serde(skip)]
+    /// Queue of effects waiting to execute. Lives on GameState so effects can be used
+    /// both inside and outside combat. Not empty while a sub-decision has paused it.
+    /// Written only by `to_json_with_stack`: the rest of a paused transition is meaningless
+    /// without the screens it returns to.
+    #[serde(default, skip_serializing)]
     pub effect_queue: std::collections::VecDeque<(Effect, ResolvedTarget)>,
     /// `fight_progress()` of the fight the player died in, recorded at death
     /// (the GameOver screen replaces the combat screen). 0 if the run ended
@@ -470,6 +470,147 @@ impl GameState {
     /// Call this after monsters are populated and before the player's first action.
     /// Initialize combat: copy deck into draw pile, shuffle, set energy, draw opening hand.
     pub fn start_combat(&mut self) {
+        self.queue_combat_start();
+        // One drain for the whole setup.
+        self.drain_effect_queue();
+    }
+
+    /// A combat screen for an encounter with its monsters in place, ready for `start_combat`.
+    fn build_combat_screen(&mut self, enc_id: &str, seed: u64) -> Screen {
+        let mut combat = Screen::new_combat(enc_id, seed);
+        let hp_scale = self.hp_scale_for(enc_id);
+        // Populate monsters from encounter_db
+        if let Some(enc) = encounter_db::lookup(enc_id) {
+            if let Screen::Combat { monsters, rng, .. } = &mut combat {
+                for em in enc.monsters {
+                    // The encounter's own move order, else the monster_db
+                    // pattern (pools draw one of their orders)
+                    let pattern = if let Some(pattern) = em.pattern {
+                        pattern
+                    } else if let Some(info) = monster_db::lookup(em.id) {
+                        self.move_order_decks.draw(info)
+                    } else {
+                        monster_db::MovePattern::default()
+                    };
+                    let hp = scale_hp(em.hp, hp_scale);
+                    monsters.push(crate::types::Monster {
+                        id: em.id.to_string(),
+                        name: em.id.to_string(),
+                        hp,
+                        max_hp: hp,
+                        block: 0,
+                        intent: "UNKNOWN".to_string(),
+                        damage: None,
+                        hits: 1,
+                        powers: vec![],
+                        state: MonsterState::Alive,
+                        move_index: em.move_index,
+                        pattern,
+                        lethal_response_used: false,
+                        cannot_lose: false,
+                        x: em.x,
+                    });
+                }
+
+                // Extra monsters drawn without replacement from a shared pool
+                // (e.g. Act 1 Gremlin Teams: BGSpawnTwoGremlinsAction.POSX[1..=2]).
+                if let Some(ps) = enc.pool_spawn {
+                    let mut pool_indices: Vec<usize> = (0..ps.pool.len()).collect();
+                    rng.shuffle(&mut pool_indices);
+                    for (slot, &pick) in pool_indices[..ps.xs.len()].iter().enumerate() {
+                        let (gid, ghp) = ps.pool[pick];
+                        let pattern = if let Some(info) = monster_db::lookup(gid) {
+                            self.move_order_decks.draw(info)
+                        } else {
+                            monster_db::MovePattern::default()
+                        };
+                        monsters.push(crate::types::Monster {
+                            id: gid.to_string(),
+                            name: gid.to_string(),
+                            hp: ghp,
+                            max_hp: ghp,
+                            block: 0,
+                            intent: "UNKNOWN".to_string(),
+                            damage: None,
+                            hits: 1,
+                            powers: vec![],
+                            state: MonsterState::Alive,
+                            move_index: 0,
+                            pattern,
+                            lethal_response_used: false,
+                            cannot_lose: false,
+                            x: Some(ps.xs[slot]),
+                        });
+                    }
+                }
+            }
+        }
+        combat
+    }
+
+    /// Seed of the map node the player is on (0 without a map).
+    fn current_node_seed(&self) -> u64 {
+        let node = self.screen.iter().rev().find_map(|s| match s {
+            Screen::Map { current_node, .. } => Some(*current_node),
+            _ => None,
+        });
+        self.map.as_ref().zip(node).and_then(|(m, n)| m.nodes.get(n)).map_or(0, |n| n.seed)
+    }
+
+    /// The next encounter of the current act's shuffled list, after those the map's nodes
+    /// took (`getMonsterForRoomCreation` / `getEliteMonsterForRoomCreation`). Bosses
+    /// (`BGMindBloom`), and states without the hidden spares (read from JSON), get a random
+    /// one from `pool` instead.
+    fn next_event_encounter(&mut self, pool: encounter_db::EncounterPool) -> String {
+        let spare = self.map.as_ref().and_then(|m| match pool {
+            encounter_db::EncounterPool::Strong => m.spares.hallway.clone(),
+            encounter_db::EncounterPool::Elite => m.spares.elite.clone(),
+            _ => None,
+        });
+        spare.unwrap_or_else(|| {
+            let mut ids = encounter_db::encounter_pool(self.act, pool);
+            self.misc_rng.shuffle(&mut ids);
+            ids.first().unwrap_or_else(|| panic!("no {pool:?} encounters in act {}", self.act)).to_string()
+        })
+    }
+
+    /// Whether an event option with this condition is offered.
+    pub fn meets_event_condition(&self, condition: &EventCondition) -> bool {
+        match condition {
+            EventCondition::MinGold(gold) => self.gold >= *gold,
+            EventCondition::HasRelic(id) => self.has_relic(id),
+            EventCondition::HasUpgradableCard => !self.upgradeable_cards().is_empty(),
+            EventCondition::HasPurgeableCard => !self.purgeable_cards().is_empty(),
+            EventCondition::HasPurgeableCardOfRarity(rarities) => {
+                !self.purgeable_cards_of_rarity(rarities).is_empty()
+            }
+            EventCondition::HasPotion => self.potions.iter().any(|p| p.is_some()),
+            EventCondition::HasTradeableRelic => self.relics.iter().any(crate::relic_db::is_tradeable),
+            EventCondition::All(conditions) => conditions.iter().all(|c| self.meets_event_condition(c)),
+        }
+    }
+
+    /// The event options whose conditions hold, as choices. `seed` (the map node's) goes into
+    /// every effect that rolls a die, now or after a further question.
+    fn event_choices(&self, options: &'static [EventOptionInfo], seed: u64) -> Vec<(String, Vec<Effect>)> {
+        options
+            .iter()
+            .filter(|o| o.condition.as_ref().is_none_or(|c| self.meets_event_condition(c)))
+            .map(|o| {
+                let effects = o.effects.iter().map(|e| match e {
+                    Effect::EventDieRoll { outcomes, auto_apply_relics, .. } => {
+                        Effect::EventDieRoll { seed, outcomes, auto_apply_relics: *auto_apply_relics }
+                    }
+                    Effect::OfferEventOptions { options, .. } => Effect::OfferEventOptions { seed, options },
+                    other => other.clone(),
+                });
+                (o.label.to_string(), effects.collect())
+            })
+            .collect()
+    }
+
+    /// Set up the combat screen and queue its opening effects, without running them.
+    fn queue_combat_start(&mut self) {
         let mut shuffled_deck = self.deck.clone();
 
         let init_relic_states: Vec<crate::screen::CombatRelicState> = self.relics.iter()
@@ -537,9 +678,6 @@ impl GameState {
         let base_draw = self.player_turn_draw();
         self.effect_queue.push_back((Effect::Draw(base_draw), ResolvedTarget::NoTarget));
         self.effect_queue.push_back((Effect::RollDie, ResolvedTarget::NoTarget));
-
-        // One drain for the whole setup.
-        self.drain_effect_queue();
     }
 
     /// Queue reactive power triggers and resolve lethal responses after a monster is
@@ -757,24 +895,32 @@ impl GameState {
     }
 
     /// This state with any sub-screens above the fight in progress (target,
-    /// hand, X-cost select, ...) removed. The network reads the same thing from
-    /// both, and the result always serializes (X-cost select can't).
+    /// hand, X-cost select, ...) removed, along with the queued effects that were
+    /// waiting for them. The network reads the same thing from both, and the
+    /// result always serializes (X-cost select can't).
     pub fn without_combat_subscreens(&self) -> GameState {
         let mut out = self.clone();
         if self.active_combat().is_some() {
             if let Some(idx) = out.screen.iter().rposition(|s| matches!(s, Screen::Combat { .. })) {
-                out.screen.truncate(idx + 1);
+                if idx + 1 < out.screen.len() {
+                    out.screen.truncate(idx + 1);
+                    out.effect_queue.clear();
+                }
             }
         }
         out
     }
 
     /// JSON with the whole screen stack, bottom first, instead of only the top
-    /// screen; `from_json` reads either. Fails on screens that don't serialize
-    /// (X-cost select), so use `without_combat_subscreens` first.
+    /// screen, and any effects waiting for a sub-decision; `from_json` reads
+    /// either. Fails on screens that don't serialize (X-cost select), so use
+    /// `without_combat_subscreens` first.
     pub fn to_json_with_stack(&self) -> serde_json::Result<String> {
         let mut value = serde_json::to_value(self)?;
         value["screen"] = serde_json::to_value(&self.screen)?;
+        if !self.effect_queue.is_empty() {
+            value["effect_queue"] = serde_json::to_value(&self.effect_queue)?;
+        }
         serde_json::to_string(&value)
     }
 
@@ -1733,75 +1879,7 @@ impl GameState {
                                 kind, self.floor,
                             )
                         });
-                        let mut combat = Screen::new_combat(enc_id, node_seed);
-                        let hp_scale = self.hp_scale_for(enc_id);
-                        // Populate monsters from encounter_db
-                        if let Some(enc) = encounter_db::lookup(enc_id) {
-                            if let Screen::Combat { monsters, rng, .. } = &mut combat {
-                                for em in enc.monsters {
-                                    // The encounter's own move order, else the monster_db
-                                    // pattern (pools draw one of their orders)
-                                    let pattern = if let Some(pattern) = em.pattern {
-                                        pattern
-                                    } else if let Some(info) = monster_db::lookup(em.id) {
-                                        self.move_order_decks.draw(info)
-                                    } else {
-                                        monster_db::MovePattern::default()
-                                    };
-                                    let hp = scale_hp(em.hp, hp_scale);
-                                    monsters.push(crate::types::Monster {
-                                        id: em.id.to_string(),
-                                        name: em.id.to_string(),
-                                        hp,
-                                        max_hp: hp,
-                                        block: 0,
-                                        intent: "UNKNOWN".to_string(),
-                                        damage: None,
-                                        hits: 1,
-                                        powers: vec![],
-                                        state: MonsterState::Alive,
-                                        move_index: em.move_index,
-                                        pattern,
-                                        lethal_response_used: false,
-                                        cannot_lose: false,
-                                        x: em.x,
-                                    });
-                                }
-
-                                // Extra monsters drawn without replacement from a shared pool
-                                // (e.g. Act 1 Gremlin Teams: BGSpawnTwoGremlinsAction.POSX[1..=2]).
-                                if let Some(ps) = enc.pool_spawn {
-                                    let mut pool_indices: Vec<usize> = (0..ps.pool.len()).collect();
-                                    rng.shuffle(&mut pool_indices);
-                                    for (slot, &pick) in pool_indices[..ps.xs.len()].iter().enumerate() {
-                                        let (gid, ghp) = ps.pool[pick];
-                                        let pattern = if let Some(info) = monster_db::lookup(gid) {
-                                            self.move_order_decks.draw(info)
-                                        } else {
-                                            monster_db::MovePattern::default()
-                                        };
-                                        monsters.push(crate::types::Monster {
-                                            id: gid.to_string(),
-                                            name: gid.to_string(),
-                                            hp: ghp,
-                                            max_hp: ghp,
-                                            block: 0,
-                                            intent: "UNKNOWN".to_string(),
-                                            damage: None,
-                                            hits: 1,
-                                            powers: vec![],
-                                            state: MonsterState::Alive,
-                                            move_index: 0,
-                                            pattern,
-                                            lethal_response_used: false,
-                                            cannot_lose: false,
-                                            x: Some(ps.xs[slot]),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        combat
+                        self.build_combat_screen(enc_id, node_seed)
                     }
                     MapNodeKind::Rest => {
                         let mut options = Vec::new();
@@ -1827,25 +1905,8 @@ impl GameState {
                     MapNodeKind::Event => {
                         let event_id = encounter_id.as_deref();
                         if let Some(info) = event_id.and_then(crate::event_db::lookup) {
-                            let choices = info.options.iter().filter(|o| {
-                                match o.condition {
-                                    None => true,
-                                    Some(crate::event_db::EventCondition::MinGold(g)) => self.gold >= g,
-                                    Some(crate::event_db::EventCondition::HasRelic(id)) => self.has_relic(id),
-                                }
-                            }).map(|o| {
-                                let effects: Vec<Effect> = o.effects.iter().map(|e| {
-                                    match e {
-                                        Effect::EventDieRoll { outcomes, auto_apply_relics, .. } => {
-                                            Effect::EventDieRoll { seed: node_seed, outcomes, auto_apply_relics: *auto_apply_relics }
-                                        }
-                                        other => other.clone(),
-                                    }
-                                }).collect();
-                                (o.label.to_string(), effects)
-                            }).collect();
                             Screen::ChoiceSelect {
-                                choices,
+                                choices: self.event_choices(info.options, node_seed),
                                 target_index: None,
                             }
                         } else {
@@ -2230,8 +2291,18 @@ impl GameState {
                 }
             }
             Action::DiscardPotion { slot } => {
+                // Discarding a potion doesn't answer an event's question, so effects waiting
+                // for the answer keep waiting. On every other screen they resume too early,
+                // which is wrong as well but changes existing games (see `replay_trace`).
+                let mut paused = std::collections::VecDeque::new();
+                if matches!(self.current_screen(), Screen::ChoiceSelect { .. } | Screen::CardReward { .. })
+                    && self.active_combat().is_none()
+                {
+                    paused = std::mem::take(&mut self.effect_queue);
+                }
                 self.effect_queue.push_front((Effect::ConsumePotionSlot(*slot), ResolvedTarget::NoTarget));
                 self.drain_effect_queue();
+                self.effect_queue.extend(paused);
             }
             Action::UseRelic { relic_index, relic_id, .. } => {
                 let idx = *relic_index as usize;
@@ -2332,7 +2403,10 @@ impl GameState {
             pools.rare_deck.remove(&card.id);
             pools.colorless_deck.remove(&card.id);
         }
+        // The reward screen is still open: effects waiting for it to close stay queued.
+        let paused = std::mem::take(&mut self.effect_queue);
         self.add_card_to_deck(card.clone());
+        self.effect_queue.extend(paused);
     }
 
     /// Add `card` to the deck through `Effect::AddCardToDeck`, from an action handler.
@@ -2976,6 +3050,19 @@ impl GameState {
                     return EffectResult::Paused;
                 }
             }
+            Effect::PurgeFromDeckOfRarity(rarities) => {
+                let cards = self.purgeable_cards_of_rarity(rarities);
+                if !cards.is_empty() {
+                    self.push_screen(Screen::Grid {
+                        purpose: "purge".to_string(),
+                        cards,
+                        skippable: false,
+                        remaining: 1,
+                        picked: vec![],
+                    });
+                    return EffectResult::Paused;
+                }
+            }
             Effect::UpgradeFromDeck => {
                 let cards = self.upgradeable_cards();
                 if !cards.is_empty() {
@@ -3226,6 +3313,61 @@ impl GameState {
                     }
                 }
             }
+            Effect::LoseRelic(relic_id) => {
+                if let Some(idx) = self.relics.iter().rposition(|r| r.id == *relic_id) {
+                    self.relics.remove(idx);
+                    if let Some(Screen::Combat { relic_states, .. }) = find_combat_in(&mut self.screen) {
+                        if idx < relic_states.len() {
+                            relic_states.remove(idx);
+                        }
+                    }
+                }
+            }
+            Effect::LoseRandomTradeableRelic => {
+                let mut relics = self.relics.clone();
+                self.misc_rng.shuffle(&mut relics);
+                if let Some(relic) = relics.into_iter().find(crate::relic_db::is_tradeable) {
+                    self.effect_queue.push_front((Effect::LoseRelic(relic.id), ResolvedTarget::NoTarget));
+                }
+            }
+            Effect::ChooseRelicToLose => {
+                // Copies of one relic are the same choice: `loseRelic` goes by ID.
+                let mut choices: Vec<(String, Vec<Effect>)> = Vec::new();
+                for relic in self.relics.iter().filter(|r| crate::relic_db::is_tradeable(r)) {
+                    let label = lose_relic_label(&relic.id);
+                    if !choices.iter().any(|(l, _)| *l == label) {
+                        choices.push((label, vec![Effect::LoseRelic(relic.id.clone())]));
+                    }
+                }
+                if !choices.is_empty() {
+                    self.push_screen(Screen::ChoiceSelect { choices, target_index: None });
+                    return EffectResult::Paused;
+                }
+            }
+            Effect::ChoosePotionToLose { then } => {
+                let mut choices: Vec<(String, Vec<Effect>)> = Vec::new();
+                for (nth, potion) in self.potions.iter().flatten().enumerate() {
+                    let label = format!("Give potion: {}", potion.id);
+                    if !choices.iter().any(|(l, _)| *l == label) {
+                        choices.push((label, vec![Effect::LoseHeldPotion { nth: nth as u8, then }]));
+                    }
+                }
+                if !choices.is_empty() {
+                    self.push_screen(Screen::ChoiceSelect { choices, target_index: None });
+                    return EffectResult::Paused;
+                }
+            }
+            Effect::LoseHeldPotion { nth, then } => {
+                // The buttons keep their numbers if a potion is used or discarded while they
+                // are shown, so a button can then mean the next potion, or none.
+                let held = self.potions.iter().enumerate().filter(|(_, p)| p.is_some());
+                if let Some((slot, _)) = held.skip(*nth as usize).next() {
+                    for effect in then.iter().rev() {
+                        self.effect_queue.push_front((effect.clone(), ResolvedTarget::NoTarget));
+                    }
+                    self.effect_queue.push_front((Effect::ConsumePotionSlot(slot as u8), ResolvedTarget::NoTarget));
+                }
+            }
             Effect::DecrementRelicCounter(relic_id) => {
                 let mut became_used_up = false;
                 if let Some(r) = self.relics.iter_mut().find(|r| r.id == *relic_id && r.counter > 0) {
@@ -3366,6 +3508,31 @@ impl GameState {
                     return EffectResult::Paused;
                 }
             }
+            Effect::OfferEventOptions { seed, options } => {
+                let choices = self.event_choices(options, *seed);
+                if !choices.is_empty() {
+                    self.push_screen(Screen::ChoiceSelect { choices, target_index: None });
+                    return EffectResult::Paused;
+                }
+            }
+            Effect::StartEventCombat { pool, relic, upgraded_cards } => {
+                let encounter = self.next_event_encounter(*pool);
+                let seed = self.current_node_seed();
+                let mut combat = self.build_combat_screen(&encounter, seed);
+                // Left for the end of the fight if the deck's order isn't known yet.
+                let drawn = self.reward_pools.as_mut()
+                    .filter(|p| *relic && p.relic_deck.is_ordered())
+                    .and_then(|p| p.draw_relic());
+                if let Screen::Combat { event_rewards, .. } = &mut combat {
+                    *event_rewards = Some(EventCombatRewards {
+                        has_relic: *relic,
+                        relic: drawn,
+                        upgraded_cards: *upgraded_cards,
+                    });
+                }
+                self.push_screen(combat);
+                self.queue_combat_start();
+            }
             Effect::EventDieRollGamblersBrew { outcomes } => {
                 // BGGremlinWheelGame CUR_SCREEN.POTION: pick any of the 6 results.
                 let choices: Vec<(String, Vec<Effect>)> = outcomes
@@ -3503,6 +3670,16 @@ impl GameState {
                                 ResolvedTarget::NoTarget,
                             ));
                         }
+                    }
+                }
+            }
+            Effect::DrawAndGainPotion => {
+                if !self.has_relic("BGSozu") {
+                    if let Some(id) = self.reward_pools.as_mut().and_then(|p| p.potion_deck.draw()) {
+                        self.effect_queue.push_front((
+                            Effect::GainPotion(Potion { id: id.clone(), name: id }),
+                            ResolvedTarget::NoTarget,
+                        ));
                     }
                 }
             }
@@ -3664,6 +3841,20 @@ impl GameState {
                         from_elite: false,
                         curse_on_close: false,
                     });
+                    return EffectResult::Paused;
+                }
+            }
+            Effect::OpenPotionRewards { count } => {
+                let mut rewards = Vec::new();
+                if let Some(pools) = &mut self.reward_pools {
+                    for _ in 0..*count {
+                        if let Some(id) = pools.potion_deck.draw() {
+                            rewards.push(crate::screen::Reward::potion(Potion { id: id.clone(), name: id }));
+                        }
+                    }
+                }
+                if !rewards.is_empty() {
+                    self.push_screen(Screen::CombatRewards { rewards, from_elite: false, curse_on_close: false });
                     return EffectResult::Paused;
                 }
             }
@@ -5693,9 +5884,14 @@ impl GameState {
             }
             self.pop_screen();
         }
-        if let Screen::Combat { encounter, .. } = self.current_screen() {
+        if let Screen::Combat { encounter, event_rewards, .. } = self.current_screen() {
             let encounter = encounter.clone();
-            let mut rewards = self.generate_combat_rewards(&encounter);
+            let event_rewards = event_rewards.clone();
+            let in_event_room = event_rewards.is_some();
+            let mut rewards = match event_rewards {
+                Some(event) => self.generate_event_combat_rewards(&encounter, event),
+                None => self.generate_combat_rewards(&encounter),
+            };
             rewards.extend(carried_potions);
             if self.screen.len() > 1 {
                 self.screen.pop();
@@ -5707,7 +5903,9 @@ impl GameState {
                 self.effect_queue.push_back((Effect::WinRun, ResolvedTarget::NoTarget));
                 return;
             }
-            if encounter_db::is_boss(&encounter) {
+            if in_event_room {
+                self.push_screen(Screen::CombatRewards { rewards, from_elite: false, curse_on_close: false });
+            } else if encounter_db::is_boss(&encounter) {
                 if self.act < 3 {
                     let boss_relic_screen = self.generate_boss_relic_screen();
                     self.push_screen(boss_relic_screen);
@@ -5727,6 +5925,45 @@ impl GameState {
                 self.push_screen(Screen::CombatRewards { rewards, from_elite, curse_on_close: false });
             }
         }
+    }
+
+    /// Rewards for a fight inside an event room, in the mod's order: the encounter's gold and
+    /// the relic are added when the fight starts (`BGColosseum.java:53-74`), potions at its
+    /// end (`AbstractBGDungeon.addPotionToRewardsPatch`), and the card reward when the
+    /// reward screen opens.
+    fn generate_event_combat_rewards(
+        &mut self,
+        encounter: &str,
+        event: EventCombatRewards,
+    ) -> Vec<crate::screen::Reward> {
+        use crate::screen::Reward;
+        let spec = encounter_db::rewards_for(encounter);
+        let mut rewards = Vec::new();
+        if let Some(gold) = spec.as_ref().map(|s| s.gold).filter(|&g| g > 0) {
+            rewards.push(Reward::gold(gold));
+        }
+        if event.has_relic {
+            let relic = event.relic.or_else(|| self.reward_pools.as_mut().and_then(|p| p.draw_relic()));
+            if let Some(id) = relic {
+                rewards.push(Reward::relic(Relic {
+                    id: id.clone(), name: id,
+                    counter: -1, clickable: false, pulsing: false,
+                }));
+            }
+        }
+        let potions = usize::from(spec.is_some_and(|s| s.potion))
+            + usize::from(self.has_relic("BGWhite Beast Statue"));
+        for _ in 0..potions {
+            if let Some(id) = self.reward_pools.as_mut().and_then(|p| p.potion_deck.draw()) {
+                rewards.push(Reward::potion(Potion { id: id.clone(), name: id }));
+            }
+        }
+        if event.upgraded_cards {
+            rewards.push(Reward::upgraded_card(self.draw_reward_cards("UPGRADED_CARD")));
+        } else {
+            rewards.push(Reward::card(self.draw_reward_cards("CARD")));
+        }
+        rewards
     }
 
     fn generate_combat_rewards(&mut self, encounter: &str) -> Vec<crate::screen::Reward> {
@@ -5964,6 +6201,16 @@ impl GameState {
             .iter()
             .filter(|c| !matches!(c.id.as_str(), "AscendersBane" | "BGAscendersBane"))
             .cloned()
+            .collect()
+    }
+
+    /// Purgeable cards of one of these rarities. Curse and Status cards have rarities of
+    /// their own in the mod (`CardRarity.CURSE`, `SPECIAL`), which `card_db` doesn't record.
+    fn purgeable_cards_of_rarity(&self, rarities: &[card_db::CardRarity]) -> Vec<Card> {
+        self.purgeable_cards()
+            .into_iter()
+            .filter(|c| !matches!(card_type_of(c), Some(card_db::CardType::Curse | card_db::CardType::Status)))
+            .filter(|c| card_db::lookup(&c.id).is_some_and(|info| rarities.contains(&info.rarity)))
             .collect()
     }
 
@@ -6557,6 +6804,16 @@ fn grid_actions(cards: &[Card], skippable: bool, remaining: u8) -> Vec<Action> {
         actions.push(Action::Skip);
     }
     actions
+}
+
+/// Label of the choice to give a relic away. The two wordings give every tradeable relic its
+/// own bucket in the network's hash of option labels (`py::label_bucket`); no single one does.
+fn lose_relic_label(id: &str) -> String {
+    if crate::relic_db::is_clickable_relic_in_mod(id) {
+        format!("Pay usable relic: {id}")
+    } else {
+        format!("Pay: {id}")
+    }
 }
 
 fn card_type_of(card: &Card) -> Option<card_db::CardType> {

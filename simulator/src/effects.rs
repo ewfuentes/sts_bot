@@ -1,13 +1,18 @@
+use serde::{Deserialize, Serialize};
+
+use crate::static_data::{self, LabelledEffects, StaticStr};
+
 /// An outcome range for event die rolls.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DieOutcome {
     pub min: u8,
     pub max: u8,
+    #[serde(deserialize_with = "static_data::slice")]
     pub effects: &'static [Effect],
 }
 
 /// What the damage amount is derived from at resolution time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DamageSource {
     /// Number of cards in the exhaust pile.
     ExhaustPileSize,
@@ -22,7 +27,7 @@ pub enum DamageSource {
 }
 
 /// How a queued card (`GameActionManager.cardQueue`) was scheduled.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueuedCardMode {
     /// Auto-played card from Havoc (`force_exhaust = true`) or Distilled Chaos (`force_exhaust = false`).
     AutoPlay { force_exhaust: bool },
@@ -40,14 +45,18 @@ pub enum QueuedCardMode {
 }
 
 /// What happens when a card effect resolves.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Effect {
     Damage(i16),
     /// A monster gains block.
     MonsterBlock(u16),
     /// The first alive monster with `monster_id` gains `amount` block
     /// (`BGCenturion.takeTurn` Protect targeting `BGHealer`, `BGBronzeOrb` targeting `BGBronzeAutomaton`).
-    MonsterBlockById { monster_id: &'static str, amount: u16 },
+    MonsterBlockById {
+        #[serde(deserialize_with = "static_data::str")]
+        monster_id: StaticStr,
+        amount: u16,
+    },
     /// Every alive monster gains `amount` block in turn order (`BGGremlinLeader.takeTurn` case 1).
     MonsterBlockAll(u16),
     /// Reset a monster's block to 0 (end of monster turn).
@@ -73,14 +82,16 @@ pub enum Effect {
     LoseBlock(u16),
     ApplyPower {
         target: EffectTarget,
-        power_id: &'static str,
+        #[serde(deserialize_with = "static_data::str")]
+        power_id: StaticStr,
         amount: i16,
     },
     /// Remove a specific power from the target (`RemoveSpecificPowerAction`: Book of Stabbing,
     /// Bronze Automaton, Champ).
     RemovePower {
         target: EffectTarget,
-        power_id: &'static str,
+        #[serde(deserialize_with = "static_data::str")]
+        power_id: StaticStr,
     },
     Draw(u8),
     GainEnergy(u8),
@@ -104,6 +115,11 @@ pub enum Effect {
     PurgeFromDeckCount(u8),
     /// Open a skippable Grid screen to purge a card from the deck (BGPeace Pipe).
     PurgeFromDeckOptional,
+    /// Open a Grid screen to purge a card of one of these rarities from the deck
+    /// (`BGWeMeetAgain.getRanwiddableCards`). Curses have their own rarity in the mod.
+    PurgeFromDeckOfRarity(
+        #[serde(deserialize_with = "static_data::slice")] &'static [crate::card_db::CardRarity],
+    ),
     /// Open a Grid screen to upgrade a card from the deck.
     UpgradeFromDeck,
     /// Open a Grid screen to upgrade `count` cards from the deck (BGAstrolabe); auto-upgrades if <= count.
@@ -113,7 +129,7 @@ pub enum Effect {
     /// Upgrade the first non-upgraded starter Defend in the deck (BGWar Paint).
     UpgradeStarterDefend,
     /// Mark a persistent relic permanently used up (`counter = -2`; BGWar Paint / BGWhetstone).
-    MarkRelicUsedUp(&'static str),
+    MarkRelicUsedUp(#[serde(deserialize_with = "static_data::str")] StaticStr),
     /// Activate an out-of-combat clickable relic (BGWar Paint / BGWhetstone) by index in `GameState.relics`.
     ActivateOutOfCombatRelic { relic_index: u8 },
     /// Open a Grid screen to transform `count` non-curse cards from the deck (BGPandora's Box); auto-transforms if <= count.
@@ -130,7 +146,28 @@ pub enum Effect {
     /// (sets initial_counter, initializes combat uses if in combat, queues on_equip).
     GainRelic(String),
     /// Decrement a finite-charge relic's counter (sets -2 when reaching 0, matching mod setCounter(-2)).
-    DecrementRelicCounter(&'static str),
+    DecrementRelicCounter(#[serde(deserialize_with = "static_data::str")] StaticStr),
+    /// Lose the relic with this ID: the last one held, if there are several
+    /// (`AbstractPlayer.loseRelic` keeps overwriting the relic it will remove).
+    LoseRelic(String),
+    /// Lose a tradeable relic picked at random with `misc_rng` (`BGNloth.<init>`:
+    /// shuffle the relics, take the first with `usableAsPayment()`).
+    LoseRandomTradeableRelic,
+    /// The player chooses a tradeable relic to lose (`RelicTradingScreen`).
+    ChooseRelicToLose,
+    /// The player chooses a held potion to lose; `then` is queued if it is destroyed
+    /// (the potion buttons of `BGNloth` and `BGTheJoust`).
+    ChoosePotionToLose {
+        #[serde(deserialize_with = "static_data::slice")]
+        then: &'static [Effect],
+    },
+    /// Destroy the `nth` held potion, counting only filled slots, then queue `then`.
+    /// Does nothing if fewer potions are held.
+    LoseHeldPotion {
+        nth: u8,
+        #[serde(deserialize_with = "static_data::slice")]
+        then: &'static [Effect],
+    },
     /// Gain a random relic from the relic pool (delegates to GainRelic).
     GainRandomRelic,
     /// Gain a random curse from the curse pool.
@@ -152,6 +189,9 @@ pub enum Effect {
     GainRandomRareCard,
     /// Open CombatRewards with 3 random potions (BGNeowReward THREE_POTIONS; also advances card_deck by 3).
     OpenThreePotionsReward,
+    /// Open CombatRewards with `count` random potions and no cards (`BGWomanInBlue`,
+    /// `event.noCardsInRewards = true`).
+    OpenPotionRewards { count: u8 },
     /// Upgrade the first non-upgraded starter strike in the deck.
     UpgradeStrike,
     /// Remove the first starter strike from the deck.
@@ -177,12 +217,39 @@ pub enum Effect {
     /// `auto_apply_relics`: true for events where the mod automatically applies Abacus/Toolbox/
     /// Gambling Chip (e.g. `BGLab`, `BGAccursedBlacksmith`), false for explicit-choice events
     /// (e.g. `BGWheel of Change`, `BGScrapOoze`, `BGDeadAdventurer`).
-    EventDieRoll { seed: u64, outcomes: &'static [DieOutcome], auto_apply_relics: bool },
+    EventDieRoll {
+        seed: u64,
+        #[serde(deserialize_with = "static_data::slice")]
+        outcomes: &'static [DieOutcome],
+        auto_apply_relics: bool,
+    },
     /// Reroll an event die via `BGGambling Chip` (once per event roll, no further reroll).
-    EventDieRollReroll { seed: u64, outcomes: &'static [DieOutcome] },
+    EventDieRollReroll {
+        seed: u64,
+        #[serde(deserialize_with = "static_data::slice")]
+        outcomes: &'static [DieOutcome],
+    },
     /// Choose any outcome on a multi-outcome event die roll after spending Gambler's Brew
     /// (`BGGremlinWheelGame` `CUR_SCREEN.POTION`).
-    EventDieRollGamblersBrew { outcomes: &'static [DieOutcome] },
+    EventDieRollGamblersBrew {
+        #[serde(deserialize_with = "static_data::slice")]
+        outcomes: &'static [DieOutcome],
+    },
+    /// Offer further options in the same event (`BGKnowingSkull`'s second question), filtered
+    /// by the same conditions as an event's first options. Seed is injected at event setup.
+    OfferEventOptions {
+        seed: u64,
+        #[serde(deserialize_with = "static_data::slice")]
+        options: &'static [crate::event_db::EventOptionInfo],
+    },
+    /// Fight an encounter from `pool` inside the current event room
+    /// (`enterCombatFromImage`: `BGColosseum`, and `BGMindBloom` in Act 3). The rewards are the
+    /// encounter's own plus a relic if `relic`, with the cards upgraded if `upgraded_cards`.
+    StartEventCombat {
+        pool: crate::encounter_db::EncounterPool,
+        relic: bool,
+        upgraded_cards: bool,
+    },
     /// Scry up to `count` cards from the top of the draw pile (`BGGoldenEye`).
     Scry(u8),
     /// Discard a card during `Screen::ScrySelect`.
@@ -202,6 +269,9 @@ pub enum Effect {
     GainPotion(crate::types::Potion),
     /// Gain a random potion from the potion pool into an empty slot (delegates to GainPotion).
     GainRandomPotion,
+    /// Draw a random potion and try to gain it: it is drawn, then lost, when the slots are
+    /// full, and not drawn with `BGSozu` (`BGKnowingSkull.obtainReward` case 0).
+    DrawAndGainPotion,
     /// Heal up to a minimum HP (e.g. Meat on the Bone heals to 4 if below).
     HealToMinHP(u16),
     /// Gain 1 block if current block is 0 (Orichalcum).
@@ -217,7 +287,8 @@ pub enum Effect {
     /// fight finishes).
     WinRun,
     AddCardToPile {
-        card_id: &'static str,
+        #[serde(deserialize_with = "static_data::str")]
+        card_id: StaticStr,
         pile: Pile,
         count: u8,
     },
@@ -246,27 +317,31 @@ pub enum Effect {
     /// If exhaust_matched is true, exhaust the matched cards.
     ForEachInHand {
         filter: HandFilter,
+        #[serde(deserialize_with = "static_data::slice")]
         per_card: &'static [Effect],
         exhaust_matched: bool,
     },
     /// Same as `ForEachInHand` with an added relic attack bonus (Strike Dummy / Wrist Blade).
     ForEachInHandWithBonus {
         filter: HandFilter,
+        #[serde(deserialize_with = "static_data::slice")]
         per_card: &'static [Effect],
         exhaust_matched: bool,
         bonus: i16,
     },
     /// Present the player with a choice between N named effect lists.
     /// Each entry is (label, effects). The player picks one and those effects are queued.
-    ChooseOne(&'static [(&'static str, &'static [Effect])]),
+    ChooseOne(#[serde(deserialize_with = "static_data::labelled_effects")] LabelledEffects),
     /// Same as `ChooseOne` with an added relic attack bonus applied to nested damage effects.
     ChooseOneWithBonus {
-        options: &'static [(&'static str, &'static [Effect])],
+        #[serde(deserialize_with = "static_data::labelled_effects")]
+        options: LabelledEffects,
         bonus: i16,
     },
     /// Same as `ChooseOne`, resolving `TargetReason::Pending` inside nested options to `TargetReason::Relic(relic_id)`.
     ChooseOneForRelic {
-        options: &'static [(&'static str, &'static [Effect])],
+        #[serde(deserialize_with = "static_data::labelled_effects")]
+        options: LabelledEffects,
         relic_id: String,
     },
     /// X-cost: present choices for spending 0..=current_energy. Per-energy effects are
@@ -274,6 +349,7 @@ pub enum Effect {
     /// `fixed_cost` is captured at card-play time per `BGXCostCardAction` (follow-up copy >
     /// `BGConfusionPower` > `isInAutoplay` / `SkillsCostZero` > `isCostModifiedForTurn`).
     XCost {
+        #[serde(deserialize_with = "static_data::slice")]
         per_energy: &'static [Effect],
         bonus: i16,
         card_type: crate::card_db::CardType,
@@ -285,6 +361,7 @@ pub enum Effect {
     ConditionalOnDieRoll {
         min: u8,
         max: u8,
+        #[serde(deserialize_with = "static_data::slice")]
         effects: &'static [Effect],
     },
     /// Dispose a played card to the appropriate pile. Only created dynamically
@@ -312,7 +389,11 @@ pub enum Effect {
     DamageFixedTargetSelect { amount: i16, reason: crate::screen::TargetReason },
     /// Push a TargetSelect screen for the player to choose an enemy target,
     /// then apply a power to the chosen target (used by Weak/Fear potions).
-    ApplyPowerTargetSelect { power_id: &'static str, amount: i16 },
+    ApplyPowerTargetSelect {
+        #[serde(deserialize_with = "static_data::str")]
+        power_id: StaticStr,
+        amount: i16,
+    },
     /// Push a TargetSelect screen for a shiv attack: ShivOnUseCard + Damage(1) + TickDownAttackPowers.
     /// Snapshots weak/vuln state when executed (used by Cunning Potion and BGNinjaScroll).
     ShivTargetSelect,
@@ -336,10 +417,22 @@ pub enum Effect {
     /// summoning and inserting it into `turn_order` per `SpawnMonsterAction(m, false)`.
     /// Gets its move pattern the same way as an encounter monster (drawing from
     /// `GameState.move_order_decks` when its `MonsterInfo.pattern` is a pool).
-    SpawnMonster { id: &'static str, hp: u16, x: Option<i16> },
+    SpawnMonster {
+        #[serde(deserialize_with = "static_data::str")]
+        id: StaticStr,
+        hp: u16,
+        x: Option<i16>,
+    },
     /// Walk `slots` in order and spawn `id` with `hp` at each `x` coordinate where no
     /// living monster (`MonsterState::Alive`) currently stands, up to `max` summons per use.
-    SummonIntoFreeSlots { id: &'static str, hp: u16, slots: &'static [i16], max: u8 },
+    SummonIntoFreeSlots {
+        #[serde(deserialize_with = "static_data::str")]
+        id: StaticStr,
+        hp: u16,
+        #[serde(deserialize_with = "static_data::slice")]
+        slots: &'static [i16],
+        max: u8,
+    },
     /// Spawn or rally monsters from a shared `(id, hp)` pool into fixed slot `x` coordinates
     /// (`BGSpawnTwoGremlinsForGremlinLeaderAction`):
     /// - `initial: true` (pre-battle): draw `slots.len()` distinct entries without replacement
@@ -348,7 +441,9 @@ pub enum Effect {
     ///   mod's index-into-monster-list bug, dead ones included), look up slot `i`'s type from
     ///   any monster that has stood at `slots[i]`, and spawn all empty slots in reverse order.
     RallyPoolSlots {
+        #[serde(deserialize_with = "static_data::pairs")]
         pool: &'static [(&'static str, u16)],
+        #[serde(deserialize_with = "static_data::slice")]
         slots: &'static [i16],
         initial: bool,
     },
@@ -365,7 +460,11 @@ pub enum Effect {
     /// Activate an owned DieControlledRelic via an active wildcard power (BGActivateDieAbilityAction).
     ActivateDieRelic { relic_index: u8 },
     /// Remove a wildcard die trigger power, optionally firing its onRemove fallback.
-    RemoveTriggerDiePower { power_id: &'static str, activate_fallback: bool },
+    RemoveTriggerDiePower {
+        #[serde(deserialize_with = "static_data::str")]
+        power_id: StaticStr,
+        activate_fallback: bool,
+    },
     /// End-of-player-turn phase (relic EOT, power EOT).
     EndPlayerTurn,
     /// End-of-turn hand processing (in-hand card triggers, retain, ethereal exhaust, discard).
@@ -464,7 +563,7 @@ pub enum Effect {
     /// Fire a monster's on-death triggers (e.g. SporeCloud) and
     /// transition it to Dead. Queued when any monster reaches 0 HP.
     MonsterDeath(u8),
-    Custom(&'static str),
+    Custom(#[serde(deserialize_with = "static_data::str")] StaticStr),
 }
 
 /// What to do with cards selected from hand.
@@ -479,7 +578,7 @@ pub enum HandSelectAction {
 }
 
 /// Which pile to add a card to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pile {
     Draw,
     Discard,
@@ -487,7 +586,7 @@ pub enum Pile {
 }
 
 /// Which cards in hand to match.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HandFilter {
     /// All cards in hand.
     AllCards,
@@ -498,7 +597,7 @@ pub enum HandFilter {
 }
 
 /// Who an effect targets (used in static card/power definitions).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EffectTarget {
     TargetEnemy,
     _Self,
@@ -507,7 +606,7 @@ pub enum EffectTarget {
 }
 
 /// Resolved target for effects in the effect queue at runtime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResolvedTarget {
     Monster(u8),
     Player,

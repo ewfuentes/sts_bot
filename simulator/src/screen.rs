@@ -99,6 +99,20 @@ pub struct CombatRelicState {
     pub lantern_ready: bool,
 }
 
+/// Rewards of a fight started by an event (`Effect::StartEventCombat`), on top of the
+/// encounter's own. The room stays an event room, so these replace the elite and boss rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventCombatRewards {
+    /// The rewards include a relic.
+    pub has_relic: bool,
+    /// That relic, drawn when the fight starts (`BGColosseum.java:70`). Hidden from the player
+    /// until the fight ends, so not serialized; a missing one is drawn at the end instead.
+    #[serde(skip)]
+    pub relic: Option<String>,
+    /// The card reward is upgraded (`AbstractBGDungeon.java:344`).
+    pub upgraded_cards: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TargetReason {
     Card(Card),
@@ -167,6 +181,9 @@ pub enum Screen {
         /// Per-relic combat state (parallel to `GameState.relics`).
         #[serde(default)]
         relic_states: Vec<CombatRelicState>,
+        /// Set for a fight inside an event room.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_rewards: Option<EventCombatRewards>,
         /// Per-combat RNG, seeded from the map node's seed.
         #[serde(skip)]
         rng: crate::rng::Rng,
@@ -241,13 +258,13 @@ pub enum Screen {
     },
     TargetSelect {
         reason: TargetReason,
-        #[serde(skip)]
+        #[serde(default)]
         effects: Vec<Effect>,
     },
     ChoiceSelect {
-        #[serde(skip)]
+        #[serde(default)]
         choices: Vec<(String, Vec<Effect>)>,
-        #[serde(skip)]
+        #[serde(default)]
         target_index: Option<u8>,
     },
     /// Energy selection screen for X-cost cards. The player chooses how much
@@ -370,6 +387,7 @@ impl Screen {
             die_locked: true,
             took_damage_this_turn: false,
             relic_states: vec![],
+            event_rewards: None,
             rng: crate::rng::Rng::from_seed(seed),
         }
     }

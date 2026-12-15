@@ -294,12 +294,11 @@ impl SearchJob {
 
 /// Whether the policy's prior, computed on the network's JSON input, lines up
 /// with `state`'s legal actions. The round trip restores them, in order, except
-/// on an X-cost select (sent without its sub-screens) or a choice select (its
-/// effects aren't serialized); the test below checks that against
-/// `keeps_legal_actions`, which compares them directly but re-parses the JSON.
+/// on an X-cost select (sent without its sub-screens); the test below checks
+/// that against `keeps_legal_actions`, which compares them directly but
+/// re-parses the JSON.
 fn prior_lines_up(state: &sts_simulator::GameState) -> bool {
-    !matches!(state.current_screen(),
-              sts_simulator::Screen::XCostSelect { .. } | sts_simulator::Screen::ChoiceSelect { .. })
+    !matches!(state.current_screen(), sts_simulator::Screen::XCostSelect { .. })
 }
 
 /// Whether the network's JSON input for `state` restores its legal actions, in
@@ -337,8 +336,8 @@ mod tests {
 
     /// The policy's prior is computed on the network's JSON input and applied
     /// to the real state's legal actions. The round trip keeps them (in order)
-    /// on combat sub-screens; it loses them only on X-cost selects and event
-    /// choices, which `keeps_legal_actions` detects so those leaves get a
+    /// on combat sub-screens and event choices; it loses them only on X-cost
+    /// selects, which `keeps_legal_actions` detects so those leaves get a
     /// uniform prior.
     #[test]
     fn network_inputs_keep_legal_actions_except_known_screens() {
@@ -370,7 +369,7 @@ mod tests {
         eprintln!("kept {kept} ({sub_screens} on combat sub-screens); lost: {lost:?}");
         assert!(sub_screens > 0, "no combat sub-screens were reached");
         for screen in lost.keys() {
-            assert!(matches!(screen.as_str(), "XCostSelect" | "ChoiceSelect"), "lost on {screen}");
+            assert_eq!(screen, "XCostSelect", "lost on {screen}");
         }
     }
 }

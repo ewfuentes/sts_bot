@@ -19,7 +19,7 @@ impl CardTarget {
 }
 
 /// Card type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CardType {
     Attack,
     Skill,
@@ -29,7 +29,7 @@ pub enum CardType {
 }
 
 /// Card rarity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum CardRarity {
     Basic,
     #[default]
