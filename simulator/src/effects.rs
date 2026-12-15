@@ -45,6 +45,9 @@ pub enum Effect {
     Damage(i16),
     /// A monster gains block.
     MonsterBlock(u16),
+    /// The first alive monster with `monster_id` gains `amount` block
+    /// (`BGCenturion.takeTurn` Protect targeting `BGHealer`, `BGBronzeOrb` targeting `BGBronzeAutomaton`).
+    MonsterBlockById { monster_id: &'static str, amount: u16 },
     /// Reset a monster's block to 0 (end of monster turn).
     DecayMonsterBlock,
     /// Damage from a monster to the player. Base damage is modified by the
@@ -420,8 +423,14 @@ pub enum Effect {
     EndOfRound,
     /// Set a monster's move (or state-machine state) index and update its displayed intent.
     SetMonsterMove(u8),
+    /// Replace a monster's move pattern, update its move for the current die roll/turn,
+    /// and refresh its displayed intent (`BGCenturion.furyBuff` -> `DieMoveAction`).
+    SetMonsterPattern(crate::monster_db::MovePattern),
     /// Heal an alive monster by up to `amount`, capped at `max_hp`.
     MonsterHeal(u16),
+    /// Heal every alive monster by up to `amount`, capped at each monster's `max_hp`
+    /// (`BGHealer.takeTurn` case 2).
+    MonsterHealAll(u16),
     /// Revive a `HalfDead` monster back to `Alive` at `hp` (capped at `max_hp`).
     ReviveMonster(u16),
     /// End a monster's "still up" lethal-response window (`cannot_lose = false`, matching

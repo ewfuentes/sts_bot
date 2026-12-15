@@ -156,6 +156,98 @@ static ACT1_BOSS: &[EncounterInfo] = &[
     },
 ];
 
+// ── Act 2 (The City) hallway encounters (`BGTheCity.generateStrongEnemies`, `BoardGame.java:581-635`) ──
+
+static ACT2_STRONG: &[EncounterInfo] = &[
+    EncounterInfo {
+        id: "BoardGame:Centurion A",
+        monsters: &[
+            // Behavior "B3": die 1-3 Protect (1), die 4-6 Slash (0).
+            EncounterMonster { id: "BGCenturion", hp: 15, move_index: 0, pattern: Some(MovePattern::DieRoll2([1, 0])) },
+            EncounterMonster { id: "BGHealer", hp: 12, move_index: 0, pattern: None },
+        ],
+    },
+    EncounterInfo {
+        id: "BoardGame:Centurion B",
+        monsters: &[
+            // Behavior "3B": die 1-3 Slash (0), die 4-6 Protect (1).
+            EncounterMonster { id: "BGCenturion", hp: 15, move_index: 0, pattern: Some(MovePattern::DieRoll2([0, 1])) },
+            EncounterMonster { id: "BGHealer", hp: 12, move_index: 0, pattern: None },
+        ],
+    },
+    EncounterInfo {
+        id: "BoardGame:Looter (Hard)",
+        monsters: &[
+            // BGLooter(..., true): hardmode has 10 HP (`BGLooter.java:65-67`).
+            EncounterMonster { id: "BGLooter", hp: 10, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGMugger", hp: 10, move_index: 0, pattern: None },
+        ],
+    },
+    EncounterInfo {
+        id: "BoardGame:Another Looter (Hard)",
+        monsters: &[
+            EncounterMonster { id: "BGLooter", hp: 10, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGMugger", hp: 10, move_index: 0, pattern: None },
+        ],
+    },
+    EncounterInfo {
+        id: "BoardGame:Chosen and Cultist",
+        monsters: &[
+            EncounterMonster { id: "BGChosen", hp: 14, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None },
+        ],
+    },
+    EncounterInfo {
+        id: "BoardGame:Chosen and Byrd",
+        monsters: &[
+            EncounterMonster { id: "BGChosen", hp: 16, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGByrd", hp: 4, move_index: 0, pattern: None },
+        ],
+    },
+    EncounterInfo {
+        id: "BoardGame:Shelled Parasite",
+        monsters: &[
+            // BGShelledParasite.java:70-73: 18 HP below A7 (16 HP at A7+).
+            EncounterMonster { id: "BGShelled Parasite", hp: 18, move_index: 0, pattern: None },
+        ],
+    },
+    EncounterInfo {
+        id: "BoardGame:3 Cultists",
+        monsters: &[
+            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None },
+        ],
+    },
+    EncounterInfo {
+        id: "BoardGame:3 Byrds",
+        monsters: &[
+            // Behavior "1S3" with 5 HP: die 1-2 Peck (0), 3-4 Caw (2), 5-6 Swoop (1).
+            EncounterMonster { id: "BGByrd", hp: 5, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 2, 1])) },
+            EncounterMonster { id: "BGByrd", hp: 4, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGByrd", hp: 4, move_index: 0, pattern: None },
+        ],
+    },
+    EncounterInfo {
+        id: "BoardGame:SphericGuardian",
+        monsters: &[
+            EncounterMonster { id: "BGSphericGuardian", hp: 5, move_index: 0, pattern: None },
+        ],
+    },
+    EncounterInfo {
+        id: "BoardGame:SnakePlant",
+        monsters: &[
+            EncounterMonster { id: "BGSnakePlant", hp: 17, move_index: 0, pattern: None },
+        ],
+    },
+    EncounterInfo {
+        id: "BoardGame:Snecko",
+        monsters: &[
+            EncounterMonster { id: "BGSnecko", hp: 23, move_index: 0, pattern: None },
+        ],
+    },
+];
+
 /// Exact per-encounter rewards from `BoardGame/monsters/MonsterGroupRewardsList.java`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncounterRewards {
@@ -257,6 +349,7 @@ pub fn lookup(id: &str) -> Option<&'static EncounterInfo> {
         .chain(ACT1_STRONG.iter())
         .chain(ACT1_ELITE.iter())
         .chain(ACT1_BOSS.iter())
+        .chain(ACT2_STRONG.iter())
         .find(|e| e.id == id)
 }
 
@@ -267,6 +360,7 @@ pub fn encounter_pool(act: u8, pool: EncounterPool) -> Vec<&'static str> {
         (1, EncounterPool::Strong) => ACT1_STRONG,
         (1, EncounterPool::Elite) => ACT1_ELITE,
         (1, EncounterPool::Boss) => ACT1_BOSS,
+        (2, EncounterPool::Strong) => ACT2_STRONG,
         _ => return vec![],
     };
     encounters.iter().map(|e| e.id).collect()

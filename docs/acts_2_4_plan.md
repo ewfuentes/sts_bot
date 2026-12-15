@@ -107,6 +107,7 @@ Each is one branch stacked on the previous one, as with Relics 1–4.
 | 1 | **Triggers and monster data** (B, C). Slime Boss's split moves onto the shared half-dead path. | Replay traces identical; no new power names outside the damage pipeline |
 | 1b | **Card-play fixes**: auto-played, repeated and X-cost cards follow the mod. Changes Act 1. | Per-fix tests; starter-deck traces identical |
 | 2 | **Acts** (D), with Act 1 encounters standing in for Act 2 | A random run passes from Act 1 to Act 2; `final_act = 1` traces identical |
+| 2b | **Act 1 monster fixes**: solo Looter HP, move orders dealt from decks. Changes Act 1. | Per-fix tests; only Looter, slime and louse traces change |
 | 3 | **Act 2 hallways**: Centurion/Healer, Byrds, Cultists, Chosen, Looter/Mugger, Shelled Parasite, Spheric Guardian, Snake Plant, Snecko | Per-monster tests |
 | 4 | **Act 2 elites and bosses**: Book of Stabbing, Gremlin Leader, Taskmaster; Automaton, Champ, Collector | Per-monster tests |
 | 5 | **Act 2 events** (13 new) | Per-option tests |

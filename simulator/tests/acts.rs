@@ -205,9 +205,10 @@ fn maps_match_java_dimensions_edges_layout_rolls_and_pools() {
     assert_eq!(map2.nodes[7 * COLS + 6].kind, MapNodeKind::Elite); // row 7 col 6 = 'E'
     assert_eq!(map2.nodes[8 * COLS + 1].kind, MapNodeKind::Rest); // row 8 col 1 = 'R'
     assert_eq!(map2.nodes[9 * COLS + 3].kind, MapNodeKind::Boss); // row 9 col 3 = 'B'
-    // First fight in Act 2 must be Strong (`generateWeakEnemies(0)` in `BGTheCity.java:204`).
+    // First fight in Act 2 must be Act 2 Strong (`generateWeakEnemies(0)` in `BGTheCity.java:204`).
+    let act2_strong_ids = encounter_db::encounter_pool(2, EncounterPool::Strong);
     let a2_first = map2.nodes[start2].encounter.as_deref().unwrap();
-    assert!(strong_ids.contains(&a2_first), "Act 2 first fight must be strong, got {a2_first}");
+    assert!(act2_strong_ids.contains(&a2_first), "Act 2 first fight must be Act 2 strong, got {a2_first}");
     assert!(!weak_ids.contains(&a2_first));
     // Verify no layout roll was consumed: dark_tokens shuffle uses the very first RNG draw.
     let mut check_rng = Rng::from_seed(777);

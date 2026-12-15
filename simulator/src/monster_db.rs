@@ -72,30 +72,42 @@ fn decode_order_3(s: &str) -> [u8; 3] {
 /// `BGTheBeyond.getSummon*`). Carries over across fights and acts, refilling and
 /// reshuffling only when empty.
 ///
+/// Decks and refill RNGs are partitioned by act (mirroring the per-act dungeon classes that
+/// own these pools in the mod) so adding later-act decks never perturbs earlier-act shuffles
+/// or refills.
+///
 /// Note: In the mod, these pools are static fields on the dungeon classes and survive
 /// into the next run. We intentionally ignore that bug and start every new run with
 /// full decks.
 #[derive(Debug, Clone)]
 pub struct MoveOrderDecks {
-    /// One `Pool` per monster ID with a pool pattern. Sorted (`BTreeMap`) so
+    /// One `Pool` per `(act, monster_id)` with a pool pattern. Sorted (`BTreeMap`) so
     /// `determinize` iterates decks in a deterministic order.
-    decks: std::collections::BTreeMap<&'static str, crate::pool::Pool>,
-    /// RNG used to shuffle a deck when it empties and refills; reseeded by `determinize`.
-    rng: crate::rng::Rng,
+    decks: std::collections::BTreeMap<(u8, &'static str), crate::pool::Pool>,
+    /// Per-act RNG used to shuffle and refill that act's decks; reseeded by `determinize`.
+    rngs: std::collections::BTreeMap<u8, crate::rng::Rng>,
 }
 
 impl MoveOrderDecks {
+    fn act_rng_seed(seed: u64, act: u8) -> u64 {
+        seed.wrapping_add(MOVE_ORDER_DECK_SALT)
+            .wrapping_add((act.saturating_sub(1)) as u64)
+    }
+
     /// Build full move-order decks for every pool-based monster in `MONSTERS`,
     /// shuffled from `seed`.
     pub fn new(seed: u64) -> Self {
-        let mut rng = crate::rng::Rng::from_seed(seed.wrapping_add(MOVE_ORDER_DECK_SALT));
+        let mut rngs = std::collections::BTreeMap::new();
         let mut decks = std::collections::BTreeMap::new();
         for info in MONSTERS {
             if let MovePattern::DieRoll3Pool(orders) = info.pattern {
-                decks.insert(info.id, Self::build_full_pool_3(orders, &mut rng));
+                let rng = rngs
+                    .entry(info.act)
+                    .or_insert_with(|| crate::rng::Rng::from_seed(Self::act_rng_seed(seed, info.act)));
+                decks.insert((info.act, info.id), Self::build_full_pool_3(orders, rng));
             }
         }
-        Self { decks, rng }
+        Self { decks, rngs }
     }
 
     fn build_full_pool_3(orders: &[[u8; 3]], rng: &mut crate::rng::Rng) -> crate::pool::Pool {
@@ -104,15 +116,19 @@ impl MoveOrderDecks {
         crate::pool::Pool::ordered(items)
     }
 
-    /// Reshuffle the remaining cards in every deck and reseed the refill RNG.
+    /// Reshuffle the remaining cards in every deck and reseed each act's refill RNG.
     /// Which cards remain is preserved (including duplicates); their order is hidden.
     pub fn determinize(&mut self, seed: u64) {
-        self.rng = crate::rng::Rng::from_seed(seed.wrapping_add(MOVE_ORDER_DECK_SALT));
-        for pool in self.decks.values_mut() {
+        self.rngs.clear();
+        for (&(act, _), pool) in &mut self.decks {
+            let rng = self
+                .rngs
+                .entry(act)
+                .or_insert_with(|| crate::rng::Rng::from_seed(Self::act_rng_seed(seed, act)));
             if pool.is_ordered() {
-                pool.shuffle(&mut |items| self.rng.shuffle(items));
+                pool.shuffle(&mut |items| rng.shuffle(items));
             } else {
-                pool.determinize(&mut |items| self.rng.shuffle(items));
+                pool.determinize(&mut |items| rng.shuffle(items));
             }
         }
     }
@@ -126,14 +142,18 @@ impl MoveOrderDecks {
                 if orders.is_empty() {
                     return MovePattern::Fixed(0);
                 }
+                let rng = self
+                    .rngs
+                    .entry(info.act)
+                    .or_insert_with(|| crate::rng::Rng::from_seed(Self::act_rng_seed(0, info.act)));
                 let deck = self
                     .decks
-                    .entry(info.id)
-                    .or_insert_with(|| Self::build_full_pool_3(orders, &mut self.rng));
+                    .entry((info.act, info.id))
+                    .or_insert_with(|| Self::build_full_pool_3(orders, rng));
                 let card = match deck.draw_without_replacement() {
                     Some(c) => c,
                     None => {
-                        *deck = Self::build_full_pool_3(orders, &mut self.rng);
+                        *deck = Self::build_full_pool_3(orders, rng);
                         deck.draw_without_replacement().expect("non-empty refilled deck")
                     }
                 };
@@ -146,8 +166,9 @@ impl MoveOrderDecks {
     /// Remaining move orders in `monster_id`'s deck (in current draw order), if it uses a pool.
     pub fn remaining_orders(&self, monster_id: &str) -> Option<Vec<[u8; 3]>> {
         self.decks
-            .get(monster_id)
-            .map(|pool| pool.contents().into_iter().map(decode_order_3).collect())
+            .iter()
+            .find(|&(&(_, id), _)| id == monster_id)
+            .map(|(_, pool)| pool.contents().into_iter().map(decode_order_3).collect())
     }
 }
 
@@ -223,6 +244,9 @@ pub struct LethalResponse {
 /// Static definition of a monster type.
 pub struct MonsterInfo {
     pub id: &'static str,
+    /// Act that owns this monster (and any move-order pool it draws from: 1 = BGExordium,
+    /// 2 = BGTheCity, 3 = BGTheBeyond).
+    pub act: u8,
     pub moves: &'static [MonsterMove],
     pub pattern: MovePattern,
     /// Effects applied at the start of combat (pre-battle).
@@ -232,16 +256,21 @@ pub struct MonsterInfo {
     /// Effects queued to the front (`addToTop`) when the die selects a given move index
     /// (`BGSnecko.dieMove`). Pairs of `(move_index, effects)`.
     pub die_select_effects: &'static [(u8, &'static [Effect])],
+    /// Effects queued (targeting this living monster) when another monster with the
+    /// given `ally_id` dies (`BGHealer.die` -> `BGCenturion.furyBuff`). Pairs of `(ally_id, effects)`.
+    pub on_ally_death: &'static [(&'static str, &'static [Effect])],
 }
 
 impl MonsterInfo {
     pub const DEFAULT: Self = Self {
         id: "",
+        act: 1,
         moves: &[],
         pattern: MovePattern::Fixed(0),
         starting_effects: &[],
         lethal_response: None,
         die_select_effects: &[],
+        on_ally_death: &[],
     };
 }
 
@@ -848,6 +877,293 @@ static MONSTERS: &[MonsterInfo] = &[
         starting_effects: &[],
         ..MonsterInfo::DEFAULT
     },
+    // ── Act 2: The City hallways ──
+    MonsterInfo {
+        id: "BGCenturion",
+        act: 2,
+        moves: &[
+            // Move 0: Slash ('3', BGCenturion.java:70-76)
+            MonsterMove {
+                name: "Slash",
+                effects: &[Effect::Damage(3)],
+            },
+            // Move 1: Protect ('B', BGCenturion.java:77-81): always blocks Healer (slot 1).
+            MonsterMove {
+                name: "Protect",
+                effects: &[Effect::MonsterBlockById { monster_id: "BGHealer", amount: 3 }],
+            },
+            // Move 2: Fury (BGCenturion.java:82-88): single 3-damage hit used once Healer dies.
+            MonsterMove {
+                name: "Fury",
+                effects: &[Effect::Damage(3)],
+            },
+        ],
+        // Default behavior "B3" (Centurion A); encounters set each Centurion's order.
+        pattern: MovePattern::DieRoll2([1, 0]),
+        // BGHealer.die -> BGCenturion.furyBuff (BGCenturion.java:146-156): +1 Strength and
+        // switch permanently to Fury (Move 2) immediately, including the current turn.
+        on_ally_death: &[
+            (
+                "BGHealer",
+                &[
+                    Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 },
+                    Effect::SetMonsterPattern(MovePattern::Fixed(2)),
+                ],
+            ),
+        ],
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        id: "BGHealer",
+        act: 2,
+        moves: &[
+            // Move 0: Magic ('2', BGHealer.java:70-76): 2 damage, then 1 Weak.
+            MonsterMove {
+                name: "Magic",
+                effects: &[
+                    Effect::Damage(2),
+                    Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGWeakened", amount: 1 },
+                ],
+            },
+            // Move 1: Heal ('H', BGHealer.java:78-87): heal every living monster by 3.
+            MonsterMove {
+                name: "Heal",
+                effects: &[Effect::MonsterHealAll(3)],
+            },
+            // Move 2: Buff ('S', BGHealer.java:88-98): +1 Strength to every living monster.
+            MonsterMove {
+                name: "Buff",
+                effects: &[Effect::ApplyPower { target: EffectTarget::AllEnemies, power_id: "Strength", amount: 1 }],
+            },
+        ],
+        pattern: MovePattern::DieRoll3Pool(HEALER_ORDERS),
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        id: "BGByrd",
+        act: 2,
+        moves: &[
+            // Move 0: Peck ('1', BGByrd.java:90-97): 1 damage twice.
+            MonsterMove {
+                name: "Peck",
+                effects: &[Effect::Damage(1), Effect::Damage(1)],
+            },
+            // Move 1: Swoop ('3', BGByrd.java:98-102): 3 damage.
+            MonsterMove {
+                name: "Swoop",
+                effects: &[Effect::Damage(3)],
+            },
+            // Move 2: Caw ('S', BGByrd.java:103-107): +1 Strength.
+            MonsterMove {
+                name: "Caw",
+                effects: &[Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 }],
+            },
+        ],
+        pattern: MovePattern::DieRoll3Pool(BYRD_ORDERS),
+        // BGByrd.usePreBattleAction (BGByrd.java:83-85)
+        starting_effects: &[Effect::ApplyPower { target: EffectTarget::_Self, power_id: "BGFlight", amount: 1 }],
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        id: "BGChosen",
+        act: 2,
+        moves: &[
+            // Move 0 (case 1, BGChosen.java:87-96): 1 damage + 1 Dazed on top of draw pile.
+            MonsterMove {
+                name: "Hex",
+                effects: &[
+                    Effect::Damage(1),
+                    Effect::AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 1 },
+                ],
+            },
+            // Move 1 (case 2, BGChosen.java:98-105): 3 damage + 2 Dazed on top of draw pile.
+            MonsterMove {
+                name: "Debilitate",
+                effects: &[
+                    Effect::Damage(3),
+                    Effect::AddCardToPile { card_id: "Dazed", pile: Pile::Draw, count: 2 },
+                ],
+            },
+            // Move 2 (case 3, BGChosen.java:107-113): 5 damage + 1 Strength.
+            MonsterMove {
+                name: "Zap",
+                effects: &[
+                    Effect::Damage(5),
+                    Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Strength", amount: 1 },
+                ],
+            },
+        ],
+        // A -> B -> C -> B -> C... (BGChosen.java:95, 103, 112, 134)
+        pattern: MovePattern::StateMachine {
+            states: &[
+                SmState { move_index: 0, next_state: 1, triggers: &[] },
+                SmState { move_index: 1, next_state: 2, triggers: &[] },
+                SmState { move_index: 2, next_state: 1, triggers: &[] },
+            ],
+        },
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // Runtime AbstractMonster.id from `super(NAME, "BGMugger", ...)` (`BGMugger.java:50`;
+        // static `BGMugger.ID` on line 30 is "Mugger" but unused by the constructor).
+        // `BGThieveryPower` (`BGMugger.java:73`) is cosmetic-only, omitted as in `BGLooter`.
+        id: "BGMugger",
+        act: 2,
+        moves: &[
+            // Move 0 (case 1, BGMugger.java:80-95): 2 damage + 1 block.
+            MonsterMove {
+                name: "Mug",
+                effects: &[
+                    Effect::Damage(2),
+                    Effect::MonsterBlock(1),
+                ],
+            },
+            // Move 1 (case 2, BGMugger.java:96-107): 2 damage.
+            MonsterMove {
+                name: "Mug",
+                effects: &[Effect::Damage(2)],
+            },
+            // Move 2 (case 3, BGMugger.java:108-119): 4 damage + 2 block.
+            MonsterMove {
+                name: "Lunge",
+                effects: &[
+                    Effect::Damage(4),
+                    Effect::MonsterBlock(2),
+                ],
+            },
+            // Move 3 (case 4, BGMugger.java:120-141): steal 2 gold and escape.
+            MonsterMove {
+                name: "Escape",
+                effects: &[Effect::StealGold(2), Effect::MonsterEscape],
+            },
+        ],
+        pattern: MovePattern::Sequence(&[0, 1, 2, 3]),
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        // Ascension 7+ special cases omitted at A0:
+        // - `BGShelledParasite.java:70-73`: 16 HP at A7+ (18 HP below A7).
+        // - `BGShelledParasite.java:108-114`: in `BoardGame:A7 Shelled Parasite and Fungi Beast`,
+        //   case 2 applies `BGVulnerableWatchPlayerPower` to a living attacking `BGFungiBeast`.
+        // - `BGVulnerablePower.java:173`: `getEffectiveIndex` returns 0 for that A7 encounter.
+        id: "BGShelled Parasite",
+        act: 2,
+        moves: &[
+            // Move 0 (case 1, BGShelledParasite.java:92-99): 4 damage + 2 block.
+            MonsterMove {
+                name: "Fell",
+                effects: &[
+                    Effect::Damage(4),
+                    Effect::MonsterBlock(2),
+                ],
+            },
+            // Move 1 (case 2, BGShelledParasite.java:100-117): 3 damage + 1 Vulnerable + 2 block.
+            MonsterMove {
+                name: "Double Strike",
+                effects: &[
+                    Effect::Damage(3),
+                    Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGVulnerable", amount: 1 },
+                    Effect::MonsterBlock(2),
+                ],
+            },
+            // Move 2 (case 3, BGShelledParasite.java:118-129): 2 damage + 2 block.
+            MonsterMove {
+                name: "Life Suck",
+                effects: &[
+                    Effect::Damage(2),
+                    Effect::MonsterBlock(2),
+                ],
+            },
+        ],
+        // A -> B -> C -> B -> C... (BGShelledParasite.java:98, 116, 128, 165)
+        pattern: MovePattern::StateMachine {
+            states: &[
+                SmState { move_index: 0, next_state: 1, triggers: &[] },
+                SmState { move_index: 1, next_state: 2, triggers: &[] },
+                SmState { move_index: 2, next_state: 1, triggers: &[] },
+            ],
+        },
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        id: "BGSphericGuardian",
+        act: 2,
+        moves: &[
+            // Move 0 (case 1, BGSphericGuardian.java:73-79): 2 damage + 5 block.
+            MonsterMove {
+                name: "Harden",
+                effects: &[
+                    Effect::Damage(2),
+                    Effect::MonsterBlock(5),
+                ],
+            },
+            // Move 1 (case 2, BGSphericGuardian.java:80-86): 5 damage.
+            MonsterMove {
+                name: "Slam",
+                effects: &[Effect::Damage(5)],
+            },
+        ],
+        // Alternates Move 0 and Move 1 (BGSphericGuardian.java:78, 85, 118).
+        pattern: MovePattern::Sequence(&[0, 1]),
+        // BGSphericGuardian.usePreBattleAction (BGSphericGuardian.java:64-68)
+        starting_effects: &[
+            Effect::ApplyPower { target: EffectTarget::_Self, power_id: "Barricade", amount: 1 },
+            Effect::MonsterBlock(10),
+        ],
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        id: "BGSnakePlant",
+        act: 2,
+        moves: &[
+            // Move 0 (case 1, 'M', BGSnakePlant.java:108-120): 3 damage, then 2 damage.
+            MonsterMove {
+                name: "Chompy Chomps",
+                effects: &[Effect::Damage(3), Effect::Damage(2)],
+            },
+            // Move 1 (case 2, 'W', BGSnakePlant.java:121-123): 2 Weak.
+            MonsterMove {
+                name: "Enfeebling Spores",
+                effects: &[Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGWeakened", amount: 2 }],
+            },
+        ],
+        // Behavior "MMW": die 1-4 -> Move 0, die 5-6 -> Move 1 (BGSnakePlant.java:65, 131-146).
+        pattern: MovePattern::DieRoll3([0, 0, 1]),
+        ..MonsterInfo::DEFAULT
+    },
+    MonsterInfo {
+        id: "BGSnecko",
+        act: 2,
+        moves: &[
+            // Move 0 (case 1, BGSnecko.java:90-101): 3 damage (die 1-2).
+            MonsterMove {
+                name: "Bite",
+                effects: &[Effect::Damage(3)],
+            },
+            // Move 1 (case 2, BGSnecko.java:103-114): 5 damage (die 3-4).
+            MonsterMove {
+                name: "Bite",
+                effects: &[Effect::Damage(5)],
+            },
+            // Move 2 (case 3, BGSnecko.java:116-127): 2 damage (die 5-6).
+            MonsterMove {
+                name: "Tail Whip",
+                effects: &[Effect::Damage(2)],
+            },
+        ],
+        // BGSnecko.dieMove (BGSnecko.java:160-179): 1-2 -> Move 0 (Conf 2), 3-4 -> Move 1 (Conf 1), 5-6 -> Move 2 (Conf 3).
+        pattern: MovePattern::DieRoll3([0, 1, 2]),
+        // BGSnecko.usePreBattleAction (BGSnecko.java:79-86): player starts with BGConfusion(-1).
+        starting_effects: &[
+            Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGConfusion", amount: -1 },
+        ],
+        die_select_effects: &[
+            (0, &[Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGConfusion", amount: 2 }]),
+            (1, &[Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGConfusion", amount: 1 }]),
+            (2, &[Effect::ApplyPower { target: EffectTarget::Player, power_id: "BGConfusion", amount: 3 }]),
+        ],
+        ..MonsterInfo::DEFAULT
+    },
 ];
 
 #[cfg(test)]
@@ -1001,6 +1317,10 @@ pub const ACID_SLIME_M_ORDERS: &[[u8; 3]] = &[[0, 1, 2], [2, 0, 1], [1, 2, 0], [
 pub const SPIKE_SLIME_M_ORDERS: &[[u8; 3]] = &[[2, 1, 0], [0, 2, 1], [1, 0, 2], [0, 1, 2]];
 /// Green Louse: "1W2", "21W" (1=Bite 0, W=Spit Web 1, 2=Chomp 2).
 pub const GREEN_LOUSE_ORDERS: &[[u8; 3]] = &[[0, 1, 2], [2, 0, 1]];
+/// Healer (`BGTheCity.getSummonHealer`, BGTheCity.java:71-79): "H2S", "2SH" (2=Magic 0, H=Heal 1, S=Buff 2).
+pub const HEALER_ORDERS: &[[u8; 3]] = &[[1, 0, 2], [0, 2, 1]];
+/// Byrd (`BGTheCity.getSummonByrd`, BGTheCity.java:82-91): "S13", "S31", "31S" (1=Peck 0, 3=Swoop 1, S=Caw 2).
+pub const BYRD_ORDERS: &[[u8; 3]] = &[[2, 0, 1], [2, 1, 0], [1, 0, 2]];
 
 pub fn lookup(id: &str) -> Option<&'static MonsterInfo> {
     if let Some(info) = MONSTERS.iter().find(|m| m.id == id) {

@@ -80,11 +80,12 @@ pub struct Monster {
     /// Current move index into the monster_db move table.
     #[serde(default)]
     pub move_index: u8,
-    /// Per-instance move pattern, copied from monster_db at spawn time.
-    /// DieRoll2/DieRoll3 indices are shuffled per instance for encounter variety.
-    /// Only that per-instance move order is serialized (as `move_order`); every other
-    /// pattern is fixed per monster type and is restored from monster_db by
-    /// `GameState::from_json`.
+    /// Per-instance move pattern, copied from monster_db at spawn time (or replaced at
+    /// runtime by `Effect::SetMonsterPattern`, e.g. `BGCenturion` switching to Fury).
+    /// Serialized as `move_order`: `DieRoll2`/`DieRoll3` as their 2- or 3-element index
+    /// array, and a non-default `Fixed(n)` (`n != 0`) as a 1-element array `[n]`. Every
+    /// other pattern (including table-fixed `Fixed(0)`) is omitted from JSON and restored
+    /// from `monster_db` by `GameState::from_json`.
     #[serde(
         rename = "move_order",
         default,
@@ -101,17 +102,23 @@ pub struct Monster {
     pub cannot_lose: bool,
 }
 
-/// Serde for `Monster.pattern`: DieRoll2/DieRoll3 as their index array, nothing otherwise.
+/// Serde for `Monster.pattern`: `DieRoll2`/`DieRoll3` as their 2- or 3-element index array,
+/// a non-default `Fixed(n)` (`n != 0`, set at runtime) as a 1-element array `[n]`, and
+/// omitted otherwise so `GameState::from_json` restores the monster's table pattern.
 mod move_order {
     use crate::monster_db::MovePattern;
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn is_type_fixed(p: &MovePattern) -> bool {
-        !matches!(p, MovePattern::DieRoll2(_) | MovePattern::DieRoll3(_))
+        !matches!(
+            p,
+            MovePattern::DieRoll2(_) | MovePattern::DieRoll3(_) | MovePattern::Fixed(1..)
+        )
     }
 
     pub fn serialize<S: Serializer>(p: &MovePattern, s: S) -> Result<S::Ok, S::Error> {
         match p {
+            MovePattern::Fixed(idx) if *idx != 0 => s.collect_seq([idx]),
             MovePattern::DieRoll2(idx) => s.collect_seq(idx),
             MovePattern::DieRoll3(idx) => s.collect_seq(idx),
             _ => s.serialize_none(),
@@ -120,6 +127,7 @@ mod move_order {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<MovePattern, D::Error> {
         Ok(match Option::<Vec<u8>>::deserialize(d)?.as_deref() {
+            Some(&[a]) => MovePattern::Fixed(a),
             Some(&[a, b]) => MovePattern::DieRoll2([a, b]),
             Some(&[a, b, c]) => MovePattern::DieRoll3([a, b, c]),
             // Absent/other: placeholder, restored from monster_db by GameState::from_json.

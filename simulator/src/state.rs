@@ -2687,6 +2687,16 @@ impl GameState {
                     }
                 }
             }
+            Effect::MonsterBlockById { monster_id, amount } => {
+                if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
+                    if let Some(m) = monsters
+                        .iter_mut()
+                        .find(|m| m.state == MonsterState::Alive && m.id == *monster_id)
+                    {
+                        m.block = m.block.saturating_add(*amount);
+                    }
+                }
+            }
             Effect::DoubleBlock => {
                 if let Some(Screen::Combat { player_block, player_powers, .. }) = find_combat_in(&mut self.screen) {
                     let before = *player_block;
@@ -4957,12 +4967,41 @@ impl GameState {
                     }
                 }
             }
+            Effect::SetMonsterPattern(new_pattern) => {
+                if let ResolvedTarget::Monster(idx) = target {
+                    let idx = idx as usize;
+                    if let Some(Screen::Combat { monsters, die_roll, turn, .. }) = find_combat_in(&mut self.screen) {
+                        if idx < monsters.len()
+                            && matches!(monsters[idx].state, MonsterState::Alive | MonsterState::HalfDead)
+                        {
+                            let roll = die_roll.unwrap_or(1);
+                            let current_turn = *turn;
+                            monsters[idx].pattern = *new_pattern;
+                            let move_idx = monster_db::next_move(*new_pattern, roll, current_turn, 0);
+                            monsters[idx].move_index = move_idx;
+                            if let Some(info) = monster_db::lookup(&monsters[idx].id) {
+                                let actual_move = monster_db::resolve_move_index(*new_pattern, move_idx);
+                                update_monster_display(&mut monsters[idx], info, actual_move);
+                            }
+                        }
+                    }
+                }
+            }
             Effect::MonsterHeal(amount) => {
                 if let ResolvedTarget::Monster(idx) = target {
                     let idx = idx as usize;
                     if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
                         if idx < monsters.len() && monsters[idx].state == MonsterState::Alive {
                             monsters[idx].hp = monsters[idx].hp.saturating_add(*amount).min(monsters[idx].max_hp);
+                        }
+                    }
+                }
+            }
+            Effect::MonsterHealAll(amount) => {
+                if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
+                    for m in monsters.iter_mut() {
+                        if m.state == MonsterState::Alive {
+                            m.hp = m.hp.saturating_add(*amount).min(m.max_hp);
                         }
                     }
                 }
@@ -4992,7 +5031,28 @@ impl GameState {
                 let idx = *monster_idx as usize;
                 if let Some(Screen::Combat { monsters, .. }) = find_combat_in(&mut self.screen) {
                     if idx < monsters.len() && monsters[idx].state == MonsterState::Dead {
-                        // Fire on-death triggers (e.g. SporeCloud)
+                        // Fire ally-death responses first (`BGHealer.die` calls
+                        // `BGCenturion.furyBuff` before `super.die()`).
+                        let dead_id = monsters[idx].id.as_str();
+                        for (j, m) in monsters.iter().enumerate() {
+                            if j == idx || m.state != MonsterState::Alive {
+                                continue;
+                            }
+                            if let Some(info) = monster_db::lookup(&m.id) {
+                                for &(ally_id, effects) in info.on_ally_death {
+                                    if ally_id == dead_id {
+                                        for effect in effects {
+                                            push_before_turn_barrier(
+                                                &mut self.effect_queue,
+                                                (effect.clone(), ResolvedTarget::Monster(j as u8)),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Fire on-death triggers (e.g. SporeCloud, from `super.die()`).
                         let triggered = power_db::collect_triggered_effects(
                             power_db::Trigger::MonsterOnDeath,
                             &monsters[idx].powers,
@@ -5341,6 +5401,29 @@ impl GameState {
             let roll = die_roll.expect("die_roll must be set before EndTurn");
             let current_turn = *turn;
 
+            // 1. `MonsterGroup.applyPreTurnLogic` runs for every living monster before
+            // `MonsterGroup.takeTurn`: immediate `loseBlock` (respecting Barricade) for
+            // all alive monsters, then `applyStartOfTurnPowers` (`MonsterStartOfTurn`)
+            // in monster order.
+            for (i, monster) in monsters.iter().enumerate() {
+                if monster.state == MonsterState::Alive {
+                    push_before_turn_barrier(
+                        &mut self.effect_queue,
+                        (Effect::DecayMonsterBlock, ResolvedTarget::Monster(i as u8)),
+                    );
+                }
+            }
+            for (i, monster) in monsters.iter().enumerate() {
+                if monster.state == MonsterState::Alive {
+                    let start_triggered = power_db::collect_triggered_effects(
+                        power_db::Trigger::MonsterStartOfTurn,
+                        &monster.powers,
+                        ResolvedTarget::Monster(i as u8),
+                    );
+                    queue_triggered(&mut self.effect_queue, start_triggered);
+                }
+            }
+
             for (i, monster) in monsters.iter_mut().enumerate() {
                 if !matches!(monster.state, MonsterState::Alive | MonsterState::HalfDead) {
                     continue;
@@ -5350,20 +5433,7 @@ impl GameState {
                 let is_alive = monster.state == MonsterState::Alive;
 
                 if let Some(info) = monster_db::lookup(&monster.id) {
-                    // 1. Decay monster block at start of turn
-                    if is_alive {
-                        push_before_turn_barrier(&mut self.effect_queue, (Effect::DecayMonsterBlock, ResolvedTarget::Monster(monster_idx)));
-
-                        // 2. Monster start-of-turn power triggers (e.g., BGBeatOfDeathPower.atStartOfTurn)
-                        let start_triggered = power_db::collect_triggered_effects(
-                            power_db::Trigger::MonsterStartOfTurn,
-                            &monster.powers,
-                            ResolvedTarget::Monster(monster_idx),
-                        );
-                        queue_triggered(&mut self.effect_queue, start_triggered);
-                    }
-
-                    // 3. Queue current move effects (both Alive and HalfDead monsters execute
+                    // 2. Queue current move effects (both Alive and HalfDead monsters execute
                     // their set move, matching the mod: Slime Boss split, Awakened One rebirth,
                     // Darkling regrow). Every move effect routes generically with the acting
                     // monster as target, except Damage which becomes DamageToPlayer.
@@ -6604,7 +6674,13 @@ fn update_monster_display(monster: &mut crate::types::Monster, info: &monster_db
             .filter_map(|e| if let Effect::Damage(d) = e { Some(*d) } else { None })
             .collect();
         let has_buff = next_move.effects.iter().any(|e| matches!(e,
-            Effect::ApplyPower { .. } | Effect::MonsterBlock(_) | Effect::AddCardToPile { .. }));
+            Effect::ApplyPower { .. }
+                | Effect::MonsterBlock(_)
+                | Effect::MonsterBlockById { .. }
+                | Effect::MonsterHeal(_)
+                | Effect::MonsterHealAll(_)
+                | Effect::AddCardToPile { .. }
+        ));
 
         if !damage_effects.is_empty() {
             monster.intent = if has_buff { "ATTACK_BUFF".to_string() } else { "ATTACK".to_string() };
@@ -6730,6 +6806,12 @@ fn calculate_damage(base: i16, attacker_powers: &[crate::types::Power], defender
         dmg -= 1.0;
     } else if !attacker_weak && defender_vuln {
         dmg *= 2.0;
+    }
+
+    // BGFlightPower.atDamageFinalReceive: NORMAL attack damage above 1 becomes 1,
+    // after Strength, Weak, and Vulnerable and before Block.
+    if power_db::has_modifier(power_db::PowerModifier::CapAttackDamageAtOne, defender_powers) && dmg > 1.0 {
+        dmg = 1.0;
     }
 
     dmg.floor().max(0.0) as u16
@@ -7250,10 +7332,12 @@ mod batch0_tests {
             "BGBerserk",
             "BGBurst",
             "BGCombust",
+            "BGConfusion",
             "BGCorruption",
             "BGCurlUp",
             "BGDarkEmbrace",
             "BGDoubleAttack",
+            "BGFlight",
             "BGIntangible",
             "BGJuggernaut",
             "BGOneTurnRetain Cards",
@@ -8253,6 +8337,61 @@ mod batch1_tests {
             monster_power_amt(&s, 0, "Strength"),
             Some(5),
             "2 from MonsterStartOfTurn + 3 from EndOfRound (applied after Tackle)"
+        );
+    }
+
+    #[test]
+    fn second_monster_start_of_turn_runs_before_first_monster_move() {
+        // Derived from `MonsterGroup.applyPreTurnLogic` (runs `loseBlock` and
+        // `applyStartOfTurnPowers` for every living monster before `MonsterGroup.takeTurn`).
+        // Player starts with 2 Block:
+        // - Monster 0 (`BGSpikeSlime_S`, Move 0: Tackle 1 dmg) has `__test_painful_stabs`
+        //   (`MonsterDealtDamage` -> adds 1 Dazed only on unblocked damage > 0).
+        // - Monster 1 (`BGGremlinWizard`, Move 0: Charging = no-op) has `__test_beat_of_death(2)`
+        //   (`MonsterStartOfTurn` -> `ThornsToPlayer(2)`).
+        // Because Monster 1's `MonsterStartOfTurn` strips the player's 2 Block BEFORE Monster 0
+        // attacks, Monster 0's 1-damage Tackle lands unblocked (1 HP lost) and adds 1 Dazed.
+        // If Monster 0 had acted first, Tackle would be fully blocked and 0 Dazed would be added.
+        let mut s = combat_state(
+            vec![],
+            vec![],
+            vec![
+                make_monster(
+                    "BGSpikeSlime_S",
+                    10,
+                    10,
+                    0,
+                    vec![Power { id: "__test_painful_stabs".into(), amount: 1 }],
+                ),
+                make_monster(
+                    "BGGremlinWizard",
+                    10,
+                    10,
+                    0,
+                    vec![Power { id: "__test_beat_of_death".into(), amount: 2 }],
+                ),
+            ],
+            3,
+            2, // player_block = 2
+            vec![],
+        );
+        s.hp = 20;
+
+        s.apply(&Action::EndTurn);
+
+        let dazed_count = match s.active_combat() {
+            Some(Screen::Combat { hand, draw_pile, discard_pile, .. }) => {
+                hand.iter().filter(|hc| hc.card.id == "Dazed").count()
+                    + draw_pile.iter().filter(|c| c.id == "Dazed").count()
+                    + discard_pile.iter().filter(|c| c.id == "Dazed").count()
+            }
+            _ => 0,
+        };
+        assert_eq!(s.hp, 19, "Monster 1's 2 thorns strips 2 Block, then Monster 0's 1-dmg Tackle deals 1 HP");
+        assert_eq!(
+            dazed_count,
+            1,
+            "Monster 1's MonsterStartOfTurn must break player Block before Monster 0's move so __test_painful_stabs fires"
         );
     }
 
