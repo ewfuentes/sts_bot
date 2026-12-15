@@ -201,8 +201,9 @@ fn book_of_stabbing_full_cycle_and_painful_stabs() {
 
     // Turn 2 (Move B, 0 block): 3 + 1 Str = 4 damage, +1 Dazed, +1 Strength (now 2).
     state.apply(&Action::EndTurn);
+    // The first Dazed was drawn and is Ethereal, so it has vanished (CardDisappearsOnExhaust).
     assert_eq!(state.hp, 94, "Move B deals 3 + 1 Str = 4 damage");
-    assert_eq!(count_card_in_pile(&state, "all", "Dazed"), 2);
+    assert_eq!(count_card_in_pile(&state, "all", "Dazed"), 1);
     assert_eq!(monster_power(&state, 0, "Strength"), 2);
 
     // Turn 3 (Move A again, fully blocked with 6 block): 1+2 = 3 per hit -> 6 total blocked -> 0 Dazed added!
@@ -213,7 +214,7 @@ fn book_of_stabbing_full_cycle_and_painful_stabs() {
     assert_eq!(state.hp, 94, "6 block absorbs both 3-damage hits");
     assert_eq!(
         count_card_in_pile(&state, "all", "Dazed"),
-        2,
+        0,
         "fully blocked hits must not trigger Painful Stabs (BGPainfulStabsPower.java:35)"
     );
     assert_eq!(monster_power(&state, 0, "Strength"), 3);
@@ -224,7 +225,7 @@ fn book_of_stabbing_full_cycle_and_painful_stabs() {
     }
     state.apply(&Action::EndTurn);
     assert_eq!(state.hp, 94);
-    assert_eq!(count_card_in_pile(&state, "all", "Dazed"), 2);
+    assert_eq!(count_card_in_pile(&state, "all", "Dazed"), 0);
     assert_eq!(monster_power(&state, 0, "Strength"), 4);
 }
 

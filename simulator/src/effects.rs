@@ -258,6 +258,9 @@ pub enum Effect {
     /// Gain a random curse that also stays in the curse pool, at the bottom: the event draws it
     /// without calling `removeCardFromRewardDeck` (`BGMindBloom`).
     GainRandomCurseKeepInPool,
+    /// Draw two curses and gain the second, which stays in the curse pool; the first leaves it
+    /// (`BGGremlinWheelGame.applyResult`, result 3).
+    GainSecondRandomCurse,
     /// Pick one of N random cards to add to the deck.
     ChooseCardReward,
     /// Pick one of 3 random Rare cards to add to the deck (BGNeowReward CHOOSE_RARE_CARD).
@@ -278,6 +281,9 @@ pub enum Effect {
     /// Open CombatRewards with `count` random potions and no cards (`BGWomanInBlue`,
     /// `event.noCardsInRewards = true`).
     OpenPotionRewards { count: u8 },
+    /// Open CombatRewards with one random relic, which can be left behind, and no cards
+    /// (`BGGremlinWheelGame.applyResult`, result 1; `event.noCardsInRewards = true`).
+    OpenRelicReward,
     /// Upgrade the first non-upgraded starter strike in the deck.
     UpgradeStrike,
     /// Remove the first starter strike from the deck.
@@ -514,6 +520,7 @@ pub enum Effect {
     /// monsters' BGVulnerable. Only ticks powers that were present before
     /// the card was played. `vuln_indices` holds the storage indices of
     /// monsters that had Vulnerable at queue time (no fixed monster-count cap).
+    /// Also removes `PowerInfo::tick_marker` from them, so a card takes one stack at most.
     TickDownAttackPowers { had_weak: bool, vuln_indices: Vec<usize> },
     /// After a monster attacks the player: tick down the monster's BGWeakened
     /// and the player's BGVulnerable.
@@ -624,9 +631,14 @@ pub enum Effect {
     /// `BGCuriosityPower`). Collects triggers before the card's effects execute and queues
     /// `back` effects after this copy's effects (before any follow-up copy).
     TriggerPlayerOnPlay { card_type: crate::card_db::CardType },
-    /// Fire `Trigger::PlayerAfterPlay` on player and alive monster powers (matching
-    /// `AbstractPower.onAfterUseCard` in `UseCardAction.update`). Runs after the card's effects.
+    /// Fire `Trigger::PlayerAfterPlay` and `PlayerAfterPlayRealCard` on player and alive monster
+    /// powers (matching `AbstractPower.onAfterUseCard` in `UseCardAction.update`). Runs after the
+    /// card's effects.
     TriggerPlayerAfterPlay,
+    /// Fire `Trigger::PlayerAfterPlay` after a Shiv from a relic or potion
+    /// (`CheckAfterUseCardAction`). Unlike `TriggerPlayerAfterPlay`, it is lost if the Shiv wins
+    /// the fight: `clearPostCombatActions` only keeps `UseCardAction`.
+    TriggerAfterShiv,
     /// Fire `Trigger::PlayerAfterResolve { card_type }` on player and alive monster powers
     /// (matching `AfterCompletelyResolveCardPower.onAfterCompletelyResolveCard` in
     /// `UseCardAction.update` after `if (purgeOnUse) return;`, e.g. `BGAngerPower`).
@@ -697,9 +709,15 @@ pub enum Effect {
     /// `die_roll` and every die-controlled move. Die relics don't fire again and the lock-in
     /// phase doesn't reopen.
     RerollMonsterDie,
-    /// An attack card hit zero times (X = 0): `DamageType` `WEAKVULN_ZEROHITS`. No damage, but
-    /// `MonsterOnHit` fires on the target, or on every living enemy without a target.
+    /// A single-target attack card hit zero times (X = 0, `BGSkewerAction`): `DamageType`
+    /// `WEAKVULN_ZEROHITS`. No damage, but `MonsterOnHit` fires on the target, or on every
+    /// living enemy without a target.
     ZeroHitAttack,
+    /// An attack card on all enemies hit zero times (X = 0, `BGWhirlwindAction`). Its hit of 0
+    /// damage goes through `DamageInfo.createDamageMatrix`, so Strength, Weak, Vulnerable and
+    /// the like can still make it hurt; relics that change a card's damage can't. Curl Up
+    /// doesn't react to `WEAKVULN_ZEROHITS`; everything else treats it as an attack.
+    ZeroHitAttackAll,
     /// NORMAL-type damage to every enemy without an owner (`BGExplosivePotion`): fixed like
     /// `DamageFixedAll`, and powers that react to any NORMAL hit see it (`MonsterOnHit`), but
     /// not the ones that need an attacker.

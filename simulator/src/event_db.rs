@@ -144,6 +144,7 @@ static ACT1_EVENTS: &[EventInfo] = &[
             EventOptionInfo { label: "Leave", effects: &[], condition: None },
         ],
     },
+    // BGGremlinWheelGame.applyResult. The relic is on a reward screen; the rest just happens.
     EventInfo {
         id: "BGWheel of Change",
         name: "Wheel of Change",
@@ -152,9 +153,9 @@ static ACT1_EVENTS: &[EventInfo] = &[
                 label: "Spin the Wheel",
                 effects: &[Effect::EventDieRoll { seed: 0, auto_apply_relics: false, outcomes: &[
                     DieOutcome { min: 1, max: 1, effects: &[Effect::GainGold(4)] },
-                    DieOutcome { min: 2, max: 2, effects: &[Effect::GainRandomRelic] },
+                    DieOutcome { min: 2, max: 2, effects: &[Effect::OpenRelicReward] },
                     DieOutcome { min: 3, max: 3, effects: &[Effect::FullHeal] },
-                    DieOutcome { min: 4, max: 4, effects: &[Effect::GainRandomCurse] },
+                    DieOutcome { min: 4, max: 4, effects: &[Effect::GainSecondRandomCurse] },
                     DieOutcome { min: 5, max: 5, effects: &[Effect::PurgeFromDeck] },
                     DieOutcome { min: 6, max: 6, effects: &[Effect::LoseHP(2)] },
                 ] }],

@@ -734,9 +734,20 @@ impl GameState {
             let event_val = result.unblocked_damage as i32;
 
             // 1. Reactive triggers while monster.powers is still intact.
-            if matches!(kind, DamageKind::Attack | DamageKind::Ownerless) {
+            let from_card = matches!(kind, DamageKind::Attack | DamageKind::ZeroHits);
+            if from_card || matches!(kind, DamageKind::Ownerless) {
                 let triggered = power_db::collect_triggered_effects_with_value(
                     power_db::Trigger::MonsterOnHit,
+                    &monsters[idx].powers,
+                    target,
+                    event_val,
+                );
+                queue_triggered(&mut self.effect_queue, triggered);
+            }
+
+            if matches!(kind, DamageKind::Ownerless) {
+                let triggered = power_db::collect_triggered_effects_with_value(
+                    power_db::Trigger::MonsterOnHitWithoutCard,
                     &monsters[idx].powers,
                     target,
                     event_val,
@@ -754,7 +765,17 @@ impl GameState {
                 queue_triggered(&mut self.effect_queue, triggered);
             }
 
-            if matches!(kind, DamageKind::Attack) && result.hp_lost > 0 {
+            if !matches!(kind, DamageKind::ZeroHits) && result.hp_lost > 0 {
+                let triggered = power_db::collect_triggered_effects_with_value(
+                    power_db::Trigger::MonsterOnNormalOrThornsDamage,
+                    &monsters[idx].powers,
+                    target,
+                    event_val,
+                );
+                queue_triggered(&mut self.effect_queue, triggered);
+            }
+
+            if from_card && result.hp_lost > 0 {
                 let triggered = power_db::collect_triggered_effects_with_value(
                     power_db::Trigger::MonsterOnAttacked,
                     &monsters[idx].powers,
@@ -764,7 +785,7 @@ impl GameState {
                 queue_triggered(&mut self.effect_queue, triggered);
             }
 
-            if matches!(kind, DamageKind::Attack) && result.hp_lost > 0 && result.survived {
+            if from_card && result.hp_lost > 0 && result.survived {
                 let triggered = power_db::collect_triggered_effects_with_value(
                     power_db::Trigger::MonsterOnAttackedSurvived,
                     &monsters[idx].powers,
@@ -2784,7 +2805,11 @@ impl GameState {
             Effect::ThornsToPlayer(amount) => {
                 self.apply_fixed_damage_to_player(*amount as u16);
             }
-            Effect::DamageAll(amount) => {
+            Effect::DamageAll(_) | Effect::ZeroHitAttackAll => {
+                let (amount, kind) = match effect {
+                    Effect::DamageAll(amount) => (*amount, DamageKind::Attack),
+                    _ => (0, DamageKind::ZeroHits),
+                };
                 let order = match find_combat_in(&mut self.screen) {
                     Some(Screen::Combat { monsters, turn_order, .. }) => {
                         crate::screen::monster_turn_order(monsters, turn_order)
@@ -2795,11 +2820,11 @@ impl GameState {
                     let mut result = DamageResult::no_op();
                     if let Some(Screen::Combat { monsters, player_powers, .. }) = find_combat_in(&mut self.screen) {
                         if i < monsters.len() && monsters[i].state == MonsterState::Alive {
-                            let dmg = calculate_damage(*amount, player_powers, &monsters[i].powers);
+                            let dmg = calculate_damage(amount, player_powers, &monsters[i].powers);
                             result = apply_damage_to_monster(&mut monsters[i], dmg);
                         }
                     }
-                    self.handle_monster_damage(i as u8, &result, DamageKind::Attack);
+                    self.handle_monster_damage(i as u8, &result, kind);
                 }
             }
             Effect::DamageBasedOn(source) => {
@@ -3675,6 +3700,15 @@ impl GameState {
                     }
                 }
             }
+            Effect::GainSecondRandomCurse => {
+                if let Some(pools) = &mut self.reward_pools {
+                    if let (Some(first), Some(second)) = (pools.curse_deck.draw(), pools.curse_deck.draw()) {
+                        pools.curse_deck.remove_lowest(&first);
+                        let curse = card_db::new_card(&second, false);
+                        self.effect_queue.push_front((Effect::AddCardToDeck(curse), ResolvedTarget::NoTarget));
+                    }
+                }
+            }
             Effect::UpgradeStrike => {
                 if let Some(card) = self.deck.iter().find(|c| {
                     matches!(c.id.as_str(), "BGStrike_R" | "BGStrike_G" | "BGStrike_B" | "BGStrike_P")
@@ -4119,6 +4153,17 @@ impl GameState {
                     return EffectResult::Paused;
                 }
             }
+            Effect::OpenRelicReward => {
+                if let Some(id) = self.reward_pools.as_mut().and_then(|p| p.draw_relic()) {
+                    let relic = Relic { id: id.clone(), name: id, counter: -1, clickable: false, pulsing: false };
+                    self.push_screen(Screen::CombatRewards {
+                        rewards: vec![crate::screen::Reward::relic(relic)],
+                        from_elite: false,
+                        curse_on_close: false,
+                    });
+                    return EffectResult::Paused;
+                }
+            }
             Effect::AddCardToPile { card_id, pile, count } => {
                 if let Some(cards) = combat_pile(&mut self.screen, *pile) {
                     for _ in 0..*count {
@@ -4384,19 +4429,25 @@ impl GameState {
                     if *had_weak {
                         apply_power(player_powers, "BGWeakened", -1);
                     }
+                    let tick = |monster: &mut crate::types::Monster| {
+                        apply_power(&mut monster.powers, "BGVulnerable", -1);
+                        if let Some(marker) = power_db::tick_marker("BGVulnerable") {
+                            apply_power(&mut monster.powers, marker, i16::MIN as i32);
+                        }
+                    };
                     // For single-target attacks, only tick the targeted monster.
                     // For AoE (no specific target), tick all snapshotted monsters in turn order.
                     match target {
                         ResolvedTarget::Monster(idx) => {
                             let idx = idx as usize;
                             if idx < monsters.len() && vuln_indices.contains(&idx) {
-                                apply_power(&mut monsters[idx].powers, "BGVulnerable", -1);
+                                tick(&mut monsters[idx]);
                             }
                         }
                         _ => {
                             for i in crate::screen::monster_turn_order(monsters, turn_order) {
                                 if vuln_indices.contains(&i) {
-                                    apply_power(&mut monsters[i].powers, "BGVulnerable", -1);
+                                    tick(&mut monsters[i]);
                                 }
                             }
                         }
@@ -4571,7 +4622,7 @@ impl GameState {
                 // UseCardAction.<init> runs ShivOnUseCard (SharpHide + Akabeko addToBot behind any
                 // subsequent queued Shivs), while DamageAction and CheckAfterUseCardAction are addToTop.
                 let base_dmg = 1 + if self.has_relic("BGWristBlade") { 1 } else { 0 };
-                let effects = vec![Effect::ShivOnUseCard, Effect::Damage(base_dmg), tick];
+                let effects = vec![Effect::ShivOnUseCard, Effect::Damage(base_dmg), tick, Effect::TriggerAfterShiv];
                 if self.push_target_select_or_resolve(TargetReason::Pending, effects) {
                     return EffectResult::Paused;
                 }
@@ -5349,12 +5400,11 @@ impl GameState {
             }
             Effect::TriggerPlayerAfterPlay => {
                 if let Some(Screen::Combat { player_powers, monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
-                    let triggered = power_db::collect_all_triggered_effects(
-                        power_db::Trigger::PlayerAfterPlay,
-                        player_powers,
-                        monsters,
-                        turn_order,
-                    );
+                    let collect = |trigger| power_db::collect_all_triggered_effects(trigger, player_powers, monsters, turn_order);
+                    let mut triggered = collect(power_db::Trigger::PlayerAfterPlay);
+                    let real_card = collect(power_db::Trigger::PlayerAfterPlayRealCard);
+                    triggered.back.extend(real_card.back);
+                    triggered.front.extend(real_card.front);
                     // Runs in UseCardAction.update() immediately after this card/copy's effects
                     // (before any repeated copy or DisposeCard).
                     for entry in triggered.back.into_iter().rev() {
@@ -5363,6 +5413,18 @@ impl GameState {
                     for entry in triggered.front.into_iter().rev() {
                         self.effect_queue.push_front(entry);
                     }
+                }
+            }
+            Effect::TriggerAfterShiv => {
+                if let Some(Screen::Combat { player_powers, monsters, turn_order, .. }) = find_combat_in(&mut self.screen) {
+                    let triggered = power_db::collect_all_triggered_effects(
+                        power_db::Trigger::PlayerAfterPlay,
+                        player_powers,
+                        monsters,
+                        turn_order,
+                    );
+                    // `addToBot` effects wait for the other Shivs of the same relic or potion.
+                    queue_triggered(&mut self.effect_queue, triggered);
                 }
             }
             Effect::TriggerPlayerAfterResolve { card_type } => {
@@ -7675,14 +7737,18 @@ impl DamageResult {
 /// Whether damage came from an Attack card or a non-attack source.
 /// Attack damage goes through the damage pipeline (Strength, Weak, Vulnerable)
 /// and triggers MonsterOnHit / MonsterOnAttacked / MonsterOnAttackedSurvived powers.
-/// Non-attack damage (from powers, status effects) only triggers MonsterOnDamaged (e.g. CurlUp, Shifting).
+/// Non-attack damage (from powers, status effects) only triggers MonsterOnDamaged (Shifting) and
+/// MonsterOnNormalOrThornsDamage (CurlUp), which Attack damage does too.
 #[derive(Clone, Copy)]
 enum DamageKind {
     Attack,
     NonAttack,
-    /// NORMAL damage with no attacker (`Effect::DamageFixedAllOwnerless`): MonsterOnHit and
-    /// MonsterOnDamaged.
+    /// NORMAL damage with no attacker (`Effect::DamageFixedAllOwnerless`): like `NonAttack`, with
+    /// MonsterOnHit and MonsterOnHitWithoutCard.
     Ownerless,
+    /// `WEAKVULN_ZEROHITS` damage (`Effect::ZeroHitAttackAll`): like `Attack`, without
+    /// MonsterOnNormalOrThornsDamage.
+    ZeroHits,
 }
 
 /// Total HP of the monsters a half-dead monster's current move will summon
@@ -7826,7 +7892,7 @@ fn apply_power_to_monster(
                     }
             }
             _ => false,
-        });
+        }) || power_db::tick_marker(power_id).is_some_and(|marker| monster.powers.iter().any(|p| p.id == marker));
         if !ticks_soon {
             extra_cap = 0;
         }
@@ -7974,11 +8040,16 @@ enum CardPlayMode<'a> {
 }
 
 /// An X-cost card's effects for `reps` repetitions. With none, an attack still makes a
-/// zero-hit one (`BGWhirlwindAction`, `BGSkewerAction`: `WEAKVULN_ZEROHITS`).
+/// zero-hit one (`BGWhirlwindAction`, `BGSkewerAction`: `WEAKVULN_ZEROHITS`), which
+/// `damage_bonus` doesn't reach.
 fn resolve_xcost_effects(per_energy: &[Effect], reps: i16, damage_bonus: i16) -> Vec<Effect> {
     if reps <= 0 {
-        let attacks = per_energy.iter().any(|e| matches!(e, Effect::Damage(_) | Effect::DamageAll(_)));
-        return if attacks { vec![Effect::ZeroHitAttack] } else { vec![] };
+        let zero_hits = per_energy.iter().find_map(|e| match e {
+            Effect::Damage(_) => Some(Effect::ZeroHitAttack),
+            Effect::DamageAll(_) => Some(Effect::ZeroHitAttackAll),
+            _ => None,
+        });
+        return zero_hits.into_iter().collect();
     }
     (0..reps)
         .flat_map(|_| per_energy.iter().map(|e| apply_attack_relic_bonus(e, damage_bonus)))
@@ -8445,6 +8516,7 @@ mod batch0_tests {
             "BGTriggerCharonsAshesPower",
             "BGUncappedStrengthPower",
             "BGVulnerable",
+            "BGVulnerableProcced",
             "BGWeakened",
             "Barricade",
             "Blur",
