@@ -115,7 +115,7 @@ Each is one branch stacked on the previous one, as with Relics 1–4.
 | 5b | **Waiting effects**: an action that doesn't answer an open question, such as discarding a potion, no longer resumes what waits for the answer. Changes Act 1. | A test per kind of screen; every changed trace first differs at such an action |
 | 6 | **Colorless cards** (22 in the deck), shop slots, the 6 omitted Neow cards | Per-card tests |
 | 6b | **Act 1 fixes**: Siphon Soul, the cap on Weak and Vulnerable, card types, clickable Combust, Havoc and Distilled Chaos, Uppercut and Shockwave, the order at the end of the turn. Changes Act 1. | Per-fix tests; every changed trace first differs where one of the fixes applies |
-| 7 | **Act 3 hallways**: Jaw Worms, Spire Growth, Orb Walker, Transient, Maw, Writhing Mass, Darklings, Exploder/Repulsor/Spiker | Per-monster tests |
+| 7 | **Act 3 hallways** (brief: `docs/briefs/batch7.md`): Jaw Worms, Spire Growth, Orb Walker, Transient, Maw, Writhing Mass, Darklings, Exploder/Repulsor/Spiker | Per-monster tests |
 | 8 | **Act 3 elites and bosses**: Giant Head, Nemesis, Reptomancer; Time Eater, Awakened One, Donu and Deca | Per-monster tests |
 | 9 | **Act 3 events** (8 new) | Per-option tests |
 | 10 | **Act 4**: keys, Shield and Spear, Heart | Per-monster tests; full run completes |

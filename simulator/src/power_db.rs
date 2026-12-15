@@ -66,6 +66,8 @@ pub enum TriggerCondition {
     HandEmpty,
     /// The power's amount is exactly this.
     AmountIs(i32),
+    /// The power's amount is more than this.
+    AmountAbove(i32),
     /// Whether the hand is being discarded at the end of the turn
     /// (`BGToggleDiscardingAtEndOfTurnFlagAction`).
     DiscardingHand(bool),
@@ -179,6 +181,21 @@ const AMOUNT_TIMES_EVENT: i16 = i16::MIN + 3;
 
 /// Same as `EVENT_VALUE` for `u16`-parameterized effects (`MonsterBlock`).
 pub const EVENT_VALUE_U16: u16 = u16::MAX;
+
+/// A monster's power that loses 1 stack at the end of its turn, stopping at 1.
+macro_rules! countdown_above_one {
+    ($id:literal) => {
+        (TriggerCondition::AmountAbove(1), TriggeredEffect {
+            trigger: Trigger::MonsterEndOfTurn,
+            effects: &[Effect::ApplyPower {
+                target: crate::effects::EffectTarget::_Self,
+                power_id: $id,
+                amount: -1,
+            }],
+            front_effects: &[],
+        })
+    };
+}
 
 /// `BGTheBombPower.atEndOfTurnPreEndTurnCards`: count down; on the last turn also damage every
 /// enemy, and exhaust a copy of the card, which goes into the discard pile at once.
@@ -693,6 +710,88 @@ static POWERS: &[PowerInfo] = &[
         }),
         ..PowerInfo::DEFAULT
     },
+    // ── Act 3 hallway monsters ──
+    PowerInfo {
+        id: "BGOrbWalkerPower",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::EndOfRound,
+            effects: &[Effect::ApplyPower { target: crate::effects::EffectTarget::_Self, power_id: "Strength", amount: 0 }],
+            front_effects: &[],
+        }],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        // Base game FadingPower.duringTurn: SuicideAction at 1, else count down.
+        id: "Fading",
+        conditional_triggers: &[
+            (TriggerCondition::AmountIs(1), TriggeredEffect {
+                trigger: Trigger::MonsterEndOfTurn,
+                effects: &[Effect::MonsterSuicide],
+                front_effects: &[],
+            }),
+            countdown_above_one!("Fading"),
+        ],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        // BGExplosivePower.duringTurn only counts down, to 1. BGExploder kills itself.
+        id: "Explosive",
+        conditional_triggers: &[countdown_above_one!("Explosive")],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        // BGShiftingPower.onAttacked: the damage left after Block, so a killing blow counts in full.
+        id: "BGShiftingPower",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::MonsterOnDamaged,
+            effects: &[],
+            front_effects: &[Effect::Block(EVENT_VALUE)],
+        }],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        id: "BGReactivePower",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::MonsterOnAttackedSurvived,
+            effects: &[Effect::RerollMonsterDie],
+            front_effects: &[],
+        }],
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        // The player takes the damage, so it happens even if the Spiker dies.
+        id: "BGSpiker",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::MonsterOnHit,
+            effects: &[],
+            front_effects: &[Effect::ApplyPower {
+                target: crate::effects::EffectTarget::Player,
+                power_id: "BGSpikerProcced",
+                amount: 0,
+            }],
+        }],
+        stacking: StackingRule::AddCapped(5),
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo {
+        // BGSpikerProccedPower.onAfterUseCard: once per card, however many hits.
+        id: "BGSpikerProcced",
+        triggers: &[TriggeredEffect {
+            trigger: Trigger::PlayerAfterPlay,
+            effects: &[
+                Effect::ThornsToPlayer(0),
+                Effect::ApplyPower {
+                    target: crate::effects::EffectTarget::_Self,
+                    power_id: "BGSpikerProcced",
+                    amount: i16::MIN,
+                },
+            ],
+            front_effects: &[],
+        }],
+        stacking: StackingRule::Replace,
+        ..PowerInfo::DEFAULT
+    },
+    PowerInfo { id: "BGRegrowPower", ..PowerInfo::DEFAULT }, // shown only
 ];
 
 #[cfg(test)]
@@ -1206,6 +1305,7 @@ fn collect_from_powers(
                             hand_empty.expect("HandEmpty on a trigger collected without the hand")
                         }
                         TriggerCondition::AmountIs(amount) => power.amount == *amount,
+                        TriggerCondition::AmountAbove(amount) => power.amount > *amount,
                         TriggerCondition::DiscardingHand(expected) => discarding_hand == *expected,
                     }
             });

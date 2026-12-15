@@ -362,6 +362,81 @@ static ACT2_BOSS: &[EncounterInfo] = &[
     },
 ];
 
+// ── Act 3 (The Beyond) encounters (`BGTheBeyond.generateStrongEnemies`, `BoardGame.java:654-703`) ──
+
+static ACT3_STRONG: &[EncounterInfo] = &[
+    EncounterInfo {
+        id: "BoardGame:Jaw Worms (Hard)",
+        // Difficulty 2 (BGJawWorm.java): S = Bellow (5), D = Thrash (4), A = Chomp (3).
+        monsters: &[
+            EncounterMonster { id: "BGJawWorm", hp: 10, move_index: 0, pattern: Some(MovePattern::DieRoll3([5, 4, 3])), x: None },
+            EncounterMonster { id: "BGJawWorm", hp: 10, move_index: 0, pattern: Some(MovePattern::DieRoll3([4, 3, 5])), x: None },
+            EncounterMonster { id: "BGJawWorm", hp: 10, move_index: 0, pattern: Some(MovePattern::DieRoll3([3, 5, 4])), x: None },
+        ],
+        pool_spawn: None,
+    },
+    EncounterInfo {
+        id: "BoardGame:Spire Growth",
+        monsters: &[EncounterMonster { id: "BGSerpent", hp: 28, move_index: 0, pattern: None, x: None }],
+        pool_spawn: None,
+    },
+    EncounterInfo {
+        id: "BoardGame:Exploder and Friends",
+        monsters: &[
+            EncounterMonster { id: "BGExploder", hp: 8, move_index: 0, pattern: None, x: None },
+            // Behavior "3D": die 1-3 Bash (1), die 4-6 Repulse (0).
+            EncounterMonster { id: "BGRepulsor", hp: 7, move_index: 0, pattern: Some(MovePattern::DieRoll2([1, 0])), x: None },
+            EncounterMonster { id: "BGSpiker", hp: 10, move_index: 0, pattern: None, x: None },
+        ],
+        pool_spawn: None,
+    },
+    EncounterInfo {
+        id: "BoardGame:Repulsor and Friends",
+        monsters: &[
+            // Behavior "D3".
+            EncounterMonster { id: "BGRepulsor", hp: 7, move_index: 0, pattern: Some(MovePattern::DieRoll2([0, 1])), x: None },
+            EncounterMonster { id: "BGExploder", hp: 8, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGSpiker", hp: 10, move_index: 0, pattern: None, x: None },
+        ],
+        pool_spawn: None,
+    },
+    EncounterInfo {
+        id: "BoardGame:Orb Walker v2.3",
+        monsters: &[EncounterMonster { id: "BGOrb Walker", hp: 22, move_index: 0, pattern: Some(MovePattern::DieRoll2([0, 1])), x: None }],
+        pool_spawn: None,
+    },
+    EncounterInfo {
+        id: "BoardGame:Orb Walker v3.2",
+        monsters: &[EncounterMonster { id: "BGOrb Walker", hp: 22, move_index: 0, pattern: Some(MovePattern::DieRoll2([1, 0])), x: None }],
+        pool_spawn: None,
+    },
+    EncounterInfo {
+        id: "BoardGame:Transient",
+        monsters: &[EncounterMonster { id: "BGTransient", hp: 99, move_index: 0, pattern: None, x: None }],
+        pool_spawn: None,
+    },
+    EncounterInfo {
+        id: "BoardGame:Maw",
+        monsters: &[EncounterMonster { id: "BGMaw", hp: 28, move_index: 0, pattern: None, x: None }],
+        pool_spawn: None,
+    },
+    EncounterInfo {
+        id: "BoardGame:Writhing Mass",
+        monsters: &[EncounterMonster { id: "BGWrithingMass", hp: 27, move_index: 0, pattern: None, x: None }],
+        pool_spawn: None,
+    },
+    EncounterInfo {
+        id: "BoardGame:3 Darklings",
+        // Behaviors "2S3", "32S", "S32" (S = Harden 0, 2 = Chomp 1, 3 = Nip 2).
+        monsters: &[
+            EncounterMonster { id: "BGDarkling", hp: 8, move_index: 0, pattern: Some(MovePattern::DieRoll3([1, 0, 2])), x: None },
+            EncounterMonster { id: "BGDarkling", hp: 8, move_index: 0, pattern: Some(MovePattern::DieRoll3([2, 1, 0])), x: None },
+            EncounterMonster { id: "BGDarkling", hp: 8, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 2, 1])), x: None },
+        ],
+        pool_spawn: None,
+    },
+];
+
 /// Exact per-encounter rewards from `BoardGame/monsters/MonsterGroupRewardsList.java`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncounterRewards {
@@ -460,6 +535,7 @@ pub fn lookup(id: &str) -> Option<&'static EncounterInfo> {
         .chain(ACT2_STRONG.iter())
         .chain(ACT2_ELITE.iter())
         .chain(ACT2_BOSS.iter())
+        .chain(ACT3_STRONG.iter())
         .find(|e| e.id == id)
 }
 
@@ -473,6 +549,7 @@ pub fn encounter_pool(act: u8, pool: EncounterPool) -> Vec<&'static str> {
         (2, EncounterPool::Strong) => ACT2_STRONG,
         (2, EncounterPool::Elite) => ACT2_ELITE,
         (2, EncounterPool::Boss) => ACT2_BOSS,
+        (3, EncounterPool::Strong) => ACT3_STRONG,
         _ => return vec![],
     };
     encounters.iter().map(|e| e.id).collect()

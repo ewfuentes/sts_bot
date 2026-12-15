@@ -177,7 +177,6 @@ fn final_act_validation_and_serde_default() {
 fn maps_match_java_dimensions_edges_layout_rolls_and_pools() {
     // Act 1: 13 rows, 2 layouts (layout roll happens), first fight is Weak.
     let weak_ids = encounter_db::encounter_pool(1, EncounterPool::Weak);
-    let strong_ids = encounter_db::encounter_pool(1, EncounterPool::Strong);
     let mut saw_layout_a = false;
     let mut saw_layout_b = false;
     for seed in 0..30 {
@@ -234,8 +233,8 @@ fn maps_match_java_dimensions_edges_layout_rolls_and_pools() {
     assert_eq!(map3.nodes[7 * COLS + 5].kind, MapNodeKind::Rest); // row 7 col 5 = 'R'
     assert_eq!(map3.nodes[8 * COLS + 3].kind, MapNodeKind::Boss); // row 8 col 3 = 'B'
     let a3_first = map3.nodes[start3].encounter.as_deref().unwrap();
-    assert!(strong_ids.contains(&a3_first), "Act 3 first fight must be strong, got {a3_first}");
-    assert!(!weak_ids.contains(&a3_first));
+    let act3_strong_ids = encounter_db::encounter_pool(3, EncounterPool::Strong);
+    assert!(act3_strong_ids.contains(&a3_first), "Act 3 first fight must be Act 3 strong, got {a3_first}");
     // Verify no layout roll: first 'D' in Act 3 scanning row 0..9 left-to-right is row 3 col 1.
     let mut check_rng3 = Rng::from_seed(888);
     let mut dark3: Vec<char> = vec!['E', 'E', 'E', 'M', 'M', 'M', '?', '?'];
@@ -665,12 +664,13 @@ fn fifty_seeds_complete_all_three_acts_to_victory() {
         s.max_hp = 5000;
         s.hp = 5000;
         // Add heavy attacks so random play kills bosses cleanly instead of stalling
-        // into Burn/Exhaust lockouts over thousands of turns.
-        for _ in 0..3 {
+        // into Burn/Exhaust lockouts over thousands of turns. Immolate, because 3 Darklings
+        // revive until all three are down at once.
+        for (id, cost) in [("BGBludgeon", 3), ("BGImmolate", 2)].repeat(3) {
             s.deck.push(Card {
-                id: "BGBludgeon".to_string(),
-                name: "Bludgeon".to_string(),
-                cost: 3,
+                id: id.to_string(),
+                name: id.to_string(),
+                cost,
                 card_type: "ATTACK".to_string(),
                 upgraded: true,
             });
@@ -704,7 +704,7 @@ fn fifty_seeds_complete_all_three_acts_to_victory() {
             let chosen = if s.active_combat().is_some() {
                 let attacks: Vec<&Action> = actions
                     .iter()
-                    .filter(|a| matches!(a, Action::PlayCard { card, .. } if card.card_type == "ATTACK" && card.id != "BGFiendFire"))
+                    .filter(|a| matches!(a, Action::PlayCard { card, .. } if card.card_type == "ATTACK" && card.id != "BGFiend Fire"))
                     .collect();
                 let non_end: Vec<&Action> = actions
                     .iter()
