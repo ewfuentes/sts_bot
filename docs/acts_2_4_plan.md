@@ -112,6 +112,7 @@ Each is one branch stacked on the previous one, as with Relics 1–4.
 | 3b | **Summon slots and turn order**: summoned monsters take their place in line. Changes two Act 1 fights slightly. | Only Large Slime, Slime Boss and full-run traces change |
 | 4 | **Act 2 elites and bosses**: Book of Stabbing, Gremlin Leader, Taskmaster; Automaton, Champ, Collector | Per-monster tests |
 | 5 | **Act 2 events** (13 new) | Per-option tests |
+| 5b | **Waiting effects**: an action that doesn't answer an open question, such as discarding a potion, no longer resumes what waits for the answer. Changes Act 1. | A test per kind of screen; every changed trace first differs at such an action |
 | 6 | **Colorless cards** (24 non-special), shop slots, the 6 omitted Neow cards | Per-card tests |
 | 7 | **Act 3 hallways**: Jaw Worms, Spire Growth, Orb Walker, Transient, Maw, Writhing Mass, Darklings, Exploder/Repulsor/Spiker | Per-monster tests |
 | 8 | **Act 3 elites and bosses**: Giant Head, Nemesis, Reptomancer; Time Eater, Awakened One, Donu and Deca | Per-monster tests |
