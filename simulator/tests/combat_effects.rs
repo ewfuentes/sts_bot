@@ -33,6 +33,7 @@ fn make_monster(id: &str, name: &str, hp: u16, block: u16, powers: Vec<Power>) -
         pattern: Default::default(),
         lethal_response_used: false,
         cannot_lose: false,
+        x: None,
     }
 }
 

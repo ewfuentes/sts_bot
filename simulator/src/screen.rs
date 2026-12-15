@@ -12,6 +12,74 @@ fn default_one() -> u8 {
     1
 }
 
+/// True when `turn_order` is empty or identical to storage order `0..len`.
+fn is_default_turn_order(order: &[usize]) -> bool {
+    order.is_empty() || order.iter().enumerate().all(|(i, &idx)| i == idx)
+}
+
+/// Maximum number of living/half-dead monsters encoded for the neural network.
+pub const MAX_ENCODED_MONSTERS: usize = 8;
+
+/// Whether a monster is included in the network's monster tokens: living ones plus
+/// half-dead ones (Slime Boss waiting to split, Awakened One rebirth, Darklings).
+pub fn is_encoded_monster(m: &Monster) -> bool {
+    matches!(
+        m.state,
+        crate::types::MonsterState::Alive | crate::types::MonsterState::HalfDead
+    )
+}
+
+/// Return every monster's storage index in the mod's `MonsterGroup.monsters` order
+/// (dead ones included). An empty `turn_order` means storage order (`0..monsters.len()`).
+/// Out-of-range or duplicate entries are ignored and any missing indices are appended
+/// in storage order so hand-edited or partial JSON never panics.
+pub fn monster_turn_order(monsters: &[Monster], turn_order: &[usize]) -> Vec<usize> {
+    let n = monsters.len();
+    if turn_order.is_empty() {
+        return (0..n).collect();
+    }
+    let mut seen = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    for &idx in turn_order {
+        if idx < n && !seen[idx] {
+            seen[idx] = true;
+            order.push(idx);
+        }
+    }
+    for (idx, was_seen) in seen.into_iter().enumerate() {
+        if !was_seen {
+            order.push(idx);
+        }
+    }
+    order
+}
+
+/// Returns `(storage_index, encoded_rank)` pairs for living and half-dead monsters
+/// in turn order, capped at `MAX_ENCODED_MONSTERS`.
+///
+/// `encoded_rank` (`0..MAX_ENCODED_MONSTERS`) is the monster's position embedding
+/// index, and `encoded_rank + 1` is the 1-based `target_ptr` used by actions targeting
+/// `storage_index`.
+pub fn encoded_monster_order(monsters: &[Monster], turn_order: &[usize]) -> Vec<(usize, u32)> {
+    monster_turn_order(monsters, turn_order)
+        .into_iter()
+        .filter(|&m_idx| is_encoded_monster(&monsters[m_idx]))
+        .take(MAX_ENCODED_MONSTERS)
+        .enumerate()
+        .map(|(rank, m_idx)| (m_idx, rank as u32))
+        .collect()
+}
+
+/// Maps storage monster index -> 1-based encoded monster target pointer (`0` if dead or
+/// past `MAX_ENCODED_MONSTERS`).
+pub fn monster_target_ptrs(monsters: &[Monster], turn_order: &[usize]) -> Vec<u32> {
+    let mut ptrs = vec![0u32; monsters.len()];
+    for (m_idx, rank) in encoded_monster_order(monsters, turn_order) {
+        ptrs[m_idx] = rank + 1;
+    }
+    ptrs
+}
+
 /// Per-relic combat-scoped state (parallel to `GameState.relics`), stored inside
 /// `Screen::Combat` so combat uses never mutate `GameState.relics` and
 /// `post_combat_key()` stays invariant across a fight.
@@ -62,6 +130,11 @@ pub enum Screen {
         encounter: String,
         #[serde(default)]
         monsters: Vec<Monster>,
+        /// Monster indices in the mod's `MonsterGroup.monsters` order (dead ones included).
+        /// Empty means storage order (`0..monsters.len()`). Omitted from JSON when equal
+        /// to storage order.
+        #[serde(default, skip_serializing_if = "is_default_turn_order")]
+        turn_order: Vec<usize>,
         #[serde(default)]
         hand: Vec<HandCard>,
         #[serde(default)]
@@ -283,6 +356,7 @@ impl Screen {
         Screen::Combat {
             encounter: encounter.into(),
             monsters: vec![],
+            turn_order: vec![],
             hand: vec![],
             draw_pile: vec![],
             discard_pile: vec![],

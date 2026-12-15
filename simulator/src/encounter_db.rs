@@ -9,6 +9,9 @@ pub struct EncounterMonster {
     /// This monster's own die-roll move order (the mod's per-encounter behavior string),
     /// or None to use the monster_db pattern.
     pub pattern: Option<MovePattern>,
+    /// Horizontal position (`x` constructor argument in the mod) when this encounter
+    /// involves summoning; `None` otherwise.
+    pub x: Option<i16>,
 }
 
 #[derive(Debug, Clone)]
@@ -32,23 +35,23 @@ static ACT1_WEAK: &[EncounterInfo] = &[
     EncounterInfo {
         id: "BoardGame:Easy Small Slimes",
         monsters: &[
-            EncounterMonster { id: "BGSpikeSlime_S", hp: 3, move_index: 0, pattern: None },
-            EncounterMonster { id: "BGAcidSlime_M", hp: 5, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGSpikeSlime_S", hp: 3, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGAcidSlime_M", hp: 5, move_index: 0, pattern: None, x: None },
         ],
     },
     EncounterInfo {
         id: "BoardGame:Jaw Worm (Easy)",
-        monsters: &[EncounterMonster { id: "BGJawWorm", hp: 8, move_index: 0, pattern: Some(MovePattern::DieRoll3([2, 1, 0])) }],
+        monsters: &[EncounterMonster { id: "BGJawWorm", hp: 8, move_index: 0, pattern: Some(MovePattern::DieRoll3([2, 1, 0])), x: None }],
     },
     EncounterInfo {
         id: "BoardGame:Cultist",
-        monsters: &[EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None }],
+        monsters: &[EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None, x: None }],
     },
     EncounterInfo {
         id: "BoardGame:2 Louse",
         monsters: &[
-            EncounterMonster { id: "BGRedLouse", hp: 3, move_index: 0, pattern: Some(MovePattern::DieRoll3([1, 2, 0])) },
-            EncounterMonster { id: "BGGreenLouse", hp: 3, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGRedLouse", hp: 3, move_index: 0, pattern: Some(MovePattern::DieRoll3([1, 2, 0])), x: None },
+            EncounterMonster { id: "BGGreenLouse", hp: 3, move_index: 0, pattern: None, x: None },
         ],
     },
 ];
@@ -57,86 +60,89 @@ static ACT1_STRONG: &[EncounterInfo] = &[
     EncounterInfo {
         id: "BoardGame:Cultist and SpikeSlime",
         monsters: &[
-            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None },
-            EncounterMonster { id: "BGSpikeSlime_M", hp: 5, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGSpikeSlime_M", hp: 5, move_index: 0, pattern: None, x: None },
         ],
     },
     EncounterInfo {
         id: "BoardGame:Cultist and Louse",
         monsters: &[
-            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None },
-            EncounterMonster { id: "BGGreenLouse", hp: 3, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGGreenLouse", hp: 3, move_index: 0, pattern: None, x: None },
         ],
     },
     EncounterInfo {
         id: "BoardGame:Fungi Beasts",
         monsters: &[
-            EncounterMonster { id: "BGFungiBeast", hp: 5, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 1, 2])) },
-            EncounterMonster { id: "BGFungiBeast", hp: 5, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 2, 1])) },
+            EncounterMonster { id: "BGFungiBeast", hp: 5, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 1, 2])), x: None },
+            EncounterMonster { id: "BGFungiBeast", hp: 5, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 2, 1])), x: None },
         ],
     },
     EncounterInfo {
         id: "BoardGame:Slime Trio",
         monsters: &[
-            EncounterMonster { id: "BGSpikeSlime_S", hp: 3, move_index: 0, pattern: None },
-            EncounterMonster { id: "BGAcidSlime_M", hp: 5, move_index: 0, pattern: None },
-            EncounterMonster { id: "BGSpikeSlime_M", hp: 5, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGSpikeSlime_S", hp: 3, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGAcidSlime_M", hp: 5, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGSpikeSlime_M", hp: 5, move_index: 0, pattern: None, x: None },
         ],
     },
     EncounterInfo {
         id: "BoardGame:3 Louse (Hard)",
         monsters: &[
-            EncounterMonster { id: "BGRedLouse", hp: 4, move_index: 0, pattern: Some(MovePattern::DieRoll3([1, 2, 2])) },
-            EncounterMonster { id: "BGGreenLouse", hp: 3, move_index: 0, pattern: None },
-            EncounterMonster { id: "BGRedLouse", hp: 3, move_index: 0, pattern: Some(MovePattern::DieRoll3([2, 0, 1])) },
+            EncounterMonster { id: "BGRedLouse", hp: 4, move_index: 0, pattern: Some(MovePattern::DieRoll3([1, 2, 2])), x: None },
+            EncounterMonster { id: "BGGreenLouse", hp: 3, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGRedLouse", hp: 3, move_index: 0, pattern: Some(MovePattern::DieRoll3([2, 0, 1])), x: None },
         ],
     },
     EncounterInfo {
         id: "BoardGame:Large Slime",
-        monsters: &[EncounterMonster { id: "BGAcidSlime_L", hp: 8, move_index: 0, pattern: None }],
+        // BoardGame.java:554: new BGAcidSlime_L(-480.0F, 0.0F, false)
+        monsters: &[EncounterMonster { id: "BGAcidSlime_L", hp: 8, move_index: 0, pattern: None, x: Some(-480) }],
     },
     EncounterInfo {
         id: "BoardGame:Sneaky Gremlin Team",
-        monsters: &[EncounterMonster { id: "BGGremlinSneaky", hp: 2, move_index: 0, pattern: None }],
+        // BoardGame.java:555: new BGGremlinSneaky(-220.0F, 0.0F, true)
+        monsters: &[EncounterMonster { id: "BGGremlinSneaky", hp: 2, move_index: 0, pattern: None, x: Some(-220) }],
     },
     EncounterInfo {
         id: "BoardGame:Angry Gremlin Team",
-        monsters: &[EncounterMonster { id: "BGGremlinAngry", hp: 4, move_index: 0, pattern: None }],
+        // BoardGame.java:556: new BGGremlinAngry(-220.0F, 0.0F, true)
+        monsters: &[EncounterMonster { id: "BGGremlinAngry", hp: 4, move_index: 0, pattern: None, x: Some(-220) }],
     },
     EncounterInfo {
         id: "BoardGame:Blue Slaver",
-        monsters: &[EncounterMonster { id: "BGBlueSlaver", hp: 10, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 1, 2])) }],
+        monsters: &[EncounterMonster { id: "BGBlueSlaver", hp: 10, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 1, 2])), x: None }],
     },
     EncounterInfo {
         id: "BoardGame:Red Slaver",
-        monsters: &[EncounterMonster { id: "BGRedSlaver", hp: 10, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 1, 2])) }],
+        monsters: &[EncounterMonster { id: "BGRedSlaver", hp: 10, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 1, 2])), x: None }],
     },
     EncounterInfo {
         id: "BoardGame:Looter",
         // BGLooter.java:59-61: non-hardmode Looter has 9 HP below A7 (7 HP at A7+).
-        monsters: &[EncounterMonster { id: "BGLooter", hp: 9, move_index: 0, pattern: None }],
+        monsters: &[EncounterMonster { id: "BGLooter", hp: 9, move_index: 0, pattern: None, x: None }],
     },
     EncounterInfo {
         id: "BoardGame:Jaw Worm (Medium)",
-        monsters: &[EncounterMonster { id: "BGJawWorm", hp: 10, move_index: 0, pattern: Some(MovePattern::DieRoll3([4, 3, 2])) }],
+        monsters: &[EncounterMonster { id: "BGJawWorm", hp: 10, move_index: 0, pattern: Some(MovePattern::DieRoll3([4, 3, 2])), x: None }],
     },
 ];
 
 static ACT1_ELITE: &[EncounterInfo] = &[
     EncounterInfo {
         id: "BoardGame:Gremlin Nob",
-        monsters: &[EncounterMonster { id: "BGGremlinNob", hp: 14, move_index: 0, pattern: None }],
+        monsters: &[EncounterMonster { id: "BGGremlinNob", hp: 14, move_index: 0, pattern: None, x: None }],
     },
     EncounterInfo {
         id: "BoardGame:Lagavulin",
-        monsters: &[EncounterMonster { id: "BGLagavulin", hp: 22, move_index: 0, pattern: None }],
+        monsters: &[EncounterMonster { id: "BGLagavulin", hp: 22, move_index: 0, pattern: None, x: None }],
     },
     EncounterInfo {
         id: "BoardGame:3 Sentries",
         monsters: &[
-            EncounterMonster { id: "BGSentry", hp: 8, move_index: 0, pattern: Some(MovePattern::DieRoll2([2, 0])) },
-            EncounterMonster { id: "BGSentry", hp: 7, move_index: 0, pattern: Some(MovePattern::DieRoll2([0, 2])) },
-            EncounterMonster { id: "BGSentry", hp: 7, move_index: 0, pattern: Some(MovePattern::DieRoll2([1, 0])) },
+            EncounterMonster { id: "BGSentry", hp: 8, move_index: 0, pattern: Some(MovePattern::DieRoll2([2, 0])), x: None },
+            EncounterMonster { id: "BGSentry", hp: 7, move_index: 0, pattern: Some(MovePattern::DieRoll2([0, 2])), x: None },
+            EncounterMonster { id: "BGSentry", hp: 7, move_index: 0, pattern: Some(MovePattern::DieRoll2([1, 0])), x: None },
         ],
     },
 ];
@@ -144,15 +150,16 @@ static ACT1_ELITE: &[EncounterInfo] = &[
 static ACT1_BOSS: &[EncounterInfo] = &[
     EncounterInfo {
         id: "BoardGame:TheGuardian",
-        monsters: &[EncounterMonster { id: "BGTheGuardian", hp: 40, move_index: 0, pattern: None }],
+        monsters: &[EncounterMonster { id: "BGTheGuardian", hp: 40, move_index: 0, pattern: None, x: None }],
     },
     EncounterInfo {
         id: "BoardGame:Hexaghost",
-        monsters: &[EncounterMonster { id: "BGHexaghost", hp: 36, move_index: 0, pattern: None }],
+        monsters: &[EncounterMonster { id: "BGHexaghost", hp: 36, move_index: 0, pattern: None, x: None }],
     },
     EncounterInfo {
         id: "BoardGame:SlimeBoss",
-        monsters: &[EncounterMonster { id: "BGSlimeBoss", hp: 22, move_index: 0, pattern: None }],
+        // BGSlimeBoss.java:56: super(..., 0.0F, 28.0F)
+        monsters: &[EncounterMonster { id: "BGSlimeBoss", hp: 22, move_index: 0, pattern: None, x: Some(0) }],
     },
 ];
 
@@ -163,87 +170,87 @@ static ACT2_STRONG: &[EncounterInfo] = &[
         id: "BoardGame:Centurion A",
         monsters: &[
             // Behavior "B3": die 1-3 Protect (1), die 4-6 Slash (0).
-            EncounterMonster { id: "BGCenturion", hp: 15, move_index: 0, pattern: Some(MovePattern::DieRoll2([1, 0])) },
-            EncounterMonster { id: "BGHealer", hp: 12, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGCenturion", hp: 15, move_index: 0, pattern: Some(MovePattern::DieRoll2([1, 0])), x: None },
+            EncounterMonster { id: "BGHealer", hp: 12, move_index: 0, pattern: None, x: None },
         ],
     },
     EncounterInfo {
         id: "BoardGame:Centurion B",
         monsters: &[
             // Behavior "3B": die 1-3 Slash (0), die 4-6 Protect (1).
-            EncounterMonster { id: "BGCenturion", hp: 15, move_index: 0, pattern: Some(MovePattern::DieRoll2([0, 1])) },
-            EncounterMonster { id: "BGHealer", hp: 12, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGCenturion", hp: 15, move_index: 0, pattern: Some(MovePattern::DieRoll2([0, 1])), x: None },
+            EncounterMonster { id: "BGHealer", hp: 12, move_index: 0, pattern: None, x: None },
         ],
     },
     EncounterInfo {
         id: "BoardGame:Looter (Hard)",
         monsters: &[
             // BGLooter(..., true): hardmode has 10 HP (`BGLooter.java:65-67`).
-            EncounterMonster { id: "BGLooter", hp: 10, move_index: 0, pattern: None },
-            EncounterMonster { id: "BGMugger", hp: 10, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGLooter", hp: 10, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGMugger", hp: 10, move_index: 0, pattern: None, x: None },
         ],
     },
     EncounterInfo {
         id: "BoardGame:Another Looter (Hard)",
         monsters: &[
-            EncounterMonster { id: "BGLooter", hp: 10, move_index: 0, pattern: None },
-            EncounterMonster { id: "BGMugger", hp: 10, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGLooter", hp: 10, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGMugger", hp: 10, move_index: 0, pattern: None, x: None },
         ],
     },
     EncounterInfo {
         id: "BoardGame:Chosen and Cultist",
         monsters: &[
-            EncounterMonster { id: "BGChosen", hp: 14, move_index: 0, pattern: None },
-            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGChosen", hp: 14, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None, x: None },
         ],
     },
     EncounterInfo {
         id: "BoardGame:Chosen and Byrd",
         monsters: &[
-            EncounterMonster { id: "BGChosen", hp: 16, move_index: 0, pattern: None },
-            EncounterMonster { id: "BGByrd", hp: 4, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGChosen", hp: 16, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGByrd", hp: 4, move_index: 0, pattern: None, x: None },
         ],
     },
     EncounterInfo {
         id: "BoardGame:Shelled Parasite",
         monsters: &[
             // BGShelledParasite.java:70-73: 18 HP below A7 (16 HP at A7+).
-            EncounterMonster { id: "BGShelled Parasite", hp: 18, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGShelled Parasite", hp: 18, move_index: 0, pattern: None, x: None },
         ],
     },
     EncounterInfo {
         id: "BoardGame:3 Cultists",
         monsters: &[
-            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None },
-            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None },
-            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGCultist", hp: 9, move_index: 0, pattern: None, x: None },
         ],
     },
     EncounterInfo {
         id: "BoardGame:3 Byrds",
         monsters: &[
             // Behavior "1S3" with 5 HP: die 1-2 Peck (0), 3-4 Caw (2), 5-6 Swoop (1).
-            EncounterMonster { id: "BGByrd", hp: 5, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 2, 1])) },
-            EncounterMonster { id: "BGByrd", hp: 4, move_index: 0, pattern: None },
-            EncounterMonster { id: "BGByrd", hp: 4, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGByrd", hp: 5, move_index: 0, pattern: Some(MovePattern::DieRoll3([0, 2, 1])), x: None },
+            EncounterMonster { id: "BGByrd", hp: 4, move_index: 0, pattern: None, x: None },
+            EncounterMonster { id: "BGByrd", hp: 4, move_index: 0, pattern: None, x: None },
         ],
     },
     EncounterInfo {
         id: "BoardGame:SphericGuardian",
         monsters: &[
-            EncounterMonster { id: "BGSphericGuardian", hp: 5, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGSphericGuardian", hp: 5, move_index: 0, pattern: None, x: None },
         ],
     },
     EncounterInfo {
         id: "BoardGame:SnakePlant",
         monsters: &[
-            EncounterMonster { id: "BGSnakePlant", hp: 17, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGSnakePlant", hp: 17, move_index: 0, pattern: None, x: None },
         ],
     },
     EncounterInfo {
         id: "BoardGame:Snecko",
         monsters: &[
-            EncounterMonster { id: "BGSnecko", hp: 23, move_index: 0, pattern: None },
+            EncounterMonster { id: "BGSnecko", hp: 23, move_index: 0, pattern: None, x: None },
         ],
     },
 ];

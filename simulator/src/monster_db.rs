@@ -803,9 +803,9 @@ static MONSTERS: &[MonsterInfo] = &[
             MonsterMove {
                 name: "Split",
                 effects: &[
-                    Effect::SpawnMonster { id: "BGAcidSlime_L_Split", hp: 12, max_alive: 0 },
-                    Effect::SpawnMonster { id: "BGAcidSlime_M", hp: 5, max_alive: 0 },
-                    Effect::SpawnMonster { id: "BGSpikeSlime_M", hp: 5, max_alive: 0 },
+                    Effect::SpawnMonster { id: "BGAcidSlime_L_Split", hp: 12, x: Some(-385) },
+                    Effect::SpawnMonster { id: "BGAcidSlime_M", hp: 5, x: Some(-132) },
+                    Effect::SpawnMonster { id: "BGSpikeSlime_M", hp: 5, x: Some(120) },
                     Effect::MonsterEscape,
                 ],
             },
@@ -842,8 +842,13 @@ static MONSTERS: &[MonsterInfo] = &[
             },
             MonsterMove {
                 name: "Summon",
-                // The mod's mediumslimes array has 4 slots.
-                effects: &[Effect::SpawnMonster { id: "BGAcidSlime_M", hp: 5, max_alive: 4 }],
+                // BGAcidSlime_L.POSX = { -240, -80, 90, 280 }, slimesPerSpawn = 1 (BGAcidSlime_L.java:55, 182-191).
+                effects: &[Effect::SummonIntoFreeSlots {
+                    id: "BGAcidSlime_M",
+                    hp: 5,
+                    slots: &[-240, -80, 90, 280],
+                    max: 1,
+                }],
             },
         ],
         pattern: MovePattern::Sequence(&[0, 1, 2]),

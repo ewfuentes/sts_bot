@@ -100,6 +100,11 @@ pub struct Monster {
     /// stays Alive/targetable at 0 HP until `ClearMonsterCannotLose` / `CanLoseAction`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cannot_lose: bool,
+    /// Horizontal position (`x` constructor argument in the mod; `drawX` is a constant plus `x`).
+    /// Used by `SpawnMonsterAction` ordering and `SummonIntoFreeSlots`. `None` for live-game
+    /// states from CommunicationMod (which does not report `x`) and non-summoning encounters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i16>,
 }
 
 /// Serde for `Monster.pattern`: `DieRoll2`/`DieRoll3` as their 2- or 3-element index array,
