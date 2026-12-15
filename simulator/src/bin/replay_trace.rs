@@ -336,9 +336,42 @@ fn act1_encounters() -> Vec<&'static str> {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let games_per_kind: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);
-    let step_limit: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2000);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut positional: Vec<String> = Vec::new();
+    let mut final_act: u8 = 1;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--final-act" {
+            let val = args.get(i + 1).unwrap_or_else(|| {
+                eprintln!("--final-act requires a value (1..=3)");
+                std::process::exit(2);
+            });
+            final_act = val.parse().unwrap_or_else(|_| {
+                eprintln!("--final-act must be an integer in 1..=3, got {val:?}");
+                std::process::exit(2);
+            });
+            if !(1..=3).contains(&final_act) {
+                eprintln!("--final-act must be in 1..=3, got {final_act}");
+                std::process::exit(2);
+            }
+            i += 2;
+        } else if let Some(val) = args[i].strip_prefix("--final-act=") {
+            final_act = val.parse().unwrap_or_else(|_| {
+                eprintln!("--final-act must be an integer in 1..=3, got {val:?}");
+                std::process::exit(2);
+            });
+            if !(1..=3).contains(&final_act) {
+                eprintln!("--final-act must be in 1..=3, got {final_act}");
+                std::process::exit(2);
+            }
+            i += 1;
+        } else {
+            positional.push(args[i].clone());
+            i += 1;
+        }
+    }
+    let games_per_kind: u64 = positional.first().and_then(|s| s.parse().ok()).unwrap_or(10);
+    let step_limit: u32 = positional.get(1).and_then(|s| s.parse().ok()).unwrap_or(2000);
 
     let encounters = act1_encounters();
     let all_cards = card_db::all_card_ids();
@@ -365,7 +398,8 @@ fn main() {
         .par_iter()
         .map(|job| match *job {
             Job::Full { seed } => {
-                let state = GameState::new_ironclad_game(seed);
+                let state = GameState::new_ironclad_game_with_final_act(seed, final_act)
+                    .expect("validated final_act");
                 run_trace("full".to_string(), seed, state, step_limit)
             }
             Job::Encounter { enc_id, seed } => {

@@ -108,6 +108,16 @@ impl Pool {
             Pool::Ordered(_) => {} // already determinized
         }
     }
+
+    /// Re-shuffle an already-ordered pool (e.g. `rewardDeck.shuffle(cardRng)` on act
+    /// transition in `BGTheCity` / `BGTheBeyond`). No-op if Unordered.
+    pub fn shuffle(&mut self, shuffle_fn: &mut dyn FnMut(&mut Vec<String>)) {
+        if let Pool::Ordered(deck) = self {
+            let mut items: Vec<String> = deck.iter().cloned().collect();
+            shuffle_fn(&mut items);
+            *deck = Arc::new(VecDeque::from(items));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -179,5 +189,17 @@ mod tests {
         assert_eq!(unord.contents(), vec!["x", "y"]);
         assert!(unord_clone.is_ordered());
         assert_eq!(unord_clone.contents(), vec!["y", "x"]);
+    }
+
+    #[test]
+    fn shuffle_reorders_ordered_and_ignores_unordered() {
+        let mut ord = Pool::ordered(vec!["a".into(), "b".into(), "c".into()]);
+        ord.shuffle(&mut |items| items.reverse());
+        assert_eq!(ord.contents(), vec!["c", "b", "a"]);
+
+        let mut unord = Pool::unordered(vec!["x".into(), "y".into()]);
+        unord.shuffle(&mut |items| items.reverse());
+        assert!(!unord.is_ordered());
+        assert_eq!(unord.contents(), vec!["x", "y"]);
     }
 }

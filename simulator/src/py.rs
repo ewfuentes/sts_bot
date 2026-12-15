@@ -70,6 +70,16 @@ impl PyGameState {
         self.inner.floor
     }
 
+    #[getter]
+    fn act(&self) -> u8 {
+        self.inner.act
+    }
+
+    #[getter]
+    fn final_act(&self) -> u8 {
+        self.inner.final_act
+    }
+
     /// Whether a fight is in progress (including its target/hand/choice
     /// sub-screens). False once the game is over.
     #[getter]
@@ -122,6 +132,7 @@ impl PyGameState {
             "gold": s.gold,
             "floor": s.floor,
             "act": s.act,
+            "final_act": s.final_act,
             "deck": s.deck,
             "relics": s.relics,
             "potions": s.potions,
@@ -398,6 +409,7 @@ struct GameSource {
     combat_only: bool,
     encounter: Option<String>,
     boss_hp_scale: f32,
+    final_act: u8,
 }
 
 impl GameSource {
@@ -413,7 +425,8 @@ impl GameSource {
             let enc = self.encounter.as_deref().unwrap_or("BoardGame:Jaw Worm (Easy)");
             make_combat_state(seed_i, enc)
         } else {
-            GameState::new_ironclad_game(seed_i)
+            GameState::new_ironclad_game_with_final_act(seed_i, self.final_act)
+                .expect("validated final_act")
         };
         inner.boss_hp_scale = self.boss_hp_scale;
         let base_state = StsState::new(inner.clone());
@@ -573,7 +586,7 @@ impl MctsWorker {
     /// `dirichlet_epsilon` (0 for none, e.g. in evaluation).
     /// `boss_hp_scale` multiplies boss-fight monster HP (curriculum).
     #[new]
-    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, boss_hp_scale=1.0, use_priors=false, fpu_reduction=0.1, dirichlet_alpha=0.3, dirichlet_epsilon=0.0))]
+    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, boss_hp_scale=1.0, use_priors=false, fpu_reduction=0.1, dirichlet_alpha=0.3, dirichlet_epsilon=0.0, final_act=1))]
     fn new(
         py: Python<'_>,
         num_games: usize,
@@ -591,6 +604,7 @@ impl MctsWorker {
         fpu_reduction: f64,
         dirichlet_alpha: f64,
         dirichlet_epsilon: f64,
+        final_act: u8,
     ) -> PyResult<Self> {
         use rayon::prelude::*;
 
@@ -598,11 +612,15 @@ impl MctsWorker {
             return Err(PyValueError::new_err(format!(
                 "boss_hp_scale must be positive and finite, got {boss_hp_scale}")));
         }
+        if !(1..=3).contains(&final_act) {
+            return Err(PyValueError::new_err(format!(
+                "final_act must be in 1..=3, got {final_act}")));
+        }
         let search = SearchOptions {
             normalize_q, use_priors, fpu_reduction, dirichlet_alpha, dirichlet_epsilon,
         };
         let terminal = Self::validate_options(value_head, progress_weight, search)?;
-        let source = GameSource { combat_only, encounter, boss_hp_scale };
+        let source = GameSource { combat_only, encounter, boss_hp_scale, final_act };
         let sessions: Vec<GameSession> = py.allow_threads(|| {
             (0..num_games)
                 .into_par_iter()
