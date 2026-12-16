@@ -14,8 +14,7 @@ import sts_simulator as sts
 from sts_simulator import MctsWorker
 
 from .model import (
-    HP_CLASSES, MAX_FLOOR, VALUE_HEADS, WIN_CLASS, ModelOutput, StateEncoder, StateEncoderConfig,
-    outcome_class,
+    HP_CLASSES, VALUE_HEADS, ModelOutput, StateEncoder, StateEncoderConfig, outcome_class,
 )
 from .replay_buffer import COMBAT_UNLABELED, SEARCH_VALUE_UNLABELED, ReplayBuffer, Target
 from .search_value import LeafEvaluator, combined_values
@@ -55,9 +54,9 @@ def combat_end_labels(
 
 def compute_targets(
     states: list, actions: list, game_results: list, search_values: list | None = None,
-    policy_targets: list | None = None,
+    policy_targets: list | None = None, final_act: int = 1,
 ) -> list[Target]:
-    """Map raw game results to per-state training targets.
+    """Map raw game results to per-state training targets, for runs ending after `final_act`.
 
     Each state gets its game's outcome class, plus the HP at the end of the
     floor the state is on (the HP of the last state on that floor), and its
@@ -73,7 +72,7 @@ def compute_targets(
         if actions[end] is not None:
             continue
         r = game_results[result_idx]
-        cls = outcome_class(r["victory"], r["floor"])
+        cls = outcome_class(r["victory"], r["floor"], final_act)
         fight_progress = r["fight_progress"]
         hp_frac = r["hp"] / r["max_hp"] if r["max_hp"] > 0 else 0.0
         legacy_value = r["floor"] + hp_frac
@@ -143,41 +142,73 @@ def subsample(
     return [s for s, _ in kept], [t for _, t in kept]
 
 
-def stats_at_scale(game_results: list[dict], scale: float) -> tuple[int, int]:
-    """(wins, count) among `game_results` started at `scale` (within f32 tolerance)."""
+def reached_boss(result: dict, act: int) -> bool:
+    """Whether the game got to `act`'s boss."""
+    return result["victory"] or result["floor"] >= sts.BOSS_FLOORS[act - 1]
+
+
+def beat_boss(result: dict, act: int) -> bool:
+    """Whether the game got past `act`'s boss."""
+    return result["victory"] or result["floor"] > sts.BOSS_FLOORS[act - 1]
+
+
+def act_stats(game_results: list[dict], final_act: int) -> list[tuple[int, int]]:
+    """(games that reached the boss, games that beat it) for each act of the run."""
+    return [
+        (sum(reached_boss(r, act) for r in game_results),
+         sum(beat_boss(r, act) for r in game_results))
+        for act in range(1, final_act + 1)
+    ]
+
+
+def stats_at_scale(game_results: list[dict], scale: float, act: int = 1) -> tuple[int, int]:
+    """(games that beat `act`'s boss, count) among the games started with that boss at
+    `scale` (within f32 tolerance). Act 1 counts every game (so in a one-act run these are
+    the wins), later acts the games that reached their boss."""
     at_scale = [
         r for r in game_results
-        if math.isclose(r.get("boss_hp_scale", scale), scale, abs_tol=1e-4)
+        if math.isclose(r["boss_hp_scales"][act - 1], scale, abs_tol=1e-4)
+        and (act == 1 or reached_boss(r, act))
     ]
-    return sum(1 for r in at_scale if r["victory"]), len(at_scale)
+    return sum(beat_boss(r, act) for r in at_scale), len(at_scale)
 
 
 def format_epoch_game_stats(
-    n: int, wins: int, boss_hp_scale: float, wins_at_scale: int, n_at_scale: int,
-    timed_out: int, avg_floor: float, floors: list[int],
+    game_results: list[dict], scales: list[float],
 ) -> str:
-    """Format the per-epoch self-play summary line. When an epoch mixes games
-    from older scales (during continuous-refill transitions), explicitly show
-    the win count at the current `boss_hp_scale`."""
-    scale_note = f" (at scale {boss_hp_scale}: {wins_at_scale}/{n_at_scale})" if n_at_scale < n else ""
-    return (
-        f"  games={n}, wins={wins}/{n}{scale_note}, boss_hp_scale={boss_hp_scale}, "
-        f"timed_out={timed_out}, avg_floor={avg_floor:.1f}, "
-        f"floors={floors}"
-    )
+    """The per-epoch self-play summary: wins, then each act's boss, with its HP scale and the
+    games that count toward raising it (see stats_at_scale)."""
+    n = len(game_results)
+    floors = [r["floor"] for r in game_results]
+    lines = [
+        f"  games={n}, wins={sum(r['victory'] for r in game_results)}/{n}, "
+        f"timed_out={sum(r['timed_out'] for r in game_results)}, "
+        f"avg_floor={sum(floors) / n:.1f}, floors={floors}"
+    ]
+    for act, ((reached, beat), scale) in enumerate(
+            zip(act_stats(game_results, len(scales)), scales), start=1):
+        at_scale, count = stats_at_scale(game_results, scale, act)
+        lines.append(f"  act {act} boss: beaten {beat}/{reached} reached, boss_hp_scale={scale} "
+                     f"(at this scale: {at_scale}/{count})")
+    return "\n".join(lines)
 
 
 class BossCurriculum:
-    """Boss-HP multiplier that starts low and steps up toward 1.0 whenever the
-    self-play win rate reaches `win_rate_threshold`."""
+    """One act's boss-HP multiplier, which starts low and steps up toward 1.0 whenever the
+    boss is beaten often enough at the current scale: in `win_rate_threshold` of all games
+    for Act 1, and of the games that reach the boss for later acts (few do at first, so a
+    share of all games would hold their bosses back for how the earlier acts went)."""
 
-    def __init__(self, start: float, step: float, win_rate_threshold: float):
+    def __init__(self, start: float, step: float, win_rate_threshold: float, act: int = 1):
         self.scale = min(start, 1.0)
         self.step = step
         self.win_rate_threshold = win_rate_threshold
+        self.act = act
+        # Later acts: (beaten, boss fights) at the current scale since the last check.
+        self.pending = (0, 0)
 
     def update(self, win_rate: float) -> bool:
-        """Record an epoch's win rate; returns whether the scale went up."""
+        """Record a win rate at the current scale; returns whether the scale went up."""
         if self.scale >= 1.0 or win_rate < self.win_rate_threshold:
             return False
         self.scale = min(1.0, round(self.scale + self.step, 6))
@@ -186,10 +217,14 @@ class BossCurriculum:
     def update_from_results(
         self, game_results: list[dict], min_games: int = 1,
     ) -> tuple[bool, int, int]:
-        """Advance `self.scale` using only finished games started at the current
-        scale, once at least `min_games` of them have finished in the epoch.
-        Returns `(advanced, wins_at_scale, games_at_scale)`."""
-        wins, n = stats_at_scale(game_results, self.scale)
+        """Advance `self.scale` using only finished games started at the current scale, once
+        there are at least `min_games` of them: in this epoch for Act 1, and summed over
+        epochs for later acts, whose boss only some games reach.
+        Returns `(advanced, bosses beaten, games counted)`."""
+        wins, n = stats_at_scale(game_results, self.scale, self.act)
+        if self.act > 1:
+            wins, n = wins + self.pending[0], n + self.pending[1]
+            self.pending = (wins, n) if n < min_games else (0, 0)
         if n < min_games:
             return False, wins, n
         return self.update(wins / n), wins, n
@@ -338,7 +373,7 @@ def fight_progress_loss(
     """BCE on E[d | observed loss floor]: each lost game trains only the entry for
     the floor it died on; wins train nothing (a win's progress doesn't use d).
     BCE with a soft target in [0, 1] is minimized at the conditional mean."""
-    lost = outcome_target != WIN_CLASS
+    lost = outcome_target < fight_progress_logits.shape[1]  # the win class comes after the floors
     if not lost.any():
         return fight_progress_logits.sum() * 0.0
     logits = fight_progress_logits[lost].gather(1, outcome_target[lost].unsqueeze(1)).squeeze(1)
@@ -508,7 +543,12 @@ def main():
                         help="Fraction of each game's states added to the replay buffer")
     parser.add_argument("--combat-only", action="store_true", default=False)
     parser.add_argument("--encounter", type=str, default="BoardGame:Jaw Worm (Easy)")
-    parser.add_argument("--max-steps", type=int, default=500)
+    parser.add_argument("--max-steps", type=int, default=500,
+                        help="Cut a game off, as a loss, after this many moves")
+    parser.add_argument("--max-steps-per-floor", type=int, default=None,
+                        help="Also cut it off after this many moves on one floor (default: no limit)")
+    parser.add_argument("--final-act", type=int, default=1, choices=(1, 2, 3, 4),
+                        help="Last act of the run: beating its boss wins")
     parser.add_argument("--model-dim", type=int, default=64)
     parser.add_argument("--num-heads", type=int, default=4)
     parser.add_argument("--num-layers", type=int, default=2)
@@ -548,11 +588,15 @@ def main():
     parser.add_argument("--val-fraction", type=float, default=0.1,
                         help="Fraction of self-play games held out of training to measure overfitting")
     parser.add_argument("--boss-hp-scale-start", type=float, default=0.2,
-                        help="Curriculum: initial boss HP multiplier (1.0 disables the curriculum)")
+                        help="Curriculum: every act's initial boss HP multiplier (1.0 disables the curriculum)")
     parser.add_argument("--boss-hp-scale-step", type=float, default=0.1,
                         help="Curriculum: how much the boss HP multiplier rises per step")
     parser.add_argument("--curriculum-win-rate", type=float, default=0.3,
-                        help="Curriculum: self-play win rate at which the boss HP multiplier rises")
+                        help="Curriculum: an act's boss HP multiplier rises when its boss is beaten "
+                             "in this share of games (Act 1) or of boss fights (later acts)")
+    parser.add_argument("--curriculum-boss-fights", type=int, default=64,
+                        help="Curriculum: boss fights at the current multiplier to judge a later "
+                             "act's boss on")
     args = parser.parse_args()
     refill = args.concurrent_games is not None or args.games_per_epoch is not None
     concurrent_games = args.num_games if args.concurrent_games is None else args.concurrent_games
@@ -587,6 +631,7 @@ def main():
         num_layers=args.num_layers,
         value_head=args.value_head,
         policy_head=args.policy_head,
+        final_act=args.final_act,
     )
     model = StateEncoder(config).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
@@ -594,8 +639,10 @@ def main():
     # Held-out games from recent epochs, never trained on.
     val_buffer = ReplayBuffer(capacity=max(1, int(args.buffer_capacity * args.val_fraction)))
     split_rng = random.Random(0)
-    curriculum = BossCurriculum(
-        args.boss_hp_scale_start, args.boss_hp_scale_step, args.curriculum_win_rate)
+    curricula = [
+        BossCurriculum(args.boss_hp_scale_start, args.boss_hp_scale_step, args.curriculum_win_rate, act)
+        for act in range(1, args.final_act + 1)
+    ]
     grad_steps = 0
     samples_trained = 0
     samples_added = 0
@@ -605,8 +652,8 @@ def main():
     print(f"Model: {num_params} parameters, dim={args.model_dim}, "
           f"heads={args.num_heads}, layers={args.num_layers}")
 
-    def make_worker(num_games: int, seed: int, boss_hp_scale: float) -> MctsWorker:
-        return MctsWorker(
+    def make_worker(num_games: int, seed: int) -> MctsWorker:
+        worker = MctsWorker(
             num_games=num_games,
             num_roots=args.num_roots,
             exploration_constant=args.exploration_constant,
@@ -617,24 +664,27 @@ def main():
             value_head=args.value_head,
             progress_weight=args.progress_weight,
             normalize_q=args.normalize_q,
-            boss_hp_scale=boss_hp_scale,
+            boss_hp_scale=[c.scale for c in curricula],
             use_priors=args.policy_prior,
             fpu_reduction=args.fpu_reduction,
             dirichlet_alpha=args.dirichlet_alpha,
             dirichlet_epsilon=args.dirichlet_epsilon,
+            final_act=args.final_act,
         )
+        worker.set_max_steps_per_floor(args.max_steps_per_floor)
+        return worker
 
     # In continuous-refill mode one worker spans all epochs so unfinished games
     # keep running with updated weights and newly started games fill free slots.
-    worker = make_worker(concurrent_games, seed=0, boss_hp_scale=curriculum.scale) if refill else None
+    worker = make_worker(concurrent_games, seed=0) if refill else None
 
     for epoch in tqdm.tqdm(range(args.num_epochs), desc="Epoch Idx"):
         t0 = time.time()
 
         # Self-play phase
         if not refill:
-            worker = make_worker(args.num_games, seed=epoch * 10000, boss_hp_scale=curriculum.scale)
-        boss_hp_scale = curriculum.scale
+            worker = make_worker(args.num_games, seed=epoch * 10000)
+        scales = [c.scale for c in curricula]
 
         model.eval()
         # New evaluator each epoch: its post-combat cache is only valid for these weights.
@@ -644,7 +694,8 @@ def main():
             concurrent_games=concurrent_games if refill else None)
 
         # Compute training targets from raw game results
-        targets = compute_targets(states, actions, game_results, search_values, policy_targets)
+        targets = compute_targets(
+            states, actions, game_results, search_values, policy_targets, args.final_act)
 
         # Add to the replay buffer, holding out whole games for validation
         (train_states, train_targets), (val_states, val_targets) = split_by_game(
@@ -668,18 +719,24 @@ def main():
             avg_hp = sum(r["hp"] for r in game_results) / n
             avg_steps = sum(r["num_steps"] for r in game_results) / n
 
-            reached_boss = sum(1 for r in game_results if r["floor"] >= MAX_FLOOR)
+            acts = act_stats(game_results, args.final_act)
+            reached_last = acts[-1][0]
+            for act, (reached, beat) in enumerate(acts, start=1):
+                writer.add_scalar(f"act{act}/reached_boss_rate", reached / n, epoch)
+                writer.add_scalar(f"act{act}/cleared_rate", beat / n, epoch)
+                if reached:
+                    writer.add_scalar(f"act{act}/boss_win_rate", beat / reached, epoch)
             losses_d = [r["fight_progress"] for r in game_results if not r["victory"]]
             if losses_d:
                 writer.add_scalar("selfplay/death_fight_progress", sum(losses_d) / len(losses_d), epoch)
             boss_d = [r["fight_progress"] for r in game_results
-                      if not r["victory"] and r["floor"] >= MAX_FLOOR]
+                      if not r["victory"] and r["floor"] >= sts.BOSS_FLOORS[args.final_act - 1]]
             if boss_d:
                 writer.add_scalar("selfplay/boss_death_fight_progress", sum(boss_d) / len(boss_d), epoch)
 
             writer.add_scalar("selfplay/win_rate", wins / n, epoch)
-            writer.add_scalar("selfplay/reached_boss_rate", reached_boss / n, epoch)
-            writer.add_scalar("selfplay/boss_win_rate", wins / reached_boss if reached_boss else 0.0, epoch)
+            writer.add_scalar("selfplay/reached_boss_rate", reached_last / n, epoch)
+            writer.add_scalar("selfplay/boss_win_rate", wins / reached_last if reached_last else 0.0, epoch)
             writer.add_scalar("selfplay/avg_floor", avg_floor, epoch)
             writer.add_scalar("selfplay/max_floor", max_floor, epoch)
             writer.add_scalar("selfplay/avg_hp_at_end", avg_hp, epoch)
@@ -687,24 +744,25 @@ def main():
             writer.add_scalar("selfplay/timed_out", timed_out, epoch)
             writer.add_histogram("selfplay/floor_distribution", torch.tensor(floors, dtype=torch.float32), epoch)
 
-            min_curriculum_games = max(1, (games_per_epoch + 1) // 2) if refill else 1
-            advanced, wins_at_scale, n_at_scale = curriculum.update_from_results(
-                game_results, min_games=min_curriculum_games)
-            mean_finished_scale = sum(r.get("boss_hp_scale", boss_hp_scale) for r in game_results) / n
-
-            writer.add_scalar("curriculum/boss_hp_scale", boss_hp_scale, epoch)
-            writer.add_scalar("curriculum/mean_finished_boss_hp_scale", mean_finished_scale, epoch)
-            writer.add_scalar("curriculum/games_at_scale", n_at_scale, epoch)
-            if n_at_scale > 0:
-                writer.add_scalar("curriculum/win_rate_at_scale", wins_at_scale / n_at_scale, epoch)
-            if advanced:
-                print(f"  curriculum: boss HP scale {boss_hp_scale} -> {curriculum.scale} "
-                      f"(at scale {boss_hp_scale}: {wins_at_scale}/{n_at_scale})")
-                if refill:
-                    worker.set_boss_hp_scale(curriculum.scale)
-
-            print(format_epoch_game_stats(
-                n, wins, boss_hp_scale, wins_at_scale, n_at_scale, timed_out, avg_floor, floors))
+            print(format_epoch_game_stats(game_results, scales))
+            for c, scale in zip(curricula, scales):
+                if c.act == 1:
+                    min_games = max(1, (games_per_epoch + 1) // 2) if refill else 1
+                else:
+                    min_games = args.curriculum_boss_fights
+                mean_scale = sum(r["boss_hp_scales"][c.act - 1] for r in game_results) / n
+                at_scale, n_at_scale = stats_at_scale(game_results, scale, c.act)
+                writer.add_scalar(f"act{c.act}/boss_hp_scale", scale, epoch)
+                writer.add_scalar(f"act{c.act}/mean_finished_boss_hp_scale", mean_scale, epoch)
+                writer.add_scalar(f"act{c.act}/games_at_scale", n_at_scale, epoch)
+                if n_at_scale:
+                    writer.add_scalar(f"act{c.act}/win_rate_at_scale", at_scale / n_at_scale, epoch)
+                advanced, beaten, counted = c.update_from_results(game_results, min_games)
+                if advanced:
+                    print(f"  curriculum: act {c.act} boss HP scale {scale} -> {c.scale} "
+                          f"(beaten {beaten}/{counted})")
+            if refill:
+                worker.set_boss_hp_scale([c.scale for c in curricula])
 
         selfplay_time = time.time() - t0
 

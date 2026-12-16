@@ -2,7 +2,7 @@
 
 import torch
 
-from .model import HP_CLASSES, MAX_FLOOR, StateEncoder
+from .model import HP_CLASSES, StateEncoder, loss_utility, max_floor
 
 # Max states per forward pass when evaluating post-combat states.
 _BATCH = 1024
@@ -20,8 +20,7 @@ class LeafEvaluator:
     0..max_hp. The post-combat state is the current state with the fight
     removed and HP set to h; rewards are ignored, since they don't depend on
     how the fight is played. A death is terminal, so U_death is the loss
-    utility on this floor, progress_weight * (floor + d) / (MAX_FLOOR + 1),
-    with d from the run readout's per-floor d head.
+    utility on this floor (model.loss_utility), with d from the run readout's per-floor d head.
 
     V_run for a fight's post-combat states only depends on fields that rarely
     change mid-fight (deck, relics, potions, gold, max HP, floor), so it is
@@ -114,7 +113,7 @@ def combined_values(
     num_hp_classes = out.combat_hp_logits.shape[1]
     # One host-to-device copy for the per-row indices: (row, max_hp, floor).
     meta = torch.tensor(
-        [(i, min(states[i].max_hp, num_hp_classes - 1), min(states[i].floor, MAX_FLOOR)) for i in rows],
+        [(i, min(states[i].max_hp, num_hp_classes - 1), min(states[i].progress_floor, max_floor(out.final_act))) for i in rows],
         dtype=torch.long,
     ).to(values.device)
     idx, max_hp, floor = meta.unbind(1)
@@ -123,7 +122,7 @@ def combined_values(
     beyond = torch.arange(num_hp_classes, device=logits.device) > max_hp.unsqueeze(1)
     p = logits.masked_fill(beyond, float("-inf")).softmax(dim=1)
     d = out.fight_progress_logits[idx, floor].sigmoid()
-    death = progress_weight * (floor + d) / (MAX_FLOOR + 1)
+    death = loss_utility(floor, d, progress_weight, out.final_act)
     survive = torch.stack([post_values[i] for i in rows])[:, :num_hp_classes - 1].to(p.dtype)
     fight = p[:, 0] * death + (p[:, 1:] * survive).sum(dim=1)
     return values.index_put((idx,), fight.to(values.dtype))

@@ -57,7 +57,7 @@ fn start_encounter(
         }
     });
     let mut state = GameState::from_json(&json.to_string()).unwrap();
-    state.boss_hp_scale = boss_hp_scale;
+    state.boss_hp_scales = [boss_hp_scale; 4];
     state.move_order_decks.determinize(seed);
     let enc = encounter_db::lookup(encounter_id).expect("known encounter");
     let scale = state.hp_scale_for(encounter_id);

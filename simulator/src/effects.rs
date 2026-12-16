@@ -688,9 +688,9 @@ pub enum Effect {
     /// and refresh its displayed intent (`BGCenturion.furyBuff` -> `DieMoveAction`).
     SetMonsterPattern(crate::monster_db::MovePattern),
     /// Heal an alive monster by up to `amount`, capped at `max_hp`. In a boss fight the amount
-    /// is scaled by `boss_hp_scale`, like the monsters' HP.
+    /// is scaled by `boss_hp_scales`, like the monsters' HP.
     MonsterHeal(u16),
-    /// Heal an alive monster to full `max_hp` (respects `boss_hp_scale`;
+    /// Heal an alive monster to full `max_hp` (respects `boss_hp_scales`;
     /// `BGChamp.die` -> `HealAction(this, this, this.maxHealth)`).
     MonsterHealFull,
     /// Heal every alive monster by up to `amount`, capped at each monster's `max_hp`

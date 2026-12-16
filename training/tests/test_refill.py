@@ -228,8 +228,8 @@ def test_set_boss_hp_scale_applies_to_newly_started_games():
     )
     worker.set_boss_hp_scale(0.8)
     worker.start_games(2)
-    scales = [json.loads(s["state"].to_json())["boss_hp_scale"] for s in worker.root_stats()]
-    assert scales == pytest.approx([0.3, 0.3, 0.8, 0.8])
+    scales = [json.loads(s["state"].to_json())["boss_hp_scales"] for s in worker.root_stats()]
+    assert [x for scale in scales for x in scale] == pytest.approx([0.3] * 8 + [0.8] * 8)
 
     for bad in [0.0, -0.5, float("nan"), float("inf")]:
         with pytest.raises(ValueError, match="boss_hp_scale"):
@@ -354,46 +354,48 @@ def test_finished_results_record_each_games_boss_hp_scale():
                 worker.backprop(values.cpu().tolist())
         worker.step_games()
     _, _, results, _, _ = worker.take_finished_games()
-    assert [r["boss_hp_scale"] for r in results] == pytest.approx([0.3, 0.3, 0.8, 0.8])
+    assert [r["boss_hp_scales"][0] for r in results] == pytest.approx([0.3, 0.3, 0.8, 0.8])
 
 
 def test_curriculum_ignores_older_scale_games_and_respects_min_games():
     cur = BossCurriculum(start=0.3, step=0.1, win_rate_threshold=0.3)
     # Represent f32 rounding of 0.3 as returned from Rust.
     scale_03_f32 = float(torch.tensor(0.3, dtype=torch.float32).item())
-    old_wins = [{"victory": True, "boss_hp_scale": 0.2}] * 100
+    old_wins = [{"victory": True, "floor": 13, "boss_hp_scales": [0.2]}] * 100
 
     # Zero games at current scale: old wins cannot advance curriculum.
     assert cur.update_from_results(old_wins, min_games=10) == (False, 0, 0)
     assert cur.scale == 0.3
 
     # Too few games at current scale (even at 100% win rate): wait for min_games.
-    few_new_wins = old_wins + [{"victory": True, "boss_hp_scale": scale_03_f32}] * 5
+    few_new_wins = old_wins + [{"victory": True, "floor": 13, "boss_hp_scales": [scale_03_f32]}] * 5
     assert cur.update_from_results(few_new_wins, min_games=10) == (False, 5, 5)
     assert cur.scale == 0.3
 
     # Enough games at current scale, but losing at current scale despite old wins: don't advance.
-    new_losses = old_wins + [{"victory": False, "boss_hp_scale": scale_03_f32}] * 10
+    new_losses = old_wins + [{"victory": False, "floor": 13, "boss_hp_scales": [scale_03_f32]}] * 10
     assert cur.update_from_results(new_losses, min_games=10) == (False, 0, 10)
     assert cur.scale == 0.3
 
     # Enough games at current scale reaching threshold: advance once.
     mixed = (
         old_wins
-        + [{"victory": True, "boss_hp_scale": scale_03_f32}] * 3
-        + [{"victory": False, "boss_hp_scale": scale_03_f32}] * 7
+        + [{"victory": True, "floor": 13, "boss_hp_scales": [scale_03_f32]}] * 3
+        + [{"victory": False, "floor": 13, "boss_hp_scales": [scale_03_f32]}] * 7
     )
     assert stats_at_scale(mixed, 0.3) == (3, 10)
     assert cur.update_from_results(mixed, min_games=10) == (True, 3, 10)
     assert cur.scale == 0.4
 
 
-def test_format_epoch_game_stats_shows_scale_note_only_when_mixed():
-    pure = format_epoch_game_stats(10, 4, 0.3, 4, 10, 1, 5.5, [5, 6])
-    assert pure == "  games=10, wins=4/10, boss_hp_scale=0.3, timed_out=1, avg_floor=5.5, floors=[5, 6]"
-
-    mixed = format_epoch_game_stats(10, 4, 0.3, 1, 3, 1, 5.5, [5, 6])
-    assert mixed == (
-        "  games=10, wins=4/10 (at scale 0.3: 1/3), boss_hp_scale=0.3, "
-        "timed_out=1, avg_floor=5.5, floors=[5, 6]"
+def test_format_epoch_game_stats_shows_each_acts_boss():
+    results = [
+        {"victory": True, "floor": 24, "timed_out": False, "boss_hp_scales": [0.5, 0.2]},
+        {"victory": False, "floor": 24, "timed_out": True, "boss_hp_scales": [0.4, 0.2]},
+        {"victory": False, "floor": 9, "timed_out": False, "boss_hp_scales": [0.5, 0.2]},
+    ]
+    assert format_epoch_game_stats(results, [0.5, 0.2]) == (
+        "  games=3, wins=1/3, timed_out=1, avg_floor=19.0, floors=[24, 24, 9]\n"
+        "  act 1 boss: beaten 2/2 reached, boss_hp_scale=0.5 (at this scale: 1/2)\n"
+        "  act 2 boss: beaten 1/2 reached, boss_hp_scale=0.2 (at this scale: 1/2)"
     )

@@ -42,6 +42,8 @@ class StateEncoderConfig(msgspec.Struct):
     value_head: str = "gaussian"
     # Policy head over legal actions (prior for the search).
     policy_head: bool = False
+    # Last act of the runs the model plays; sets its outcome classes.
+    final_act: int = 1
 
 
 VALUE_HEADS = ("gaussian", "outcome")
@@ -65,14 +67,22 @@ def _padding_mask(lengths, max_len: int, device: torch.device) -> torch.Tensor:
     return torch.arange(max_len, device=device).unsqueeze(0) >= lengths.unsqueeze(1)
 
 
-# boss_hp_scale is the curriculum's boss-HP multiplier: the same state is worth
-# more against a weaker boss, so the network has to see it.
-PLAYER_FIELDS = ["hp", "max_hp", "gold", "floor", "boss_hp_scale"]
+# The boss_hp_scales are the curriculum's boss-HP multipliers, one per act: the same
+# state is worth more with a weaker boss ahead, so the network has to see them.
+PLAYER_FIELDS = ["hp", "max_hp", "gold", "floor",
+                 "boss_hp_scale_act1", "boss_hp_scale_act2", "boss_hp_scale_act3", "boss_hp_scale_act4"]
 
-# Outcome classes: index f (0..=MAX_FLOOR) = lost on floor f, last index = win.
-MAX_FLOOR = sts.MAX_FLOOR
-WIN_CLASS = MAX_FLOOR + 1
-NUM_OUTCOMES = MAX_FLOOR + 2
+
+def max_floor(final_act: int) -> int:
+    """Floor of the last act's boss. Losses on later floors are clamped to it."""
+    return sts.BOSS_FLOORS[final_act - 1]
+
+
+def win_class(final_act: int) -> int:
+    """Outcome class of a won run. Classes 0..=max_floor are "lost on floor f", so
+    this is also their number."""
+    return max_floor(final_act) + 1
+
 
 # Auxiliary HP head: classification over HP at the end of the current floor.
 HP_CLASSES = 32
@@ -82,44 +92,55 @@ RUN_READOUT, COMBAT_READOUT = 0, 1
 NUM_READOUTS = 2
 
 
-def outcome_class(victory: bool, floor: int) -> int:
+def outcome_class(victory: bool, floor: int, final_act: int = 1) -> int:
     """Map a game result to its outcome class. Timeouts count as losses."""
     if victory:
-        return WIN_CLASS
-    return min(max(floor, 0), MAX_FLOOR)
+        return win_class(final_act)
+    return min(max(floor, 0), max_floor(final_act))
+
+
+def loss_utility(
+    floor: torch.Tensor, d: torch.Tensor, progress_weight: float, final_act: int = 1,
+) -> torch.Tensor:
+    """Utility of losing on `floor` with fraction `d` of that fight's enemy HP removed:
+    progress (f + d) / (max_floor + 1), and the share of the run's acts cleared."""
+    progress = (floor + d) / (max_floor(final_act) + 1)
+    acts_cleared = sum((floor > boss).to(progress.dtype) for boss in sts.BOSS_FLOORS[:final_act])
+    return progress_weight * progress + (1.0 - progress_weight) * acts_cleared / final_act
 
 
 def utility(
     outcome_logits: torch.Tensor,
     fight_progress_logits: torch.Tensor,
     progress_weight: float,
+    final_act: int = 1,
 ) -> torch.Tensor:
     """Expected utility in [0, 1].
 
-    outcome_logits: (batch, NUM_OUTCOMES), over "lost on floor f" and win.
-    fight_progress_logits: (batch, WIN_CLASS); sigmoid of entry f is
+    outcome_logits: (batch, win_class + 1), over "lost on floor f" and win.
+    fight_progress_logits: (batch, win_class); sigmoid of entry f is
         E[d | lost on floor f], where d is the fraction of enemy HP removed in
         the fight the run died in.
 
-    U = progress_weight * E[progress] + (1 - progress_weight) * P(win), where a
-    loss on floor f has progress (f + d) / (MAX_FLOOR + 1) and a win has
-    progress 1. Progress is linear in d, so the conditional means are enough:
-    E[progress] = sum_f p_f (f + E[d | f]) / (MAX_FLOOR + 1) + P(win).
+    U = progress_weight * E[progress] + (1 - progress_weight) * E[acts cleared] / final_act,
+    where a loss on floor f has progress (f + d) / (max_floor + 1) and a win has
+    progress 1 and every act cleared. In a one-act run the second term is P(win);
+    in a longer one, each boss beaten earns an equal part of it, so there is
+    something to learn from long before the first win. U is linear in d, so the
+    conditional means are enough: U = sum_f p_f loss_utility(f, E[d | f]) + P(win).
     Must match `outcome_utility` in simulator/src/mcts_adapter.rs.
     """
     probs = outcome_logits.softmax(dim=-1)
-    loss_probs = probs[:, :WIN_CLASS]
-    p_win = probs[:, WIN_CLASS]
-    floors = torch.arange(WIN_CLASS, device=probs.device, dtype=probs.dtype)
-    loss_progress = (floors + fight_progress_logits.sigmoid()) / (MAX_FLOOR + 1)
-    expected_progress = (loss_probs * loss_progress).sum(dim=-1) + p_win
-    return progress_weight * expected_progress + (1.0 - progress_weight) * p_win
+    wins = win_class(final_act)
+    floors = torch.arange(wins, device=probs.device, dtype=probs.dtype)
+    losses = loss_utility(floors, fight_progress_logits.sigmoid(), progress_weight, final_act)
+    return (probs[:, :wins] * losses).sum(dim=-1) + probs[:, wins]
 
 
 class ModelOutput(NamedTuple):
     # Set when value_head == "outcome".
-    outcome_logits: torch.Tensor | None = None  # (batch, NUM_OUTCOMES)
-    fight_progress_logits: torch.Tensor | None = None  # (batch, WIN_CLASS); see utility()
+    outcome_logits: torch.Tensor | None = None  # (batch, win_class + 1)
+    fight_progress_logits: torch.Tensor | None = None  # (batch, win_class); see utility()
     hp_logits: torch.Tensor | None = None  # (batch, HP_CLASSES)
     combat_win_logits: torch.Tensor | None = None  # (batch,); meaningful only in combat
     combat_hp_logits: torch.Tensor | None = None  # (batch, HP_CLASSES); HP when the fight ends
@@ -129,17 +150,18 @@ class ModelOutput(NamedTuple):
     # Set when policy_head: one logit per legal action, in available_actions()
     # order, -inf at padding. (batch, max_actions)
     policy_logits: torch.Tensor | None = None
+    final_act: int = 1  # the model's StateEncoderConfig.final_act
 
     def value(self, progress_weight: float) -> torch.Tensor:
         """Scalar value used by the search, on the same scale as the Rust terminal values."""
         if self.outcome_logits is not None:
-            return utility(self.outcome_logits, self.fight_progress_logits, progress_weight)
+            return utility(self.outcome_logits, self.fight_progress_logits, progress_weight, self.final_act)
         return self.mean
 
     def p_win(self) -> torch.Tensor | None:
         if self.outcome_logits is None:
             return None
-        return self.outcome_logits.softmax(dim=-1)[:, WIN_CLASS]
+        return self.outcome_logits.softmax(dim=-1)[:, win_class(self.final_act)]
 
 
 class StateEncoder(nn.Module):
@@ -157,6 +179,7 @@ class StateEncoder(nn.Module):
         if config.value_head not in VALUE_HEADS:
             raise ValueError(f"Unknown value_head {config.value_head!r}; expected one of {VALUE_HEADS}")
         self.value_head_type = config.value_head
+        self.final_act = config.final_act
 
         def mlp_head(out_dim: int) -> nn.Sequential:
             return nn.Sequential(
@@ -168,9 +191,9 @@ class StateEncoder(nn.Module):
         if config.value_head == "gaussian":
             self.value_head = mlp_head(2)  # [mean, log_variance]
         else:
-            self.outcome_head = mlp_head(NUM_OUTCOMES)
+            self.outcome_head = mlp_head(win_class(config.final_act) + 1)
             # E[d | lost on floor f] per loss class, as logits. Used by search via utility().
-            self.fight_progress_head = mlp_head(WIN_CLASS)
+            self.fight_progress_head = mlp_head(win_class(config.final_act))
             # Auxiliary head: trained for representation learning, not used by search.
             self.hp_head = mlp_head(HP_CLASSES)
             # Combat readout heads (trained, not yet used by search): whether the
@@ -530,7 +553,8 @@ class StateEncoder(nn.Module):
 
         if self.value_head_type == "gaussian":
             out = self.value_head(run)  # (batch, 2)
-            return ModelOutput(mean=out[:, 0], log_var=out[:, 1], policy_logits=policy_logits)
+            return ModelOutput(mean=out[:, 0], log_var=out[:, 1], policy_logits=policy_logits,
+                               final_act=self.final_act)
         return ModelOutput(
             outcome_logits=self.outcome_head(run),
             fight_progress_logits=self.fight_progress_head(run),
@@ -538,4 +562,5 @@ class StateEncoder(nn.Module):
             combat_win_logits=self.combat_win_head(combat).squeeze(-1),
             combat_hp_logits=self.combat_hp_head(combat),
             policy_logits=policy_logits,
+            final_act=self.final_act,
         )
