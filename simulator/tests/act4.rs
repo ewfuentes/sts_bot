@@ -506,7 +506,7 @@ fn heart(seed: u64, boss_hp_scale: f32) -> GameState {
     let mut state = run_through(4, seed, &[(MapNodeKind::Boss, Some(HEART))]);
     state.keys = ALL_KEYS;
     state.act = 4;
-    state.boss_hp_scale = boss_hp_scale;
+    state.boss_hp_scales = [boss_hp_scale; 4];
     travel(&mut state);
     state
 }

@@ -6,10 +6,11 @@ import sts_simulator as sts
 import torch
 from sts_simulator import MctsWorker
 
-from training.model import MAX_FLOOR, StateEncoder, StateEncoderConfig
+from training.model import StateEncoder, StateEncoderConfig, max_floor
 from training.search_value import LeafEvaluator
 
 PW = 0.5
+MAX_FLOOR = max_floor(1)
 
 
 def _model() -> StateEncoder:

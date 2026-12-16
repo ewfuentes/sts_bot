@@ -90,11 +90,12 @@ pub struct GameState {
     /// outside combat or hasn't ended.
     #[serde(default)]
     pub death_fight_progress: f32,
-    /// Multiplier on the HP of boss-fight monsters, including ones summoned
+    /// Per act, multiplier on the HP of boss-fight monsters, including ones summoned
     /// mid-fight (Slime Boss's split). 1.0 is the real game; lower values make
-    /// the boss easier for curriculum training.
-    #[serde(default = "default_boss_hp_scale")]
-    pub boss_hp_scale: f32,
+    /// the boss easier for curriculum training. A boss met in an event counts as one of
+    /// the act it is fought in.
+    #[serde(default = "default_boss_hp_scales")]
+    pub boss_hp_scales: [f32; 4],
     /// Out-of-combat RNG (used for `UpgradeRandomCards` / `BGNeowReward.upgradeTwoCards`).
     #[serde(skip)]
     pub misc_rng: crate::rng::Rng,
@@ -115,8 +116,8 @@ pub struct GameState {
     pub move_order_decks: monster_db::MoveOrderDecks,
 }
 
-fn default_boss_hp_scale() -> f32 {
-    1.0
+fn default_boss_hp_scales() -> [f32; 4] {
+    [1.0; 4]
 }
 
 fn default_final_act() -> u8 {
@@ -477,7 +478,7 @@ impl GameState {
             effect_queue: std::collections::VecDeque::new(),
             waiting_effects: Vec::new(),
             death_fight_progress: 0.0,
-            boss_hp_scale: 1.0,
+            boss_hp_scales: [1.0; 4],
             misc_rng: crate::rng::Rng::from_seed(seed.wrapping_add(0x5EED_CAFE)),
             final_act,
             keys: Keys::default(),
@@ -588,6 +589,21 @@ impl GameState {
             _ => None,
         })?;
         self.map.as_ref()?.nodes.get(node)
+    }
+
+    /// How many rows of the act's map the player has entered a room on (0 before the first
+    /// move). None without a map screen.
+    pub(crate) fn rows_entered(&self) -> Option<u8> {
+        let nodes = &self.map.as_ref()?.nodes;
+        self.screen.iter().rev().find_map(|s| match s {
+            Screen::Map { current_node, available_nodes } => {
+                // No room leads back to row 0, so it is only on offer before the first move.
+                let not_started = available_nodes.iter()
+                    .any(|n| nodes.get(n.node_index).is_some_and(|n| n.y == 0));
+                Some(if not_started { 0 } else { nodes.get(*current_node).map_or(0, |n| n.y + 1) })
+            }
+            _ => None,
+        })
     }
 
     /// Whether `key` can still be gained (`Settings.isFinalActAvailable && !Settings.has*Key`).
@@ -976,10 +992,15 @@ impl GameState {
         1.0 - remaining as f32 / total as f32
     }
 
-    /// HP multiplier for monsters in the given encounter: `boss_hp_scale` in a
-    /// boss fight, 1 elsewhere.
+    /// HP multiplier for monsters in the given encounter: this act's `boss_hp_scales`
+    /// in a boss fight, 1 elsewhere.
     pub fn hp_scale_for(&self, encounter: &str) -> f32 {
-        if encounter_db::is_boss(encounter) { self.boss_hp_scale } else { 1.0 }
+        if encounter_db::is_boss(encounter) { self.act_boss_hp_scale() } else { 1.0 }
+    }
+
+    /// The current act's entry of `boss_hp_scales`.
+    fn act_boss_hp_scale(&self) -> f32 {
+        self.boss_hp_scales[self.act.clamp(1, 4) as usize - 1]
     }
 
     /// The fight in progress, if any: the topmost Combat screen, including when
@@ -1068,7 +1089,9 @@ impl GameState {
             self.keys,
             self.ascension,
             self.map.is_some(),
-            self.boss_hp_scale.to_bits(),
+            // The same floor can be a hallway fight, or the boss after `BGSecretPortal`.
+            self.rows_entered(),
+            self.boss_hp_scales.map(f32::to_bits),
         )
             .hash(&mut h);
         (&self.deck, &self.relics, &self.potions).hash(&mut h);
@@ -5787,7 +5810,7 @@ impl GameState {
             Effect::MonsterHeal(amount) => {
                 if let ResolvedTarget::Monster(idx) = target {
                     let idx = idx as usize;
-                    let boss_hp_scale = self.boss_hp_scale;
+                    let boss_hp_scale = self.act_boss_hp_scale();
                     if let Some(Screen::Combat { monsters, encounter, .. }) = find_combat_in(&mut self.screen) {
                         let scale = if encounter_db::is_boss(encounter) { boss_hp_scale } else { 1.0 };
                         let amount = scale_hp(*amount, scale);

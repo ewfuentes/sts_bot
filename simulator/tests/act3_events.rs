@@ -346,7 +346,7 @@ fn mind_bloom_rewards_with_relics() {
 /// The curriculum's `boss_hp_scale` applies to this boss as to any other.
 #[test]
 fn mind_bloom_boss_is_scaled() {
-    for (id, fight) in wars(|s| s.boss_hp_scale = 0.5) {
+    for (id, fight) in wars(|s| s.boss_hp_scales = [0.5; 4]) {
         let hp = encounter_db::lookup(&id).unwrap().monsters[0].hp;
         let Some(Screen::Combat { monsters, .. }) = fight.active_combat() else { panic!() };
         assert_eq!((monsters[0].hp, monsters[0].max_hp), (hp / 2, hp / 2), "{id}");

@@ -129,11 +129,22 @@ pub fn progress_value(state: &StsGameState) -> f64 {
     state.floor as f64 + hp_fraction
 }
 
-/// Floor of the Act 1 boss. Losses on later floors are clamped to this.
-pub const MAX_FLOOR: u8 = 13;
+/// Floor of each act's boss. A run's floor scale ends at its last act's: losses on later
+/// floors are clamped to it.
+pub const BOSS_FLOORS: [u8; 4] = [13, 24, 34, 39];
 
 /// Weight on floor progress vs. winning used when no weight is configured.
 pub const DEFAULT_PROGRESS_WEIGHT: f64 = 0.5;
+
+/// The floor a run is scored on: the one its room has on the way up the map. Only differs from
+/// `floor` once the relic from `BGSecretPortal` has skipped rows, where `floor` falls behind, so
+/// that losing to a boss counts the same however the player got there.
+pub fn progress_floor(state: &StsGameState) -> u8 {
+    match (&state.map, state.rows_entered(), BOSS_FLOORS.get(state.act as usize - 1)) {
+        (Some(map), Some(rows), Some(&boss)) => (boss + rows).saturating_sub(map.rows() as u8),
+        _ => state.floor,
+    }
+}
 
 /// Whether the state is a won game.
 pub fn is_victory(state: &StsGameState) -> bool {
@@ -152,18 +163,22 @@ pub fn loss_fight_progress(state: &StsGameState) -> f64 {
 }
 
 /// Utility of an outcome, in [0, 1]:
-///   progress_weight * progress + (1 - progress_weight) * win
+///   progress_weight * progress + (1 - progress_weight) * acts cleared / final_act
 /// where a loss on floor f with fraction d of that fight's enemy HP removed has
-/// progress (f + d) / (MAX_FLOOR + 1), and a win has progress 1. Any non-won
-/// state (including timeouts and unfinished rollouts) is treated as a loss on
-/// its current floor. Must match `utility()` in training/training/model.py.
+/// progress (f + d) / (last boss's floor + 1), and a win has progress 1 and every
+/// act cleared. Any non-won state (including timeouts and unfinished rollouts) is
+/// treated as a loss on its current floor. Must match `utility()` in
+/// training/training/model.py.
 pub fn outcome_utility(state: &StsGameState, progress_weight: f64) -> f64 {
     if is_victory(state) {
         return 1.0;
     }
-    let floor = state.floor.min(MAX_FLOOR) as f64;
-    let progress = (floor + loss_fight_progress(state)) / (MAX_FLOOR as f64 + 1.0);
-    progress_weight * progress
+    let boss_floors = &BOSS_FLOORS[..state.final_act.clamp(1, 4) as usize];
+    let last_floor = boss_floors[boss_floors.len() - 1];
+    let floor = progress_floor(state).min(last_floor);
+    let progress = (floor as f64 + loss_fight_progress(state)) / (last_floor as f64 + 1.0);
+    let acts_cleared = boss_floors.iter().filter(|&&boss| floor > boss).count() as f64;
+    progress_weight * progress + (1.0 - progress_weight) * acts_cleared / boss_floors.len() as f64
 }
 
 /// Random rollout evaluator for StS combat.

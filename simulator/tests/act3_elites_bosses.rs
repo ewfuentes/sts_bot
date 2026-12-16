@@ -43,7 +43,7 @@ fn potion(id: &str) -> Potion {
 /// the die until it is locked.
 fn enter(encounter_id: &str, seed: u64, boss_hp_scale: f32) -> GameState {
     let mut state = GameState::new_ironclad_game(seed);
-    state.boss_hp_scale = boss_hp_scale;
+    state.boss_hp_scales = [boss_hp_scale; 4];
     state.waiting_effects.clear();
     state.hp = HP;
     state.max_hp = HP;

@@ -15,12 +15,11 @@ import time
 import torch
 import tqdm
 
-from sts_simulator import MctsWorker
+from sts_simulator import BOSS_FLOORS, MctsWorker
 
 from .model import StateEncoder
 from .search_value import LeafEvaluator
-
-MAX_FLOOR = 13
+from .train import act_stats
 
 
 def play(worker: MctsWorker, evaluator: LeafEvaluator, iterations: int, num_games: int) -> list[dict]:
@@ -48,10 +47,11 @@ def play(worker: MctsWorker, evaluator: LeafEvaluator, iterations: int, num_game
     return results
 
 
-def summarize(iterations: int, results: list[dict], seconds: float) -> dict:
+def summarize(iterations: int, results: list[dict], seconds: float, final_act: int = 1) -> dict:
     n = len(results)
     wins = sum(r["victory"] for r in results)
-    reached = sum(r["floor"] >= MAX_FLOOR for r in results)
+    acts = act_stats(results, final_act)
+    reached = acts[-1][0]
     p = wins / n
     return {
         "iterations": iterations,
@@ -59,6 +59,7 @@ def summarize(iterations: int, results: list[dict], seconds: float) -> dict:
         "wins": wins,
         "win_rate": p,
         "win_rate_se": math.sqrt(p * (1 - p) / n),
+        "acts": acts,  # (reached the boss, beat it) per act
         "reached_boss": reached,
         "boss_win_rate": wins / reached if reached else 0.0,
         "avg_floor": sum(r["floor"] for r in results) / n,
@@ -87,6 +88,8 @@ def main():
     parser.add_argument("--fpu-reduction", type=float, default=0.1)
     parser.add_argument("--dirichlet-epsilon", type=float, default=0.0,
                         help="Root prior noise weight (self-play uses 0.25)")
+    parser.add_argument("--max-steps", type=int, default=500)
+    parser.add_argument("--max-steps-per-floor", type=int, default=None)
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -114,10 +117,13 @@ def main():
             use_priors=use_priors,
             fpu_reduction=args.fpu_reduction,
             dirichlet_epsilon=args.dirichlet_epsilon,
+            max_steps=args.max_steps,
+            final_act=config.final_act,
         )
+        worker.set_max_steps_per_floor(args.max_steps_per_floor)
         t0 = time.time()
         results = play(worker, evaluator, iterations, args.num_games)
-        s = summarize(iterations, results, time.time() - t0)
+        s = summarize(iterations, results, time.time() - t0, config.final_act)
         summaries.append(s)
         print(f"iterations={iterations:5d}  wins={s['wins']}/{s['games']} "
               f"({s['win_rate']:.1%} ± {s['win_rate_se']:.1%})  "

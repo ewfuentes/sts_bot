@@ -42,7 +42,7 @@ impl App {
         search_config: model_eval::SearchConfig,
     ) -> Self {
         let mut state = make_initial_state(seed, final_act);
-        state.boss_hp_scale = boss_hp_scale;
+        state.boss_hp_scales = [boss_hp_scale; 4];
         let actions = state.available_actions();
         let view_screen = state.screen.len().saturating_sub(1);
 

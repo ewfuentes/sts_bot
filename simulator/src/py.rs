@@ -4,7 +4,7 @@ use pyo3::types::PyDict;
 
 use crate::action::Action;
 use crate::mcts_adapter::{
-    StsState, TerminalValue, make_combat_state, is_victory, loss_fight_progress, MAX_FLOOR,
+    StsState, TerminalValue, make_combat_state, is_victory, loss_fight_progress, progress_floor, BOSS_FLOORS,
     DEFAULT_PROGRESS_WEIGHT,
 };
 use crate::screen::Screen;
@@ -68,6 +68,12 @@ impl PyGameState {
     #[getter]
     fn floor(&self) -> u8 {
         self.inner.floor
+    }
+
+    /// The floor this state is scored on if the run is lost here (see mcts_adapter::progress_floor).
+    #[getter]
+    fn progress_floor(&self) -> u8 {
+        progress_floor(&self.inner)
     }
 
     #[getter]
@@ -152,12 +158,13 @@ struct TerminalResult {
     victory: bool,
     hp: u16,
     max_hp: u16,
+    /// See `progress_floor`.
     floor: u8,
     /// Fraction of enemy HP removed in the fight the game ended in (0 on a win).
     fight_progress: f64,
     timed_out: bool,
-    /// Boss HP multiplier the game ran with (curriculum).
-    boss_hp_scale: f32,
+    /// Boss HP multiplier of each act the game ran with (curriculum).
+    boss_hp_scales: [f32; 4],
 }
 
 /// One recorded decision. The terminal state has every field but `state` None.
@@ -198,6 +205,8 @@ struct GameSession {
     trajectory: Vec<TrajectoryStep>,
     seed: u64,
     turn: u64,
+    /// Turn on which the game reached its current floor.
+    floor_start_turn: u64,
     /// None = in progress, Some = terminal.
     result: Option<TerminalResult>,
     search: SearchOptions,
@@ -214,6 +223,43 @@ struct SearchOptions {
     /// Root priors are mixed with Dirichlet(alpha) noise: (1 - epsilon) P + epsilon noise.
     dirichlet_alpha: f64,
     dirichlet_epsilon: f64,
+}
+
+/// Boss HP multiplier passed from Python: a number, or a list for Acts 1 up to 4 (acts left
+/// out get 1).
+#[derive(FromPyObject)]
+enum BossHpScale {
+    EveryAct(f32),
+    PerAct(Vec<f32>),
+}
+
+impl BossHpScale {
+    fn per_act(self) -> PyResult<[f32; 4]> {
+        let scales = match self {
+            BossHpScale::EveryAct(scale) => [scale; 4],
+            BossHpScale::PerAct(list) if (1..=4).contains(&list.len()) => {
+                std::array::from_fn(|i| list.get(i).copied().unwrap_or(1.0))
+            }
+            BossHpScale::PerAct(list) => {
+                return Err(PyValueError::new_err(format!(
+                    "boss_hp_scale needs 1 to 4 acts, got {}", list.len())));
+            }
+        };
+        if let Some(bad) = scales.iter().find(|s| !(**s > 0.0 && s.is_finite())) {
+            return Err(PyValueError::new_err(format!(
+                "boss_hp_scale must be positive and finite, got {bad}")));
+        }
+        Ok(scales)
+    }
+}
+
+/// When a game is cut off and counted as lost on its current floor.
+#[derive(Clone, Copy)]
+struct StepLimits {
+    /// Moves in the whole game.
+    per_game: u64,
+    /// Moves on one floor: catches a stalled fight early in a long run.
+    per_floor: Option<u64>,
 }
 
 /// Tracks a pending leaf awaiting a neural network value.
@@ -282,7 +328,7 @@ fn sample_gamma(shape: f64, rng: &mut impl rand::Rng) -> f64 {
 /// Advance one game by a move: aggregate root visits, apply the most-visited
 /// action, record it, then either finish the game or rebuild its trees.
 /// Returns (action, visits, finished), or None if the game had already finished.
-fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> Option<(Action, u32, bool)> {
+fn step_session(session: &mut GameSession, num_roots: usize, limits: StepLimits) -> Option<(Action, u32, bool)> {
     if session.result.is_some() {
         return None;
     }
@@ -350,7 +396,11 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
     }
 
     // Apply action to base state
+    let floor = session.base_state.inner.floor;
     session.base_state.inner.apply(&best_action);
+    if session.base_state.inner.floor != floor {
+        session.floor_start_turn = session.turn;
+    }
 
     // Check terminal or step limit
     let finished = if session.base_state.is_terminal() {
@@ -359,14 +409,16 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
             victory,
             hp: session.base_state.inner.hp,
             max_hp: session.base_state.inner.max_hp,
-            floor: session.base_state.inner.floor,
+            floor: progress_floor(&session.base_state.inner),
             fight_progress: if victory { 0.0 } else { loss_fight_progress(&session.base_state.inner) },
             timed_out: false,
-            boss_hp_scale: session.base_state.inner.boss_hp_scale,
+            boss_hp_scales: session.base_state.inner.boss_hp_scales,
         });
         session.trajectory.push(TrajectoryStep::new(session.base_state.inner.clone()));
         true
-    } else if session.turn >= max_steps {
+    } else if session.turn >= limits.per_game
+        || limits.per_floor.is_some_and(|n| session.turn - session.floor_start_turn >= n)
+    {
         eprintln!(
             "TIMEOUT: seed={}, steps={}, floor={}, hp={}/{}",
             session.seed, session.turn, session.base_state.inner.floor,
@@ -376,10 +428,10 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
             victory: false,
             hp: session.base_state.inner.hp,
             max_hp: session.base_state.inner.max_hp,
-            floor: session.base_state.inner.floor,
+            floor: progress_floor(&session.base_state.inner),
             fight_progress: loss_fight_progress(&session.base_state.inner),
             timed_out: true,
-            boss_hp_scale: session.base_state.inner.boss_hp_scale,
+            boss_hp_scales: session.base_state.inner.boss_hp_scales,
         });
         session.trajectory.push(TrajectoryStep::new(session.base_state.inner.clone()));
         true
@@ -409,7 +461,7 @@ fn step_session(session: &mut GameSession, num_roots: usize, max_steps: u64) -> 
 struct GameSource {
     combat_only: bool,
     encounter: Option<String>,
-    boss_hp_scale: f32,
+    boss_hp_scales: [f32; 4],
     final_act: u8,
 }
 
@@ -429,7 +481,7 @@ impl GameSource {
             GameState::new_ironclad_game_with_final_act(seed_i, self.final_act)
                 .expect("validated final_act")
         };
-        inner.boss_hp_scale = self.boss_hp_scale;
+        inner.boss_hp_scales = self.boss_hp_scales;
         let base_state = StsState::new(inner.clone());
         let roots = GameSession::build_trees(&base_state, num_roots, seed_i, 0, search);
         GameSession {
@@ -439,6 +491,7 @@ impl GameSource {
             trajectory: vec![TrajectoryStep::new(inner)],
             seed: seed_i,
             turn: 0,
+            floor_start_turn: 0,
             result: None,
             search,
         }
@@ -455,7 +508,7 @@ struct MctsWorker {
     pending_leaves: Vec<PendingLeaf>,
     num_roots: usize,
     exploration_constant: f64,
-    max_steps: u64,
+    limits: StepLimits,
     /// How terminal states are scored; matches the model's value head.
     terminal: TerminalValue,
     search: SearchOptions,
@@ -512,6 +565,7 @@ impl MctsWorker {
                     trajectory: vec![TrajectoryStep::new(inner)], // initial state, no action yet
                     seed: seed_i,
                     turn: 0,
+                    floor_start_turn: 0,
                     result: None,
                     search,
                 }
@@ -523,7 +577,7 @@ impl MctsWorker {
             pending_leaves: Vec::new(),
             num_roots,
             exploration_constant,
-            max_steps,
+            limits: StepLimits { per_game: max_steps, per_floor: None },
             terminal,
             search,
             base_seed: seed,
@@ -544,7 +598,7 @@ impl MctsWorker {
         result_dict.set_item("floor", result.floor)?;
         result_dict.set_item("fight_progress", result.fight_progress)?;
         result_dict.set_item("timed_out", result.timed_out)?;
-        result_dict.set_item("boss_hp_scale", result.boss_hp_scale)?;
+        result_dict.set_item("boss_hp_scales", result.boss_hp_scales.to_vec())?;
         result_dict.set_item("num_steps", num_steps)?;
         Ok(result_dict)
     }
@@ -585,9 +639,10 @@ impl MctsWorker {
     /// action of each leaf), with an unvisited action valued at its parent's Q minus
     /// `fpu_reduction`; root priors get Dirichlet(`dirichlet_alpha`) noise with weight
     /// `dirichlet_epsilon` (0 for none, e.g. in evaluation).
-    /// `boss_hp_scale` multiplies boss-fight monster HP (curriculum).
+    /// `boss_hp_scale` multiplies boss-fight monster HP (curriculum): one number for every
+    /// act, or a list with one per act (see `BossHpScale`).
     #[new]
-    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, boss_hp_scale=1.0, use_priors=false, fpu_reduction=0.1, dirichlet_alpha=0.3, dirichlet_epsilon=0.0, final_act=1))]
+    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, boss_hp_scale=BossHpScale::EveryAct(1.0), use_priors=false, fpu_reduction=0.1, dirichlet_alpha=0.3, dirichlet_epsilon=0.0, final_act=1))]
     fn new(
         py: Python<'_>,
         num_games: usize,
@@ -600,7 +655,7 @@ impl MctsWorker {
         value_head: &str,
         progress_weight: f64,
         normalize_q: bool,
-        boss_hp_scale: f32,
+        boss_hp_scale: BossHpScale,
         use_priors: bool,
         fpu_reduction: f64,
         dirichlet_alpha: f64,
@@ -609,10 +664,7 @@ impl MctsWorker {
     ) -> PyResult<Self> {
         use rayon::prelude::*;
 
-        if !(boss_hp_scale > 0.0 && boss_hp_scale.is_finite()) {
-            return Err(PyValueError::new_err(format!(
-                "boss_hp_scale must be positive and finite, got {boss_hp_scale}")));
-        }
+        let boss_hp_scales = boss_hp_scale.per_act()?;
         if !(1..=4).contains(&final_act) {
             return Err(PyValueError::new_err(format!(
                 "final_act must be in 1..=4, got {final_act}")));
@@ -621,7 +673,7 @@ impl MctsWorker {
             normalize_q, use_priors, fpu_reduction, dirichlet_alpha, dirichlet_epsilon,
         };
         let terminal = Self::validate_options(value_head, progress_weight, search)?;
-        let source = GameSource { combat_only, encounter, boss_hp_scale, final_act };
+        let source = GameSource { combat_only, encounter, boss_hp_scales, final_act };
         let sessions: Vec<GameSession> = py.allow_threads(|| {
             (0..num_games)
                 .into_par_iter()
@@ -634,7 +686,7 @@ impl MctsWorker {
             pending_leaves: Vec::new(),
             num_roots,
             exploration_constant,
-            max_steps,
+            limits: StepLimits { per_game: max_steps, per_floor: None },
             terminal,
             search,
             base_seed: seed,
@@ -708,18 +760,21 @@ impl MctsWorker {
         Ok(())
     }
 
-    /// Set the boss HP multiplier for games started from now on (curriculum).
+    /// Also cut a game off, as a loss, after this many moves on one floor (None: no limit).
+    /// `max_steps` still limits the whole game.
+    fn set_max_steps_per_floor(&mut self, max_steps: Option<u64>) {
+        self.limits.per_floor = max_steps;
+    }
+
+    /// Set the boss HP multiplier, as in the constructor, for games started from now on (curriculum).
     /// Games already in progress keep the scale they were started with.
-    fn set_boss_hp_scale(&mut self, boss_hp_scale: f32) -> PyResult<()> {
-        if !(boss_hp_scale > 0.0 && boss_hp_scale.is_finite()) {
-            return Err(PyValueError::new_err(format!(
-                "boss_hp_scale must be positive and finite, got {boss_hp_scale}")));
-        }
+    fn set_boss_hp_scale(&mut self, boss_hp_scale: BossHpScale) -> PyResult<()> {
+        let boss_hp_scales = boss_hp_scale.per_act()?;
         let Some(source) = &mut self.game_source else {
             return Err(PyValueError::new_err(
                 "set_boss_hp_scale isn't supported on a worker created with from_states"));
         };
-        source.boss_hp_scale = boss_hp_scale;
+        source.boss_hp_scales = boss_hp_scales;
         Ok(())
     }
 
@@ -936,12 +991,12 @@ impl MctsWorker {
         }
 
         let num_roots = self.num_roots;
-        let max_steps = self.max_steps;
+        let limits = self.limits;
         let sessions = &mut self.sessions;
         let stepped: Vec<Result<(String, u32, bool), serde_json::Error>> = py.allow_threads(|| {
             sessions
                 .par_iter_mut()
-                .filter_map(|session| step_session(session, num_roots, max_steps))
+                .filter_map(|session| step_session(session, num_roots, limits))
                 .map(|(best_action, best_visits, finished)| {
                     serde_json::to_string(&best_action).map(|json| (json, best_visits, finished))
                 })
@@ -1152,7 +1207,7 @@ impl MctsWorker {
 #[pyclass]
 #[derive(Clone)]
 struct TokenData {
-    /// Player scalars: (batch, 5) — [hp, max_hp, gold, floor, boss_hp_scale]
+    /// Player scalars: (batch, 8) — [hp, max_hp, gold, floor, then each act's boss_hp_scale]
     #[pyo3(get)]
     player_scalars: Vec<Vec<f32>>,
     /// Whether each state is in combat: (batch,)
@@ -1470,9 +1525,9 @@ fn extract_token_data(
         });
 
         // Player scalars
-        player_scalars.push(vec![
-            s.hp as f32, s.max_hp as f32, s.gold as f32, s.floor as f32, s.boss_hp_scale,
-        ]);
+        let mut scalars = vec![s.hp as f32, s.max_hp as f32, s.gold as f32, s.floor as f32];
+        scalars.extend(s.boss_hp_scales);
+        player_scalars.push(scalars);
 
         // Deck
         let mut d = Vec::with_capacity(s.deck.len());
@@ -1736,7 +1791,7 @@ pub fn sts_simulator(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(all_relic_ids, m)?)?;
     m.add_function(wrap_pyfunction!(extract_token_data, m)?)?;
     m.add_function(wrap_pyfunction!(action_vocab_sizes, m)?)?;
-    m.add("MAX_FLOOR", MAX_FLOOR)?;
+    m.add("BOSS_FLOORS", BOSS_FLOORS.map(u32::from).to_vec())?;
     m.add("MAX_MONSTERS", crate::MAX_ENCODED_MONSTERS)?;
     m.add("DEFAULT_PROGRESS_WEIGHT", DEFAULT_PROGRESS_WEIGHT)?;
     Ok(())

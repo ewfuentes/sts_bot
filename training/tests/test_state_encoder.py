@@ -6,9 +6,13 @@ import sts_simulator as sts
 import torch
 from sts_simulator import GameState
 from training.model import (
-    HP_CLASSES, MAX_FLOOR, NUM_OUTCOMES, WIN_CLASS,
+    HP_CLASSES,
     StateEncoder, StateEncoderConfig, outcome_class, utility,
+    loss_utility, max_floor, win_class,
 )
+
+MAX_FLOOR, WIN_CLASS = max_floor(1), win_class(1)
+NUM_OUTCOMES = WIN_CLASS + 1
 from training.replay_buffer import COMBAT_UNLABELED
 from training.train import compute_targets
 
@@ -139,6 +143,25 @@ def test_utility_matches_rust_formula():
     assert utility(_one_hot_logits(MAX_FLOOR), _d_logits(0.99), pw).item() < 1.0
     # Pure win-probability utility ignores progress.
     assert utility(_one_hot_logits(MAX_FLOOR), d, 0.0).item() == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("final_act", [1, 2, 3])
+def test_utility_matches_the_searchs_terminal_values(final_act):
+    # One-hot predictions of a loss must be worth what Rust scores that loss.
+    wins = win_class(final_act)
+    per_act = 0.5 / final_act
+    bosses = sts.BOSS_FLOORS[:final_act]
+    for floor in range(wins):
+        logits = torch.full((1, wins + 1), -1e9)
+        logits[0, floor] = 0.0
+        d = torch.zeros(1, wins)  # E[d] = 0.5
+        expected = 0.5 * (floor + 0.5) / wins + per_act * sum(floor > b for b in bosses)
+        assert utility(logits, d, 0.5, final_act).item() == pytest.approx(expected)
+        assert loss_utility(torch.tensor(float(floor)), torch.tensor(0.5), 0.5, final_act).item() \
+            == pytest.approx(expected)
+    logits = torch.full((1, wins + 1), -1e9)
+    logits[0, wins] = 0.0
+    assert utility(logits, torch.zeros(1, wins), 0.5, final_act).item() == pytest.approx(1.0)
 
 
 def test_utility_uses_per_floor_d():
@@ -335,7 +358,7 @@ def test_boss_hp_scale_is_a_network_input():
         model_dim=32, num_heads=2, num_layers=1, value_head="outcome"))
     model.eval()
     with torch.no_grad():
-        out = model([make_combat_state(), make_combat_state(boss_hp_scale=0.2)])
+        out = model([make_combat_state(), make_combat_state(boss_hp_scales=[1.0, 1.0, 0.2, 1.0])])
     assert not torch.allclose(out.outcome_logits[0], out.outcome_logits[1])
 
 

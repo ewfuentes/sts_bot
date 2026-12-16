@@ -5025,7 +5025,7 @@ fn regal_pillow_adds_heal_at_rest() {
 
 #[test]
 fn fight_progress_recorded_at_death() {
-    use sts_simulator::mcts_adapter::{loss_fight_progress, outcome_utility, MAX_FLOOR};
+    use sts_simulator::mcts_adapter::{loss_fight_progress, outcome_utility, BOSS_FLOORS};
     let monsters = vec![
         make_monster("BGJawWorm", "Jaw Worm", 4, 0, vec![]),
         make_monster("BGJawWorm", "Jaw Worm", 4, 0, vec![]),
@@ -5049,7 +5049,7 @@ fn fight_progress_recorded_at_death() {
     let pw = 0.5;
     let floor = state.floor as f64;
     let u = outcome_utility(&state, pw);
-    assert!((u - pw * (floor + expected as f64) / (MAX_FLOOR as f64 + 1.0)).abs() < 1e-6);
+    assert!((u - pw * (floor + expected as f64) / (BOSS_FLOORS[0] as f64 + 1.0)).abs() < 1e-6);
 }
 
 #[test]
@@ -5109,7 +5109,7 @@ fn set_encounter(state: &mut GameState, id: &str) {
 #[test]
 fn boss_hp_scale_applies_only_to_boss_encounters() {
     let mut state = combat_state_with_monsters(vec![], vec![], 3, 0, vec![]);
-    state.boss_hp_scale = 0.5;
+    state.boss_hp_scales = [0.5; 4];
     assert_eq!(state.hp_scale_for("BoardGame:SlimeBoss"), 0.5);
     assert_eq!(state.hp_scale_for("BoardGame:Hexaghost"), 0.5);
     assert_eq!(state.hp_scale_for("BoardGame:Jaw Worm (Easy)"), 1.0);
@@ -5126,7 +5126,7 @@ fn boss_hp_scale_shrinks_split_summons() {
     let hand = vec![HandCard { card: make_card("BGStrike_R", 1, "ATTACK"), cost_override: None }];
     let mut state = combat_state_with_monsters(hand, monsters, 3, 0, vec![]);
     set_encounter(&mut state, "BoardGame:SlimeBoss");
-    state.boss_hp_scale = 0.5;
+    state.boss_hp_scales = [0.5; 4];
     state.apply(&play_action("BGStrike_R", 1, "ATTACK", 0, Some(0)));
     let expected = 1.0 / 13.0;
     assert!((state.fight_progress() - expected).abs() < 1e-6, "pending split: {}", state.fight_progress());
