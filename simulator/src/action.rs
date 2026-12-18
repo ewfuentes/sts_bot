@@ -19,6 +19,12 @@ pub enum Action {
         #[serde(default)]
         drawback: Option<String>,
     },
+    /// A button on the quick start screen (`Screen::QuickStart`); `choice_index` is its
+    /// position among the screen's buttons.
+    PickQuickStartOption {
+        label: String,
+        choice_index: u8,
+    },
     PickEventOption {
         label: String,
         choice_index: u8,
@@ -155,6 +161,7 @@ impl Action {
         match self {
             Action::TravelTo { choice_index, .. } => format!("choose {}", choice_index),
             Action::PickNeowBlessing { choice_index, .. } => format!("choose {}", choice_index),
+            Action::PickQuickStartOption { choice_index, .. } => format!("choose {}", choice_index),
             Action::PickEventOption { choice_index, .. } => format!("choose {}", choice_index),
             Action::TakeCard { choice_index, .. } => format!("choose {}", choice_index),
             Action::SkipCardReward => "skip".to_string(),

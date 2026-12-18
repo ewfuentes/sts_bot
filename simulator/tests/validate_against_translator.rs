@@ -37,6 +37,7 @@ fn action_type(action: &Action) -> &str {
     match action {
         Action::TravelTo { .. } => "travel_to",
         Action::PickNeowBlessing { .. } => "pick_neow_blessing",
+        Action::PickQuickStartOption { .. } => "pick_quick_start_option",
         Action::PickEventOption { .. } => "pick_event_option",
         Action::TakeCard { .. } => "take_card",
         Action::SkipCardReward => "skip_card_reward",

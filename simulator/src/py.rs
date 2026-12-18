@@ -1325,7 +1325,9 @@ const NUM_ACTION_KINDS: u32 = 34;
 fn action_kind_index(action: &Action) -> u32 {
     match action {
         Action::TravelTo { .. } => 0,
-        Action::PickNeowBlessing { .. } => 1,
+        // The quick start is part of Neow's event: its buttons share the kind, so checkpoints
+        // from before it still fit, and the labels tell them apart.
+        Action::PickNeowBlessing { .. } | Action::PickQuickStartOption { .. } => 1,
         Action::PickEventOption { .. } => 2,
         Action::TakeCard { .. } => 3,
         Action::SkipCardReward => 4,
@@ -1419,6 +1421,7 @@ fn extract_action_features(
         match a {
             Action::TravelTo { kind, .. } => obj = (ActionObject::Map, map_kind_index(*kind)),
             Action::PickNeowBlessing { label: l, .. }
+            | Action::PickQuickStartOption { label: l, .. }
             | Action::PickEventOption { label: l, .. }
             | Action::PickChoice { label: l, .. }
             | Action::PickCustomScreenOption { label: l, .. } => obj = label(l),

@@ -278,6 +278,15 @@ pub enum Effect {
     GainRandomRareCard,
     /// Open CombatRewards with 3 random potions (BGNeowReward THREE_POTIONS; also advances card_deck by 3).
     OpenThreePotionsReward,
+    /// Quick start potion: like `OpenThreePotionsReward` with `count` potions (the reward
+    /// screen draws and drops a card pack in the Neow room too).
+    OpenNeowPotionRewards { count: u8 },
+    /// `BGNeowEvent` screen 99: offer to start the game or skip ahead (`Screen::QuickStart`).
+    OfferQuickStart,
+    /// `BGNeowQuickStart.openBossRelicScreen`: pick one of 3 boss relics, or none.
+    OpenQuickStartBossRelics,
+    /// Leaving the quick start's merchant: the run goes on in this act.
+    EnterQuickStartAct(u8),
     /// Open CombatRewards with `count` random potions and no cards (`BGWomanInBlue`,
     /// `event.noCardsInRewards = true`).
     OpenPotionRewards { count: u8 },

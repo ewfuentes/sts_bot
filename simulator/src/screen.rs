@@ -133,6 +133,18 @@ pub enum Screen {
     Neow {
         options: Vec<EventOption>,
     },
+    /// `BGNeowQuickStart`, after the Neow blessing. With `act` 0 it offers to start the game or
+    /// skip ahead to Act 2, 3 or 4 (`BGNeowEvent` screen 99). With `act` set, it is the fixed
+    /// run of rewards for that act (screen 100): `step` is `BGNeowQuickStart.rewardIndex`,
+    /// `counter` its `rewardCounter` and `die` its `rollTheDieReward` (None for -1).
+    QuickStart {
+        act: u8,
+        step: u8,
+        #[serde(default)]
+        counter: u8,
+        #[serde(default)]
+        die: Option<u8>,
+    },
     Event {
         event_id: String,
         event_name: String,
