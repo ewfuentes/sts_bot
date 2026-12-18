@@ -4,7 +4,7 @@ use pyo3::types::PyDict;
 
 use crate::action::Action;
 use crate::mcts_adapter::{
-    StsState, TerminalValue, make_combat_state, is_victory, loss_fight_progress, progress_floor, BOSS_FLOORS,
+    StsState, TerminalValue, make_combat_state, is_victory, loss_fight_progress, progress_floor, min_outcome_floor, BOSS_FLOORS,
     DEFAULT_PROGRESS_WEIGHT,
 };
 use crate::screen::Screen;
@@ -74,6 +74,12 @@ impl PyGameState {
     #[getter]
     fn progress_floor(&self) -> u8 {
         progress_floor(&self.inner)
+    }
+
+    /// The lowest floor the run can still be lost on (see mcts_adapter::min_outcome_floor).
+    #[getter]
+    fn min_outcome_floor(&self) -> u8 {
+        min_outcome_floor(&self.inner)
     }
 
     #[getter]

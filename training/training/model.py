@@ -151,17 +151,37 @@ class ModelOutput(NamedTuple):
     # order, -inf at padding. (batch, max_actions)
     policy_logits: torch.Tensor | None = None
     final_act: int = 1  # the model's StateEncoderConfig.final_act
+    # Set when value_head == "outcome": each state's GameState.min_outcome_floor, the lowest
+    # floor its run can still be lost on. (batch,) long
+    min_outcome_floor: torch.Tensor | None = None
+
+    def reachable_outcome_logits(self, allow: torch.Tensor | None = None) -> torch.Tensor:
+        """outcome_logits with "lost on floor f" set to -inf below each state's
+        min_outcome_floor: a run can't end on a floor it has already left, nor on the
+        floor of a fight it has won. `allow` (batch,) classes are never masked (loss
+        targets, in case the rule is ever wrong)."""
+        logits = self.outcome_logits
+        if self.min_outcome_floor is None:
+            return logits
+        lowest = self.min_outcome_floor.to(logits.device)
+        if allow is not None:
+            lowest = torch.minimum(lowest, allow)
+        classes = torch.arange(logits.shape[1], device=logits.device)
+        # The win class is always reachable.
+        unreachable = (classes.unsqueeze(0) < lowest.unsqueeze(1)) & (classes < win_class(self.final_act))
+        return logits.masked_fill(unreachable, float("-inf"))
 
     def value(self, progress_weight: float) -> torch.Tensor:
         """Scalar value used by the search, on the same scale as the Rust terminal values."""
         if self.outcome_logits is not None:
-            return utility(self.outcome_logits, self.fight_progress_logits, progress_weight, self.final_act)
+            return utility(self.reachable_outcome_logits(), self.fight_progress_logits,
+                           progress_weight, self.final_act)
         return self.mean
 
     def p_win(self) -> torch.Tensor | None:
         if self.outcome_logits is None:
             return None
-        return self.outcome_logits.softmax(dim=-1)[:, win_class(self.final_act)]
+        return self.reachable_outcome_logits().softmax(dim=-1)[:, win_class(self.final_act)]
 
 
 class StateEncoder(nn.Module):
@@ -563,4 +583,7 @@ class StateEncoder(nn.Module):
             combat_hp_logits=self.combat_hp_head(combat),
             policy_logits=policy_logits,
             final_act=self.final_act,
+            min_outcome_floor=torch.tensor(
+                [min(s.min_outcome_floor, win_class(self.final_act)) for s in states],
+                dtype=torch.long, device=run.device),
         )
