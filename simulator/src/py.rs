@@ -76,6 +76,12 @@ impl PyGameState {
         progress_floor(&self.inner)
     }
 
+    /// The act the run plays from: 1, or the act a quick start skipped to.
+    #[getter]
+    fn start_act(&self) -> u8 {
+        self.inner.start_act
+    }
+
     /// The lowest floor the run can still be lost on (see mcts_adapter::min_outcome_floor).
     #[getter]
     fn min_outcome_floor(&self) -> u8 {
@@ -171,6 +177,8 @@ struct TerminalResult {
     timed_out: bool,
     /// Boss HP multiplier of each act the game ran with (curriculum).
     boss_hp_scales: [f32; 4],
+    /// The act the game started in (`GameState::start_act`).
+    start_act: u8,
 }
 
 /// One recorded decision. The terminal state has every field but `state` None.
@@ -419,6 +427,7 @@ fn step_session(session: &mut GameSession, num_roots: usize, limits: StepLimits)
             fight_progress: if victory { 0.0 } else { loss_fight_progress(&session.base_state.inner) },
             timed_out: false,
             boss_hp_scales: session.base_state.inner.boss_hp_scales,
+            start_act: session.base_state.inner.start_act,
         });
         session.trajectory.push(TrajectoryStep::new(session.base_state.inner.clone()));
         true
@@ -438,6 +447,7 @@ fn step_session(session: &mut GameSession, num_roots: usize, limits: StepLimits)
             fight_progress: loss_fight_progress(&session.base_state.inner),
             timed_out: true,
             boss_hp_scales: session.base_state.inner.boss_hp_scales,
+            start_act: session.base_state.inner.start_act,
         });
         session.trajectory.push(TrajectoryStep::new(session.base_state.inner.clone()));
         true
@@ -469,9 +479,41 @@ struct GameSource {
     encounter: Option<String>,
     boss_hp_scales: [f32; 4],
     final_act: u8,
+    /// Relative weight of starting a game in each act (index 0 is Act 1); the others are
+    /// reached by the mod's Quick Start.
+    start_act_weights: Vec<f64>,
+}
+
+/// Salt for the RNG that picks a game's start act from its seed.
+const START_ACT_SALT: u64 = 0x5354_4152_5441_4354;
+
+/// Validated start-act weights for a run ending after `final_act`: None means Act 1 only.
+fn start_act_weights(weights: Option<Vec<f64>>, final_act: u8) -> PyResult<Vec<f64>> {
+    let weights = weights.unwrap_or_else(|| vec![1.0]);
+    if weights.is_empty() || weights.len() > final_act as usize
+        || weights.iter().any(|w| !(w.is_finite() && *w >= 0.0)) || weights.iter().sum::<f64>() <= 0.0
+    {
+        return Err(PyValueError::new_err(format!(
+            "start_act_weights needs 1 to {final_act} non-negative weights with a positive sum, got {weights:?}")));
+    }
+    Ok(weights)
 }
 
 impl GameSource {
+    /// The act a game with this seed starts in, drawn by `start_act_weights`.
+    fn pick_start_act(&self, seed: u64) -> u8 {
+        let mut rng = crate::rng::Rng::from_seed(seed.wrapping_add(START_ACT_SALT));
+        let total: f64 = self.start_act_weights.iter().sum();
+        let mut u = (rng.next_u64() as f64) / ((u64::MAX as f64) + 1.0) * total;
+        for (i, w) in self.start_act_weights.iter().enumerate() {
+            if u < *w {
+                return i as u8 + 1;
+            }
+            u -= w;
+        }
+        self.start_act_weights.iter().rposition(|w| *w > 0.0).map_or(1, |i| i as u8 + 1)
+    }
+
     fn build_session(
         &self,
         game_id: u64,
@@ -484,8 +526,14 @@ impl GameSource {
             let enc = self.encounter.as_deref().unwrap_or("BoardGame:Jaw Worm (Easy)");
             make_combat_state(seed_i, enc)
         } else {
-            GameState::new_ironclad_game_with_final_act(seed_i, self.final_act)
-                .expect("validated final_act")
+            let mut state = GameState::new_ironclad_game_with_final_act(seed_i, self.final_act)
+                .expect("validated final_act");
+            // The quick start offer is never the search's choice: it would skip acts for the
+            // credit of having cleared them.
+            if self.final_act >= 2 {
+                state.forced_start_act = Some(self.pick_start_act(seed_i));
+            }
+            state
         };
         inner.boss_hp_scales = self.boss_hp_scales;
         let base_state = StsState::new(inner.clone());
@@ -605,6 +653,7 @@ impl MctsWorker {
         result_dict.set_item("fight_progress", result.fight_progress)?;
         result_dict.set_item("timed_out", result.timed_out)?;
         result_dict.set_item("boss_hp_scales", result.boss_hp_scales.to_vec())?;
+        result_dict.set_item("start_act", result.start_act)?;
         result_dict.set_item("num_steps", num_steps)?;
         Ok(result_dict)
     }
@@ -648,7 +697,7 @@ impl MctsWorker {
     /// `boss_hp_scale` multiplies boss-fight monster HP (curriculum): one number for every
     /// act, or a list with one per act (see `BossHpScale`).
     #[new]
-    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, boss_hp_scale=BossHpScale::EveryAct(1.0), use_priors=false, fpu_reduction=0.1, dirichlet_alpha=0.3, dirichlet_epsilon=0.0, final_act=1))]
+    #[pyo3(signature = (num_games, num_roots, exploration_constant, seed, combat_only=true, encounter=None, max_steps=500, value_head="gaussian", progress_weight=DEFAULT_PROGRESS_WEIGHT, normalize_q=true, boss_hp_scale=BossHpScale::EveryAct(1.0), use_priors=false, fpu_reduction=0.1, dirichlet_alpha=0.3, dirichlet_epsilon=0.0, final_act=1, start_act_weights=None))]
     fn new(
         py: Python<'_>,
         num_games: usize,
@@ -667,6 +716,7 @@ impl MctsWorker {
         dirichlet_alpha: f64,
         dirichlet_epsilon: f64,
         final_act: u8,
+        start_act_weights: Option<Vec<f64>>,
     ) -> PyResult<Self> {
         use rayon::prelude::*;
 
@@ -675,11 +725,12 @@ impl MctsWorker {
             return Err(PyValueError::new_err(format!(
                 "final_act must be in 1..=4, got {final_act}")));
         }
+        let start_act_weights = self::start_act_weights(start_act_weights, final_act)?;
         let search = SearchOptions {
             normalize_q, use_priors, fpu_reduction, dirichlet_alpha, dirichlet_epsilon,
         };
         let terminal = Self::validate_options(value_head, progress_weight, search)?;
-        let source = GameSource { combat_only, encounter, boss_hp_scales, final_act };
+        let source = GameSource { combat_only, encounter, boss_hp_scales, final_act, start_act_weights };
         let sessions: Vec<GameSession> = py.allow_threads(|| {
             (0..num_games)
                 .into_par_iter()
