@@ -667,6 +667,8 @@ fn fifty_seeds_complete_all_three_acts_to_victory() {
     // map reachability for every generated act, and Victory after Act 3's boss.
     for seed in 0..50u64 {
         let mut s = GameState::new_ironclad_game_with_final_act(seed, 3).unwrap();
+        // Every act from the start: no quick start.
+        s.forced_start_act = Some(1);
         s.max_hp = 5000;
         s.hp = 5000;
         // Add heavy attacks so random play kills bosses cleanly instead of stalling

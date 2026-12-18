@@ -12,11 +12,20 @@ fn random_action(state: &GameState, rng: &mut rand::rngs::SmallRng) -> Action {
     actions[rng.random_range(0..actions.len())].clone()
 }
 
-/// Random runs that can't die early; `visit` sees every state before its action.
-fn play_runs(final_act: u8, seeds: std::ops::Range<u64>, mut visit: impl FnMut(u64, &GameState)) {
+/// Random runs from Act 1 that can't die early; `visit` sees every state before its action.
+fn play_runs(final_act: u8, seeds: std::ops::Range<u64>, visit: impl FnMut(u64, &GameState)) {
+    play_runs_from(final_act, seeds, |_| 1, visit);
+}
+
+/// `play_runs`, starting each seed's run in `start_act(seed)` (a quick start past Act 1).
+fn play_runs_from(
+    final_act: u8, seeds: std::ops::Range<u64>, start_act: impl Fn(u64) -> u8,
+    mut visit: impl FnMut(u64, &GameState),
+) {
     for seed in seeds {
         let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
         let mut state = GameState::new_ironclad_game_with_final_act(seed, final_act).unwrap();
+        state.forced_start_act = Some(start_act(seed));
         (state.hp, state.max_hp) = (900, 900);
         for _ in 0..20_000 {
             if matches!(state.current_screen(), Screen::GameOver { .. }) {
@@ -38,7 +47,7 @@ fn boss_floors_match_the_maps() {
     let mut seen = BTreeSet::new();
     let mut skipped = false;
     let mut had_portal = BTreeSet::new();
-    play_runs(3, 40..60, |seed, state| {
+    play_runs(3, 40..140, |seed, state| {
         // Only the Secret Portal's relic makes the two differ. It is used up by travelling to a
         // later row, after which the floor stays behind.
         if state.has_relic("BGSecretPortalRelic") {
@@ -89,7 +98,7 @@ fn losing_is_worth_more_for_every_boss_beaten() {
 #[test]
 fn a_portal_boss_fight_and_a_hallway_fight_have_their_own_cached_values() {
     let mut on_boss = None;
-    play_runs(3, 40..60, |_, state| {
+    play_runs(3, 40..140, |_, state| {
         if on_boss.is_none() && in_fight(state) && state.floor < progress_floor(state) {
             on_boss = Some(state.clone());
         }
@@ -120,11 +129,12 @@ fn each_acts_boss_has_its_own_hp_multiplier() {
 
 #[test]
 fn once_a_room_cant_kill_the_player_hp_only_drops_on_a_later_floor() {
-    // With HP to spare, random runs reach every act; whenever `min_outcome_floor` rules out
-    // dying on this floor, HP must not drop until the run has moved up a floor.
+    // With HP to spare, random runs reach every act (some by quick start); whenever
+    // `min_outcome_floor` rules out dying on this floor, HP must not drop until the run has
+    // moved up a floor.
     let mut checked = 0;
     let mut last: Option<(u64, u8, u8, u16, u16)> = None;
-    play_runs(3, 40..70, |seed, state| {
+    play_runs_from(3, 40..70, |seed| (seed % 3) as u8 + 1, |seed, state| {
         let floor = progress_floor(state);
         if let Some((prev_seed, prev_floor, prev_min, prev_hp, prev_max_hp)) = last {
             // Boss relics that lower max HP take HP with it, but can't kill.
@@ -144,6 +154,7 @@ fn runs_are_never_lost_below_min_outcome_floor() {
     for seed in 0..300 {
         let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
         let mut state = GameState::new_ironclad_game_with_final_act(seed, 3).unwrap();
+        state.forced_start_act = Some((seed % 3) as u8 + 1);
         // Some runs get far enough to die in later acts.
         if seed % 2 == 0 {
             (state.hp, state.max_hp) = (40, 40);
@@ -165,4 +176,32 @@ fn runs_are_never_lost_below_min_outcome_floor() {
         }
     }
     assert!(deaths > 100, "only {deaths} deaths");
+}
+
+#[test]
+fn a_run_lost_outside_a_fight_is_scored_where_it_died() {
+    // A death outside a fight (an event's HP loss) replaces the Map screen with GameOver; the
+    // floor it is scored on must not fall back to `floor`, which a quick start leaves behind.
+    let mut outside = 0;
+    for seed in 0..3000 {
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
+        let mut state = GameState::new_ironclad_game_with_final_act(seed, 3).unwrap();
+        state.forced_start_act = Some(3);
+        (state.hp, state.max_hp) = (40, 40);
+        for _ in 0..20_000 {
+            if matches!(state.current_screen(), Screen::GameOver { .. }) {
+                break;
+            }
+            let before = progress_floor(&state);
+            let fighting = in_fight(&state);
+            let action = random_action(&state, &mut rng);
+            state.apply(&action);
+            if matches!(state.current_screen(), Screen::GameOver { victory: false }) {
+                assert!(progress_floor(&state) >= before, "seed {seed}: died on {before}, scored {}", progress_floor(&state));
+                assert!(progress_floor(&state) > BOSS_FLOORS[1]);
+                outside += usize::from(!fighting);
+            }
+        }
+    }
+    assert!(outside > 0, "no run died outside a fight");
 }

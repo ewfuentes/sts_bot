@@ -703,6 +703,8 @@ fn find_combat(stack: &[Screen]) -> Option<&Screen> {
 fn format_screen_name(screen: &Screen) -> String {
     match screen {
         Screen::Neow { .. } => "Neow's Blessing".into(),
+        Screen::QuickStart { act: 0, .. } => "Neow: Start or Quick Start".into(),
+        Screen::QuickStart { act, .. } => format!("Quick Start to Act {act}"),
         Screen::Map { .. } => "Map".into(),
         Screen::Combat { encounter, .. } => format!("Combat ({})", encounter),
         Screen::Event { event_name, .. } => format!("Event: {}", event_name),
@@ -790,6 +792,7 @@ fn format_action(action: &Action, state: &GameState) -> String {
     match action {
         Action::TravelTo { kind, label, .. } => format!("Travel to {:?} ({})", kind, label),
         Action::PickNeowBlessing { label, .. } => format!("Neow: {}", label),
+        Action::PickQuickStartOption { label, .. } => format!("Neow: {}", label),
         Action::PickEventOption { label, .. } => format!("Event: {}", label),
         Action::TakeCard { card, .. } => {
             format!(

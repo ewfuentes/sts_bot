@@ -119,14 +119,14 @@ impl TerminalValue {
     }
 }
 
-/// Value heuristic: floor + hp/max_hp.
+/// Value heuristic: floor (`progress_floor`) + hp/max_hp.
 pub fn progress_value(state: &StsGameState) -> f64 {
     let hp_fraction = if state.max_hp > 0 {
         state.hp as f64 / state.max_hp as f64
     } else {
         0.0
     };
-    state.floor as f64 + hp_fraction
+    progress_floor(state) as f64 + hp_fraction
 }
 
 /// Floor of each act's boss. A run's floor scale ends at its last act's: losses on later
@@ -140,6 +140,14 @@ pub const DEFAULT_PROGRESS_WEIGHT: f64 = 0.5;
 /// `floor` once the relic from `BGSecretPortal` has skipped rows, where `floor` falls behind, so
 /// that losing to a boss counts the same however the player got there.
 pub fn progress_floor(state: &StsGameState) -> u8 {
+    // A quick start's rewards and merchant come before its act, which the run then starts
+    // like one that beat the act before: scored on that boss's floor + 1.
+    if in_quick_start(state) {
+        return BOSS_FLOORS[state.start_act as usize - 2] + 1;
+    }
+    if let (Screen::GameOver { victory: false }, Some(floor)) = (state.current_screen(), state.death_progress_floor) {
+        return floor;
+    }
     match (&state.map, state.rows_entered(), BOSS_FLOORS.get(state.act as usize - 1)) {
         (Some(map), Some(rows), Some(&boss)) => (boss + rows).saturating_sub(map.rows() as u8),
         _ => state.floor,
@@ -151,13 +159,27 @@ pub fn progress_floor(state: &StsGameState) -> u8 {
 /// up. The value head only spreads its outcome distribution over floors from here on.
 pub fn min_outcome_floor(state: &StsGameState) -> u8 {
     let floor = progress_floor(state);
-    if room_can_kill(state) { floor } else { floor + 1 }
+    // A quick start's rewards can only hurt by removing a card.
+    let can_kill = if in_quick_start(state) { removal_can_hurt(state) } else { room_can_kill(state) };
+    if can_kill { floor } else { floor + 1 }
+}
+
+/// Whether removing a card from the deck can cost HP (`CardInfo::on_remove_from_deck`, e.g.
+/// Parasite), which a shop, the quick start or many events can do.
+fn removal_can_hurt(state: &StsGameState) -> bool {
+    state.deck.iter().any(|c| crate::card_db::lookup(&c.id).is_some_and(|info| info.on_remove_from_deck.is_some()))
+}
+
+/// Whether a quick start has been chosen and its act hasn't begun yet.
+pub fn in_quick_start(state: &StsGameState) -> bool {
+    state.start_act > state.act
 }
 
 /// Whether the player can still die in the room they're in: always in a fight, and in an
 /// event room until they're back on the map (events show their choices on all sorts of
 /// screens, and some start fights). Not once a fight room's fight is over (its rewards are
-/// left), nor in a shop, rest site or treasure room, nor on the map between rooms.
+/// left), nor in a shop, rest site or treasure room, nor on the map between rooms, unless
+/// removing a card can hurt.
 fn room_can_kill(state: &StsGameState) -> bool {
     use crate::map::MapNodeKind;
     let Some(map_idx) = state.screen.iter().rposition(|s| matches!(s, Screen::Map { .. })) else {
@@ -170,6 +192,7 @@ fn room_can_kill(state: &StsGameState) -> bool {
     // Before the act's first room, the screens above the map are Neow's.
     if state.screen.iter().any(|s| matches!(s, Screen::Combat { .. } | Screen::GameOver { .. }))
         || state.rows_entered() == Some(0)
+        || removal_can_hurt(state)
     {
         return true;
     }

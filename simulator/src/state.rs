@@ -90,6 +90,10 @@ pub struct GameState {
     /// outside combat or hasn't ended.
     #[serde(default)]
     pub death_fight_progress: f32,
+    /// `mcts_adapter::progress_floor` when the run was lost: the GameOver screen can replace
+    /// the Map screen it is read from (a death outside a fight).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub death_progress_floor: Option<u8>,
     /// Per act, multiplier on the HP of boss-fight monsters, including ones summoned
     /// mid-fight (Slime Boss's split). 1.0 is the real game; lower values make
     /// the boss easier for curriculum training. A boss met in an event counts as one of
@@ -106,6 +110,14 @@ pub struct GameState {
     /// The keys gained so far. They can only be gained if the run can go on to Act 4.
     #[serde(default, skip_serializing_if = "Keys::is_empty")]
     pub keys: Keys,
+    /// The act the run plays from: 1, or the act a quick start skipped ahead to (set when it
+    /// is chosen, while its rewards and merchant are still in Act 1's dungeon).
+    #[serde(default = "default_start_act")]
+    pub start_act: u8,
+    /// Training: which quick start button is on offer after the Neow blessing (1 for starting
+    /// the game normally, else the act to skip to). None offers every one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forced_start_act: Option<u8>,
     /// RNG stream used when transitioning to the next act (next map + reward deck shuffle).
     /// Reseeded by `determinize` so search cannot see future acts ahead of time.
     #[serde(skip)]
@@ -121,6 +133,10 @@ fn default_boss_hp_scales() -> [f32; 4] {
 }
 
 fn default_final_act() -> u8 {
+    1
+}
+
+fn default_start_act() -> u8 {
     1
 }
 
@@ -478,10 +494,13 @@ impl GameState {
             effect_queue: std::collections::VecDeque::new(),
             waiting_effects: Vec::new(),
             death_fight_progress: 0.0,
+            death_progress_floor: None,
             boss_hp_scales: [1.0; 4],
             misc_rng: crate::rng::Rng::from_seed(seed.wrapping_add(0x5EED_CAFE)),
             final_act,
             keys: Keys::default(),
+            start_act: 1,
+            forced_start_act: None,
             act_rng: crate::rng::Rng::from_seed(seed.wrapping_add(ACT_RNG_SALT)),
             move_order_decks: monster_db::MoveOrderDecks::new(seed),
         };
@@ -1171,6 +1190,32 @@ impl GameState {
         }
     }
 
+    /// Start `act`'s dungeon (`AbstractDungeon.dungeonTransitionSetup` and the act's
+    /// constructor): its map replaces the Map screen and the player heals.
+    fn enter_act(&mut self, act: u8) {
+        self.act = act;
+
+        // Shuffle the card reward deck (`BGTheCity.java:154`, `BGTheBeyond.java:101`, and the
+        // `BGTheEnding` constructor). Rare, relic, boss relic, potion, curse and colorless decks
+        // carry over as-is.
+        if let Some(pools) = &mut self.reward_pools {
+            let rng = &mut self.act_rng;
+            pools.card_deck.shuffle(&mut |items| rng.shuffle(items));
+        }
+
+        // Generate the act's map from the determinized act RNG and replace Map.
+        let emerald_key = self.key_is_missing(Key::Emerald);
+        let (map, start_node) =
+            crate::dungeon::generate_act_map_with_key(self.act, emerald_key, &mut self.act_rng);
+        self.set_screen(Screen::new_map(&map, start_node));
+        self.map = Some(map);
+
+        // Heal (`patches/Ascension259Patch.java`, `MaxHPPatch`: lines 45-51): to full below A6,
+        // else 4, routed through `Effect::Heal`.
+        let heal_amount = if self.ascension >= 6 { 4 } else { self.max_hp };
+        self.effect_queue.push_front((Effect::Heal(heal_amount), ResolvedTarget::NoTarget));
+    }
+
     /// Close the top screen. The effects that waited for it go to the back of the queue, for
     /// the next `drain_effect_queue`.
     pub fn pop_screen(&mut self) {
@@ -1579,11 +1624,18 @@ impl GameState {
                     effects.push(Effect::GainRandomCurse);
                 }
 
+                // BGNeowEvent screen 3 -> 99: after the blessing, start the game or skip ahead
+                // (`BGNeowQuickStart`). Runs that end after Act 1 have nothing to skip to.
+                if matches!(action, Action::PickNeowBlessing { .. }) && self.final_act >= 2 {
+                    effects.push(Effect::OfferQuickStart);
+                }
+
                 for effect in effects {
                     self.effect_queue.push_back((effect, ResolvedTarget::NoTarget));
                 }
                 self.drain_effect_queue();
             }
+            Action::PickQuickStartOption { choice_index, .. } => self.pick_quick_start_option(*choice_index),
             Action::PickGridCard { card, choice_index } => {
                 if matches!(self.current_screen(), Screen::ScrySelect { .. }) {
                     let target_orig = *choice_index;
@@ -2814,6 +2866,7 @@ impl GameState {
         if self.hp == 0 {
             self.clear_effects();
             self.death_fight_progress = self.fight_progress();
+            self.death_progress_floor = Some(crate::mcts_adapter::progress_floor(self));
             self.set_screen(Screen::GameOver { victory: false });
         }
     }
@@ -4214,12 +4267,17 @@ impl GameState {
                     self.effect_queue.push_front((Effect::AddCardToDeck(card), ResolvedTarget::NoTarget));
                 }
             }
-            Effect::OpenThreePotionsReward => {
+            Effect::OpenThreePotionsReward | Effect::OpenNeowPotionRewards { .. } => {
                 // BGNeowReward THREE_POTIONS: adds 3 potions, calls combatRewardScreen.open()
                 // (which draws and then discards a default 3-card reward pack, advancing card_deck by 3).
+                // The quick start's potions (BGNeowEvent rewardIndex 5, and a die roll of 4) do the same.
+                let count = match effect {
+                    Effect::OpenNeowPotionRewards { count } => *count,
+                    _ => 3,
+                };
                 let rewards: Vec<crate::screen::Reward> = if let Some(pools) = &mut self.reward_pools {
                     let _ = pools.draw_card_reward(3);
-                    (0..3).filter_map(|_| {
+                    (0..count).filter_map(|_| {
                         let id = pools.potion_deck.draw()?;
                         Some(crate::screen::Reward::potion(Potion { id: id.clone(), name: id }))
                     }).collect()
@@ -4232,6 +4290,29 @@ impl GameState {
                         from_elite: false,
                         curse_on_close: false,
                     });
+                    return EffectResult::Paused;
+                }
+            }
+            Effect::OfferQuickStart => {
+                self.push_screen(Screen::QuickStart { act: 0, step: 0, counter: 0, die: None });
+                return EffectResult::Paused;
+            }
+            Effect::OpenQuickStartBossRelics => {
+                // BGNeowQuickStart.openBossRelicScreen: combatRewardScreen.open(label) draws a card
+                // pack for the Neow room (setupItemReward), which `rewards.clear()` drops, then
+                // offers 3 boss relics (`returnRandomRelic(BOSS)`). Taking one clears the rest
+                // (BGNeowBossChest); "Skip Rewards" takes none.
+                let mut relics = Vec::new();
+                if let Some(pools) = &mut self.reward_pools {
+                    let _ = pools.draw_card_reward(3);
+                    for _ in 0..3 {
+                        if let Some(id) = pools.boss_relic_deck.draw() {
+                            relics.push(Relic { id: id.clone(), name: id, counter: -1, clickable: false, pulsing: false });
+                        }
+                    }
+                }
+                if !relics.is_empty() {
+                    self.push_screen(Screen::BossRelic { relics, cards: vec![] });
                     return EffectResult::Paused;
                 }
             }
@@ -5958,32 +6039,21 @@ impl GameState {
                     self.current_screen(),
                     Screen::Map { available_nodes, .. } if available_nodes.is_empty()
                 ) {
-                    // 1. Advance act (and boss chest floor, matching base game ProceedButton ->
-                    //    nextRoomTransition entering TreasureRoomBoss before dungeonTransitionSetup).
-                    //    After Act 3 it is the Victory Room that costs a floor.
-                    self.act += 1;
+                    // The boss chest floor, matching base game ProceedButton -> nextRoomTransition
+                    // entering TreasureRoomBoss before dungeonTransitionSetup. After Act 3 it is
+                    // the Victory Room that costs a floor.
                     self.floor += 1;
-
-                    // 2. Shuffle the card reward deck (`BGTheCity.java:154`, `BGTheBeyond.java:101`,
-                    //    and the `BGTheEnding` constructor).
-                    //    Rare, relic, boss relic, potion, curse and colorless decks carry over as-is.
-                    if let Some(pools) = &mut self.reward_pools {
-                        let rng = &mut self.act_rng;
-                        pools.card_deck.shuffle(&mut |items| rng.shuffle(items));
-                    }
-
-                    // 3. Generate the next act's map from the determinized act RNG and replace Map.
-                    let emerald_key = self.key_is_missing(Key::Emerald);
-                    let (map, start_node) =
-                        crate::dungeon::generate_act_map_with_key(self.act, emerald_key, &mut self.act_rng);
-                    self.set_screen(Screen::new_map(&map, start_node));
-                    self.map = Some(map);
-
-                    // 4. Heal (`patches/Ascension259Patch.java`, `MaxHPPatch`: lines 45-51):
-                    //    to full below A6, else 4, routed through `Effect::Heal`.
-                    let heal_amount = if self.ascension >= 6 { 4 } else { self.max_hp };
-                    self.effect_queue.push_front((Effect::Heal(heal_amount), ResolvedTarget::NoTarget));
+                    self.enter_act(self.act + 1);
                 }
+            }
+            Effect::EnterQuickStartAct(act) => {
+                // BGNeowQuickStart.ProceedButtonUpdatePatch2: leaving the merchant sets
+                // `CardCrawlGame.nextDungeon`, with every key for the Ending, and the dungeon
+                // transition runs as after a boss, without the boss chest's floor.
+                if *act == ENDING_ACT {
+                    self.keys = Keys { ruby: true, emerald: true, sapphire: true };
+                }
+                self.enter_act(*act);
             }
             Effect::WinRun => {
                 if matches!(
@@ -6871,9 +6941,160 @@ impl GameState {
         }
     }
 
+    /// The quick start screen's buttons (`Screen::QuickStart`), and whether each is on offer.
+    fn quick_start_buttons(&self) -> Vec<(String, bool)> {
+        let Screen::QuickStart { act, step, counter, die } = *self.current_screen() else {
+            return vec![];
+        };
+        let on = |label: String| (label, true);
+        if act == 0 {
+            // `forced_start_act` (training) leaves one; acts past the run's last aren't offered.
+            let offered = |start: u8| start <= self.final_act && self.forced_start_act.is_none_or(|f| f == start);
+            return vec![
+                ("Start Game".to_string(), offered(1)),
+                ("Quick Start (skip to the City)".to_string(), offered(2)),
+                ("Quick Start (skip to the Beyond)".to_string(), offered(3)),
+                ("Quick Start (skip to the Ending)".to_string(), offered(4)),
+            ];
+        }
+        let n = quick_start_quantity(step, act);
+        let plural = |n: u8| if n == 1 { "" } else { "s" };
+        let skip = || on("Skip".to_string());
+        match step {
+            1 => vec![on(format!("Obtain {n} Gold"))],
+            2 | 9 => vec![on(format!("Choose {n} Cards to obtain"))],
+            3 => vec![on("Transform a Card".to_string()), skip()],
+            4 => {
+                let Some(roll) = die else {
+                    return vec![on(format!("Roll the Die. (Gain {n} random reward{})", plural(n)))];
+                };
+                let of = if n > 1 { format!(" ({}/{n})", counter + 1) } else { String::new() };
+                match roll {
+                    1 => vec![on(format!("Obtain a random Relic{of}"))],
+                    2 => vec![on(format!("Transform a Card{of}")), skip()],
+                    3 => vec![on(format!("Gain 1 Gold and choose a Card to obtain{of}"))],
+                    4 => vec![on(format!("Gain 2 Gold and obtain a random Potion{of}"))],
+                    5 => vec![on(format!("Upgrade a Card{of}"))],
+                    _ => vec![on(format!("Remove a Card from your deck{of}")), skip()],
+                }
+            }
+            5 => vec![on("Obtain a random Potion".to_string())],
+            6 => vec![on(format!("Obtain {n} random Relics"))],
+            7 => vec![on(format!("Choose {n} rare Card{} to obtain", plural(n)))],
+            8 => vec![on(format!("Choose {n} boss Relic{}", plural(n)))],
+            10 if n == 1 => vec![on("Remove a Card from your deck".to_string()), skip()],
+            10 => vec![
+                on("Remove 2 Cards from your deck".to_string()),
+                on("Remove a Card from your deck".to_string()),
+                skip(),
+            ],
+            11 => vec![on(format!("Upgrade {n} Cards"))],
+            _ => vec![on("Visit the Merchant".to_string())],
+        }
+    }
+
+    fn quick_start_actions(&self) -> Vec<Action> {
+        self.quick_start_buttons()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (_, offered))| *offered)
+            .map(|(i, (label, _))| Action::PickQuickStartOption { label, choice_index: i as u8 })
+            .collect()
+    }
+
+    /// `BGNeowEvent.buttonEffect` screens 99 and 100 (`BGNeowQuickStart`): each button gives
+    /// its rewards, on screens over this one, and moves on to the next rewards.
+    fn pick_quick_start_option(&mut self, button: u8) {
+        let Screen::QuickStart { act, step, counter, die } = *self.current_screen() else { return };
+        let mut effects = Vec::new();
+        let mut next = Screen::QuickStart { act, step: step + 1, counter: 0, die: None };
+        let n = if act == 0 { 0 } else { quick_start_quantity(step, act) };
+        match (act, step) {
+            (0, _) if button == 0 => {
+                self.pop_screen();
+                return;
+            }
+            (0, _) => {
+                self.start_act = button + 1;
+                next = Screen::QuickStart { act: button + 1, step: 1, counter: 0, die: None };
+            }
+            (_, 1) => effects.push(Effect::GainGold(n as u16)),
+            (_, 2 | 9) => effects.extend((0..n).map(|_| Effect::ChooseCardReward)),
+            (_, 3) => {
+                if button == 0 {
+                    effects.push(Effect::TransformFromDeck);
+                }
+            }
+            (_, 4) => {
+                // Roll the Die: the first press rolls; each later one takes that roll's reward
+                // and rolls again until `n` rewards are taken (`monsterRng.random(1, 6)`).
+                let mut taken = 0;
+                if let Some(roll) = die {
+                    taken = counter + 1;
+                    let take = button == 0;
+                    match roll {
+                        1 => effects.push(Effect::GainRandomRelic),
+                        2 if take => effects.push(Effect::TransformFromDeck),
+                        3 => effects.extend([Effect::GainGold(1), Effect::ChooseCardReward]),
+                        4 => effects.extend([Effect::GainGold(2), Effect::OpenNeowPotionRewards { count: 1 }]),
+                        5 => effects.push(Effect::UpgradeFromDeck),
+                        6 if take => effects.push(Effect::PurgeFromDeck),
+                        _ => {}
+                    }
+                }
+                if taken < n {
+                    let roll = self.misc_rng.roll_die(6);
+                    next = Screen::QuickStart { act, step, counter: taken, die: Some(roll) };
+                }
+            }
+            (_, 5) => effects.push(Effect::OpenNeowPotionRewards { count: 1 }),
+            (_, 6) => effects.extend((0..n).map(|_| Effect::GainRandomRelic)),
+            (_, 7) => effects.extend((0..n).map(|_| Effect::ChooseRareCardReward)),
+            (_, 8) => {
+                effects.extend((0..n).map(|_| Effect::OpenQuickStartBossRelics));
+                // Without more card rewards (Act 2), straight on to the upgrades.
+                if quick_start_quantity(9, act) == 0 {
+                    next = Screen::QuickStart { act, step: 11, counter: 0, die: None };
+                }
+            }
+            (_, 10) => {
+                let removed = match (n, button) {
+                    (2, 0) => 2,
+                    (2, 1) | (1, 0) => 1,
+                    _ => 0,
+                };
+                if removed > 0 {
+                    effects.push(Effect::PurgeFromDeckCount(removed));
+                }
+            }
+            (_, 11) => effects.push(Effect::UpgradeFromDeckCount(n)),
+            _ => {
+                // Visit the Merchant: a ShopRoom on a new node (`nextRoomTransition` counts its
+                // floor), and leaving it starts the act.
+                self.pop_screen();
+                self.floor += 1;
+                let (shop, discarded_old_coin) = self.generate_shop(true);
+                self.push_screen(shop);
+                if discarded_old_coin {
+                    self.effect_queue.push_back((Effect::GainRelic("BGDiscardedOld Coin".into()), ResolvedTarget::NoTarget));
+                    self.drain_effect_queue();
+                }
+                self.effect_queue.push_back((Effect::EnterQuickStartAct(act), ResolvedTarget::NoTarget));
+                self.wait_for_top_screen();
+                return;
+            }
+        }
+        self.set_screen(next);
+        for effect in effects {
+            self.effect_queue.push_back((effect, ResolvedTarget::NoTarget));
+        }
+        self.drain_effect_queue();
+    }
+
     pub fn available_actions(&self) -> Vec<Action> {
         let mut actions = match self.current_screen() {
             Screen::Neow { options } => neow_actions(options),
+            Screen::QuickStart { .. } => self.quick_start_actions(),
             Screen::Event { options, .. } => event_actions(options),
             Screen::Map { available_nodes, .. } => {
                 let choices = self.effective_map_choices(available_nodes);
@@ -7167,6 +7388,27 @@ fn resolve_relic_target_reason(effect: &Effect, relic_id: &str) -> Effect {
         },
         other => other.clone(),
     }
+}
+
+/// `BGNeowQuickStart.quickStartQuantities`: how many of each reward (by `rewardIndex`) a quick
+/// start to Act 2, 3 or 4 gives.
+const QUICK_START_QUANTITIES: [[u8; 3]; 12] = [
+    [1, 1, 1],   // neow bonus (unused)
+    [6, 7, 10],  // gold
+    [4, 4, 5],   // card rewards
+    [1, 1, 1],   // transform card
+    [1, 3, 5],   // Roll the Die
+    [1, 1, 1],   // potion
+    [2, 4, 6],   // relics
+    [1, 2, 2],   // rare card rewards
+    [1, 2, 2],   // boss relics
+    [0, 3, 5],   // more card rewards
+    [0, 1, 2],   // remove card
+    [2, 4, 6],   // upgrade card
+];
+
+fn quick_start_quantity(step: u8, act: u8) -> u8 {
+    QUICK_START_QUANTITIES.get(step as usize).map_or(0, |row| row[(act - 2) as usize])
 }
 
 fn neow_actions(options: &[EventOption]) -> Vec<Action> {
