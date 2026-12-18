@@ -146,6 +146,42 @@ pub fn progress_floor(state: &StsGameState) -> u8 {
     }
 }
 
+/// The lowest floor the run can still be lost on: `progress_floor`, or the floor after it
+/// once nothing left in the current room can kill the player, since the next room is a floor
+/// up. The value head only spreads its outcome distribution over floors from here on.
+pub fn min_outcome_floor(state: &StsGameState) -> u8 {
+    let floor = progress_floor(state);
+    if room_can_kill(state) { floor } else { floor + 1 }
+}
+
+/// Whether the player can still die in the room they're in: always in a fight, and in an
+/// event room until they're back on the map (events show their choices on all sorts of
+/// screens, and some start fights). Not once a fight room's fight is over (its rewards are
+/// left), nor in a shop, rest site or treasure room, nor on the map between rooms.
+fn room_can_kill(state: &StsGameState) -> bool {
+    use crate::map::MapNodeKind;
+    let Some(map_idx) = state.screen.iter().rposition(|s| matches!(s, Screen::Map { .. })) else {
+        // Before the first map (Neow) or a lone fight.
+        return !matches!(state.current_screen(), Screen::GameOver { victory: true });
+    };
+    if map_idx + 1 == state.screen.len() {
+        return false;
+    }
+    // Before the act's first room, the screens above the map are Neow's.
+    if state.screen.iter().any(|s| matches!(s, Screen::Combat { .. } | Screen::GameOver { .. }))
+        || state.rows_entered() == Some(0)
+    {
+        return true;
+    }
+    let Screen::Map { current_node, .. } = &state.screen[map_idx] else { unreachable!() };
+    let kind = state.map.as_ref().and_then(|m| m.nodes.get(*current_node)).map(|n| n.kind);
+    !matches!(
+        kind,
+        Some(MapNodeKind::Monster | MapNodeKind::Elite | MapNodeKind::Boss
+            | MapNodeKind::Shop | MapNodeKind::Rest | MapNodeKind::Treasure)
+    )
+}
+
 /// Whether the state is a won game.
 pub fn is_victory(state: &StsGameState) -> bool {
     matches!(state.current_screen(), Screen::GameOver { victory: true })

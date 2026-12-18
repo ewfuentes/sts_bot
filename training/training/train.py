@@ -193,6 +193,25 @@ def format_epoch_game_stats(
     return "\n".join(lines)
 
 
+def checkpoint_config(saved: StateEncoderConfig, requested: StateEncoderConfig) -> StateEncoderConfig:
+    """The model config to use with a checkpoint saved with `saved`: its own, since its
+    weights only fit it. The fields that change what the games score or how they're played
+    must match the run's (`requested`)."""
+    for field in ("value_head", "policy_head", "final_act"):
+        if getattr(saved, field) != getattr(requested, field):
+            raise ValueError(f"checkpoint has {field}={getattr(saved, field)!r}, "
+                             f"but this run asks for {getattr(requested, field)!r}")
+    return saved
+
+
+def parse_boss_hp_scales(text: str, final_act: int) -> list[float]:
+    """--boss-hp-scales: one multiplier in (0, 1] per act of the run."""
+    scales = [float(s) for s in text.split(",")]
+    if len(scales) != final_act or not all(0.0 < s <= 1.0 for s in scales):
+        raise ValueError(f"--boss-hp-scales needs {final_act} multipliers in (0, 1], got {text!r}")
+    return scales
+
+
 class BossCurriculum:
     """One act's boss-HP multiplier, which starts low and steps up toward 1.0 whenever the
     boss is beaten often enough at the current scale: in `win_rate_threshold` of all games
@@ -452,7 +471,13 @@ def outcome_losses(
     outcome_target = torch.tensor([t.outcome_class for t in targets], dtype=torch.long, device=device)
     hp_target = torch.tensor([t.hp_at_floor_end for t in targets], dtype=torch.long, device=device)
     d_target = torch.tensor([t.fight_progress for t in targets], dtype=torch.float32, device=device)
-    outcome_loss = F.cross_entropy(out.outcome_logits, outcome_target)
+    # Only over the floors each state's run can still end on (see ModelOutput.min_outcome_floor),
+    # so no probability is learned for floors it has passed. A target below that floor would
+    # mean the rule is wrong: it is left unmasked and counted.
+    outcome_loss = F.cross_entropy(out.reachable_outcome_logits(allow=outcome_target), outcome_target)
+    unreachable_target_rate = (
+        (outcome_target < out.min_outcome_floor).float().mean()
+        if out.min_outcome_floor is not None else torch.zeros((), device=device))
     hp_loss = F.cross_entropy(out.hp_logits, hp_target)
     d_loss = fight_progress_loss(out.fight_progress_logits, outcome_target, d_target)
     combat_win_loss, combat_hp_loss = combat_losses(out, targets, device)
@@ -470,6 +495,7 @@ def outcome_losses(
         "combat_hp_loss": combat_hp_loss,
         "search_value_loss": sv_loss,
         "mean_pred_win_prob": out.p_win().mean(),
+        "unreachable_target_rate": unreachable_target_rate,
     }
 
 
@@ -589,6 +615,14 @@ def main():
                         help="Fraction of self-play games held out of training to measure overfitting")
     parser.add_argument("--boss-hp-scale-start", type=float, default=0.2,
                         help="Curriculum: every act's initial boss HP multiplier (1.0 disables the curriculum)")
+    parser.add_argument("--boss-hp-scales", type=str, default=None,
+                        help="Curriculum: initial boss HP multipliers per act, comma-separated "
+                             "(e.g. 1.0,1.0,0.9); overrides --boss-hp-scale-start and the "
+                             "multipliers saved in --init-checkpoint")
+    parser.add_argument("--init-checkpoint", type=str, default=None,
+                        help="Start from this checkpoint's weights (and its optimizer state and "
+                             "boss HP multipliers, if it saved them). Its model config is used; "
+                             "--value-head, --policy-head and --final-act must match it")
     parser.add_argument("--boss-hp-scale-step", type=float, default=0.1,
                         help="Curriculum: how much the boss HP multiplier rises per step")
     parser.add_argument("--curriculum-win-rate", type=float, default=0.3,
@@ -615,16 +649,6 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
-    # Create a unique run directory with timestamp and key hyperparams
-    timestamp = time.strftime("%Y-%m-%d_%H%M%S")
-    run_name = f"{timestamp}_dim{args.model_dim}_lr{args.lr}"
-    run_dir = os.path.join(args.runs_dir, run_name)
-    checkpoint_dir = os.path.join(run_dir, "checkpoints")
-    os.makedirs(checkpoint_dir, exist_ok=True)
-
-    writer = SummaryWriter(log_dir=run_dir)
-    print(f"Run directory: {run_dir}")
-
     config = StateEncoderConfig(
         model_dim=args.model_dim,
         num_heads=args.num_heads,
@@ -633,16 +657,44 @@ def main():
         policy_head=args.policy_head,
         final_act=args.final_act,
     )
+    init = None
+    if args.init_checkpoint is not None:
+        init = torch.load(args.init_checkpoint, map_location=device, weights_only=False)
+        config = checkpoint_config(init["config"], config)
+        print(f"Starting from {args.init_checkpoint}: {config}")
+
+    # Create a unique run directory with timestamp and key hyperparams
+    timestamp = time.strftime("%Y-%m-%d_%H%M%S")
+    run_name = f"{timestamp}_dim{config.model_dim}_lr{args.lr}"
+    run_dir = os.path.join(args.runs_dir, run_name)
+    checkpoint_dir = os.path.join(run_dir, "checkpoints")
+    os.makedirs(checkpoint_dir, exist_ok=True)
+
+    writer = SummaryWriter(log_dir=run_dir)
+    print(f"Run directory: {run_dir}")
+
     model = StateEncoder(config).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    if init is not None:
+        model.load_state_dict(init["state_dict"])
+        if "optimizer" in init:
+            optimizer.load_state_dict(init["optimizer"])
+            for group in optimizer.param_groups:
+                group["lr"] = args.lr
     replay_buffer = ReplayBuffer(capacity=args.buffer_capacity)
     # Held-out games from recent epochs, never trained on.
     val_buffer = ReplayBuffer(capacity=max(1, int(args.buffer_capacity * args.val_fraction)))
     split_rng = random.Random(0)
+    start_scales = [args.boss_hp_scale_start] * args.final_act
+    if init is not None and "boss_hp_scales" in init:
+        start_scales = list(init["boss_hp_scales"])[:args.final_act]
+    if args.boss_hp_scales is not None:
+        start_scales = parse_boss_hp_scales(args.boss_hp_scales, args.final_act)
     curricula = [
-        BossCurriculum(args.boss_hp_scale_start, args.boss_hp_scale_step, args.curriculum_win_rate, act)
-        for act in range(1, args.final_act + 1)
+        BossCurriculum(scale, args.boss_hp_scale_step, args.curriculum_win_rate, act)
+        for act, scale in enumerate(start_scales, start=1)
     ]
+    print(f"Boss HP multipliers per act: {[c.scale for c in curricula]}")
     grad_steps = 0
     samples_trained = 0
     samples_added = 0
@@ -842,7 +894,13 @@ def main():
         # Checkpoint every 10 epochs
         if (epoch + 1) % 10 == 0:
             path = os.path.join(checkpoint_dir, f"model_epoch{epoch+1}.pt")
-            torch.save({"config": config, "state_dict": model.state_dict()}, path)
+            torch.save({
+                "config": config,
+                "state_dict": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "epoch": epoch + 1,
+                "boss_hp_scales": [c.scale for c in curricula],
+            }, path)
             print(f"  Saved checkpoint: {path}")
 
     writer.close()

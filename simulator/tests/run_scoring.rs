@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use rand::{Rng as _, SeedableRng};
-use sts_simulator::mcts_adapter::{outcome_utility, progress_floor, BOSS_FLOORS};
+use sts_simulator::mcts_adapter::{min_outcome_floor, outcome_utility, progress_floor, BOSS_FLOORS};
 use sts_simulator::{encounter_db, Action, GameState, Screen};
 
 fn random_action(state: &GameState, rng: &mut rand::rngs::SmallRng) -> Action {
@@ -116,4 +116,53 @@ fn each_acts_boss_has_its_own_hp_multiplier() {
         assert_eq!(state.hp_scale_for(boss), scale);
         assert_eq!(state.hp_scale_for(elite), 1.0);
     }
+}
+
+#[test]
+fn once_a_room_cant_kill_the_player_hp_only_drops_on_a_later_floor() {
+    // With HP to spare, random runs reach every act; whenever `min_outcome_floor` rules out
+    // dying on this floor, HP must not drop until the run has moved up a floor.
+    let mut checked = 0;
+    let mut last: Option<(u64, u8, u8, u16, u16)> = None;
+    play_runs(3, 40..70, |seed, state| {
+        let floor = progress_floor(state);
+        if let Some((prev_seed, prev_floor, prev_min, prev_hp, prev_max_hp)) = last {
+            // Boss relics that lower max HP take HP with it, but can't kill.
+            if prev_seed == seed && prev_min > prev_floor && floor == prev_floor && state.max_hp == prev_max_hp {
+                assert!(state.hp >= prev_hp, "seed {seed}: lost HP on floor {floor} after it was ruled out");
+                checked += 1;
+            }
+        }
+        last = Some((seed, floor, min_outcome_floor(state), state.hp, state.max_hp));
+    });
+    assert!(checked > 1000, "only {checked} states checked");
+}
+
+#[test]
+fn runs_are_never_lost_below_min_outcome_floor() {
+    let mut deaths = 0;
+    for seed in 0..300 {
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
+        let mut state = GameState::new_ironclad_game_with_final_act(seed, 3).unwrap();
+        // Some runs get far enough to die in later acts.
+        if seed % 2 == 0 {
+            (state.hp, state.max_hp) = (40, 40);
+        }
+        let mut lowest = 0;
+        for _ in 0..20_000 {
+            if let Screen::GameOver { victory } = state.current_screen() {
+                if !victory {
+                    deaths += 1;
+                    assert!(progress_floor(&state) >= lowest,
+                        "seed {seed}: lost on floor {} after floor {lowest} was the lowest left",
+                        progress_floor(&state));
+                }
+                break;
+            }
+            lowest = lowest.max(min_outcome_floor(&state));
+            let action = random_action(&state, &mut rng);
+            state.apply(&action);
+        }
+    }
+    assert!(deaths > 100, "only {deaths} deaths");
 }
