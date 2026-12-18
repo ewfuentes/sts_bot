@@ -747,8 +747,8 @@ def main():
     games_added = 0
 
     num_params = sum(p.numel() for p in model.parameters())
-    print(f"Model: {num_params} parameters, dim={args.model_dim}, "
-          f"heads={args.num_heads}, layers={args.num_layers}")
+    print(f"Model: {num_params} parameters, dim={config.model_dim}, "
+          f"heads={config.num_heads}, layers={config.num_layers}")
 
     def make_worker(num_games: int, seed: int) -> MctsWorker:
         worker = MctsWorker(
