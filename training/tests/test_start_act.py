@@ -91,3 +91,18 @@ def test_quick_start_prelude_is_dropped_from_training():
             assert not keep[start] and keep[end]
         game, start = game + 1, end + 1
     assert any(r["start_act"] > 1 for r in results) and any(r["start_act"] == 1 for r in results)
+
+
+def test_the_network_sees_the_scored_floor_after_a_skip():
+    # A skip restarts the room counter, but an Act 3 state must look like one to the network.
+    worker = MctsWorker(num_games=6, num_roots=1, exploration_constant=1.41, seed=4,
+                        combat_only=False, value_head="outcome", final_act=3,
+                        start_act_weights=[0, 0, 1], max_steps=120)
+    _play(worker)
+    states, _, _ = worker.get_training_data()
+    in_act_3 = [s for s in states if s.act == 3]
+    assert in_act_3 and all(s.floor < sts.BOSS_FLOORS[1] for s in in_act_3)
+    td = sts.extract_token_data(in_act_3, sts.all_card_ids(), sts.all_monster_ids(),
+                                sts.all_power_ids(), sts.all_potion_ids(), sts.all_relic_ids())
+    assert [round(p[3]) for p in td.player_scalars] == [s.progress_floor for s in in_act_3]
+    assert all(s.progress_floor > sts.BOSS_FLOORS[1] for s in in_act_3)
