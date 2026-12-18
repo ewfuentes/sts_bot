@@ -1534,7 +1534,10 @@ fn extract_token_data(
         });
 
         // Player scalars
-        let mut scalars = vec![s.hp as f32, s.max_hp as f32, s.gold as f32, s.floor as f32];
+        // The scored floor, not the room counter: a quick start or the Secret Portal skips
+        // floors the counter never counts. Otherwise they agree.
+        let floor = crate::mcts_adapter::progress_floor(s);
+        let mut scalars = vec![s.hp as f32, s.max_hp as f32, s.gold as f32, floor as f32];
         scalars.extend(s.boss_hp_scales);
         player_scalars.push(scalars);
 

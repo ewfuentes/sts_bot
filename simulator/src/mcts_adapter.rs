@@ -119,14 +119,14 @@ impl TerminalValue {
     }
 }
 
-/// Value heuristic: floor + hp/max_hp.
+/// Value heuristic: floor (`progress_floor`) + hp/max_hp.
 pub fn progress_value(state: &StsGameState) -> f64 {
     let hp_fraction = if state.max_hp > 0 {
         state.hp as f64 / state.max_hp as f64
     } else {
         0.0
     };
-    state.floor as f64 + hp_fraction
+    progress_floor(state) as f64 + hp_fraction
 }
 
 /// Floor of each act's boss. A run's floor scale ends at its last act's: losses on later
