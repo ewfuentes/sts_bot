@@ -142,14 +142,19 @@ def subsample(
     return [s for s, _ in kept], [t for _, t in kept]
 
 
+def played_act(result: dict, act: int) -> bool:
+    """Whether the game played `act`: a quick start skips the acts before its own."""
+    return result.get("start_act", 1) <= act
+
+
 def reached_boss(result: dict, act: int) -> bool:
     """Whether the game got to `act`'s boss."""
-    return result["victory"] or result["floor"] >= sts.BOSS_FLOORS[act - 1]
+    return played_act(result, act) and (result["victory"] or result["floor"] >= sts.BOSS_FLOORS[act - 1])
 
 
 def beat_boss(result: dict, act: int) -> bool:
     """Whether the game got past `act`'s boss."""
-    return result["victory"] or result["floor"] > sts.BOSS_FLOORS[act - 1]
+    return played_act(result, act) and (result["victory"] or result["floor"] > sts.BOSS_FLOORS[act - 1])
 
 
 def act_stats(game_results: list[dict], final_act: int) -> list[tuple[int, int]]:
@@ -163,12 +168,12 @@ def act_stats(game_results: list[dict], final_act: int) -> list[tuple[int, int]]
 
 def stats_at_scale(game_results: list[dict], scale: float, act: int = 1) -> tuple[int, int]:
     """(games that beat `act`'s boss, count) among the games started with that boss at
-    `scale` (within f32 tolerance). Act 1 counts every game (so in a one-act run these are
-    the wins), later acts the games that reached their boss."""
+    `scale` (within f32 tolerance). Act 1 counts every game that started in it (so in a
+    one-act run these are the wins), later acts the games that reached their boss."""
     at_scale = [
         r for r in game_results
         if math.isclose(r["boss_hp_scales"][act - 1], scale, abs_tol=1e-4)
-        and (act == 1 or reached_boss(r, act))
+        and played_act(r, act) and (act == 1 or reached_boss(r, act))
     ]
     return sum(beat_boss(r, act) for r in at_scale), len(at_scale)
 
@@ -190,7 +195,42 @@ def format_epoch_game_stats(
         at_scale, count = stats_at_scale(game_results, scale, act)
         lines.append(f"  act {act} boss: beaten {beat}/{reached} reached, boss_hp_scale={scale} "
                      f"(at this scale: {at_scale}/{count})")
+    starts = sorted({r.get("start_act", 1) for r in game_results})
+    if starts != [1]:
+        parts = []
+        for start in starts:
+            games = [r for r in game_results if r.get("start_act", 1) == start]
+            parts.append(f"act {start}: {len(games)} games, {sum(r['victory'] for r in games)} won")
+        lines.append("  started in " + "; ".join(parts))
     return "\n".join(lines)
+
+
+def quick_start_prelude_mask(states: list, actions: list, game_results: list[dict]) -> list[bool]:
+    """Which states to keep: all but those of a quick-started game from before its quick start
+    was chosen (Neow and the blessing). Those look like any game's start, but their outcome
+    comes from a run that skipped acts, so they'd teach every new game the wrong value.
+    A trajectory ends at the state whose action is None."""
+    keep = []
+    result_idx = 0
+    game_start = 0
+    for end, action in enumerate(actions):
+        if action is not None:
+            continue
+        skipped = game_results[result_idx].get("start_act", 1) > 1
+        keep.extend(not (skipped and states[i].start_act == 1) for i in range(game_start, end + 1))
+        game_start = end + 1
+        result_idx += 1
+    assert len(keep) == len(states), "trajectory boundaries don't match game results"
+    return keep
+
+
+def parse_start_act_weights(text: str, final_act: int) -> list[float]:
+    """--start-act-weights: relative weights of starting in Act 1, 2, ... (at most final_act)."""
+    weights = [float(w) for w in text.split(",")]
+    if not 1 <= len(weights) <= final_act or any(w < 0 for w in weights) or sum(weights) <= 0:
+        raise ValueError(f"--start-act-weights needs 1 to {final_act} non-negative weights "
+                         f"with a positive sum, got {text!r}")
+    return weights
 
 
 def checkpoint_config(saved: StateEncoderConfig, requested: StateEncoderConfig) -> StateEncoderConfig:
@@ -615,6 +655,9 @@ def main():
                         help="Fraction of self-play games held out of training to measure overfitting")
     parser.add_argument("--boss-hp-scale-start", type=float, default=0.2,
                         help="Curriculum: every act's initial boss HP multiplier (1.0 disables the curriculum)")
+    parser.add_argument("--start-act-weights", type=str, default="1",
+                        help="Relative weights of starting games in Act 1, 2, 3 (the mod's Quick "
+                             "Start), comma-separated, e.g. 1,1,1; default: Act 1 only")
     parser.add_argument("--boss-hp-scales", type=str, default=None,
                         help="Curriculum: initial boss HP multipliers per act, comma-separated "
                              "(e.g. 1.0,1.0,0.9); overrides --boss-hp-scale-start and the "
@@ -695,6 +738,9 @@ def main():
         for act, scale in enumerate(start_scales, start=1)
     ]
     print(f"Boss HP multipliers per act: {[c.scale for c in curricula]}")
+    start_act_weights = parse_start_act_weights(args.start_act_weights, args.final_act)
+    if len(start_act_weights) > 1:
+        print(f"Start act weights (Act 1, 2, ...): {start_act_weights}")
     grad_steps = 0
     samples_trained = 0
     samples_added = 0
@@ -722,6 +768,7 @@ def main():
             dirichlet_alpha=args.dirichlet_alpha,
             dirichlet_epsilon=args.dirichlet_epsilon,
             final_act=args.final_act,
+            start_act_weights=start_act_weights,
         )
         worker.set_max_steps_per_floor(args.max_steps_per_floor)
         return worker
@@ -748,6 +795,11 @@ def main():
         # Compute training targets from raw game results
         targets = compute_targets(
             states, actions, game_results, search_values, policy_targets, args.final_act)
+        if any(r.get("start_act", 1) > 1 for r in game_results):
+            keep = quick_start_prelude_mask(states, actions, game_results)
+            states = [s for s, k in zip(states, keep) if k]
+            actions = [a for a, k in zip(actions, keep) if k]
+            targets = [t for t, k in zip(targets, keep) if k]
 
         # Add to the replay buffer, holding out whole games for validation
         (train_states, train_targets), (val_states, val_targets) = split_by_game(
@@ -799,7 +851,9 @@ def main():
             print(format_epoch_game_stats(game_results, scales))
             for c, scale in zip(curricula, scales):
                 if c.act == 1:
-                    min_games = max(1, (games_per_epoch + 1) // 2) if refill else 1
+                    # Half of the epoch's games expected to start in Act 1.
+                    act1_games = games_per_epoch * start_act_weights[0] / sum(start_act_weights)
+                    min_games = max(1, math.ceil(act1_games / 2)) if refill else 1
                 else:
                     min_games = args.curriculum_boss_fights
                 mean_scale = sum(r["boss_hp_scales"][c.act - 1] for r in game_results) / n
